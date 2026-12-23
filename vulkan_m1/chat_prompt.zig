@@ -1,5 +1,6 @@
 //! The chat prompt from a JSON array of {"role", "content"} messages: the model folder's chat_template.jinja (or
-//! tokenizer-compat/chat_template.jinja) rendered with tokenizer_config.json's special tokens, thinking off.
+//! tokenizer-compat/chat_template.jinja, or the chat_template in tokenizer_config.json, as Nanbeige 4.3 ships it) rendered
+//! with tokenizer_config.json's special tokens, thinking off.
 const std = @import("std");
 const template = @import("template");
 
@@ -20,16 +21,17 @@ pub fn renderMessages(a: std.mem.Allocator, io: std.Io, dir: []const u8, json: [
     const temp = arena.allocator();
     const messages = try std.json.parseFromSlice(std.json.Value, temp, json, .{ .allocate = .alloc_always });
     if (messages.value != .array) return error.InvalidChatMessages;
+    const config_path = try std.fs.path.join(temp, &.{ dir, "tokenizer_config.json" });
+    const config = try std.Io.Dir.cwd().readFileAlloc(io, config_path, temp, .limited(16 << 20));
+    const specials = try std.json.parseFromSlice(std.json.Value, temp, config, .{ .allocate = .alloc_always });
     const text = blk: {
         for ([_][]const u8{ "chat_template.jinja", "tokenizer-compat/chat_template.jinja" }) |name| {
             const path = try std.fs.path.join(temp, &.{ dir, name });
             if (std.Io.Dir.cwd().readFileAlloc(io, path, temp, .limited(16 << 20))) |v| break :blk v else |_| {}
         }
+        if (specials.value == .object) if (specials.value.object.get("chat_template")) |v| if (v == .string) break :blk v.string;
         return error.NoChatTemplate;
     };
-    const config_path = try std.fs.path.join(temp, &.{ dir, "tokenizer_config.json" });
-    const config = try std.Io.Dir.cwd().readFileAlloc(io, config_path, temp, .limited(16 << 20));
-    const specials = try std.json.parseFromSlice(std.json.Value, temp, config, .{ .allocate = .alloc_always });
     var compiled = try template.compile(temp, text, null);
     defer compiled.deinit();
     var context: std.json.ObjectMap = .empty;

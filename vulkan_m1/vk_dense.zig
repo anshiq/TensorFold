@@ -1,5 +1,6 @@
 //! Small dense models on Vulkan, every weight resident on the GPU: Llama-architecture checkpoints (MiniCPM5-2B ships as
-//! LlamaForCausalLM) and LFM3 (Lfm3ForCausalLM: short-conv, full- and sliding-attention layers with sandwich norms).
+//! LlamaForCausalLM), Nanbeige 4.2 and 4.3 (NanbeigeForCausalLM: Llama layers run more than once, see Config.loops) and
+//! LFM3 (Lfm3ForCausalLM: short-conv, full- and sliding-attention layers with sandwich norms).
 //!
 //! The checkpoint's BF16 matrices are quantized while loading to 8 bits (dn_q8.comp), or 4 (q4_gemv_sn.comp) on request: 64
 //! weights a group, a bf16 scale and a bf16 bias per group, w = q * scale + bias, round to nearest; 4 bits in the packing
@@ -36,6 +37,7 @@ const spv_q4_mb align(4) = @embedFile("shaders/spv/q4_gemv_sn_mb.spv").*;
 const spv_q8 align(4) = @embedFile("shaders/spv/dn_q8.spv").*;
 const spv_q8_mb align(4) = @embedFile("shaders/spv/dn_q8_mb.spv").*;
 const spv_norm align(4) = @embedFile("shaders/spv/dn_norm.spv").*;
+const spv_norm_r align(4) = @embedFile("shaders/spv/dn_norm_r.spv").*;
 const spv_resid align(4) = @embedFile("shaders/spv/dn_resid.spv").*;
 const spv_prep align(4) = @embedFile("shaders/spv/dn_prep.spv").*;
 const spv_attn align(4) = @embedFile("shaders/spv/dn_attn.spv").*;
@@ -50,10 +52,13 @@ const P_PREP: u32 = 4;
 const P_ATTN: u32 = 5;
 const P_SWIGLU: u32 = 6;
 const P_CONV: u32 = 7;
+const P_NORM_R: u32 = 8;
 
 /// Layers a submit holds while a prompt chunk is read. All of them in one submit kept an Adreno 750 busy for about two
 /// seconds, and the driver then often ended it (VkSubmitFailed). One-token steps are short and stay in one submit.
 const PROMPT_SUBMIT_LAYERS: usize = 6;
+/// The same for Nanbeige 4.3, whose layers hold about twice the weights of MiniCPM5-2B's.
+const PROMPT_SUBMIT_LAYERS_WIDE: usize = 3;
 
 const PcQ4 = extern struct { n: u32, k: u32, out_offset: u32 = 0, act_mode: u32 = 0, streams: u32 = 1 };
 const PcQ4Mb = extern struct { n: u32, k: u32, out_offset: u32 = 0, act_mode: u32 = 0, streams: u32 = 1, y_stride: u32, n_tok: u32, tok_off: u32 = 0 };
@@ -74,14 +79,20 @@ pub const CHUNK: u32 = 64;
 pub const MAX_CTX_LIMIT: u32 = 4096;
 const D: u32 = 128;
 pub const MAX_LAYERS = 64;
+/// Runs through the layers a looped model may ask for.
+pub const MAX_LOOPS = 4;
 
-pub const Arch = enum { llama, lfm3 };
+pub const Arch = enum { llama, nanbeige, lfm3 };
 pub const Kind = enum(u8) { full, sliding, conv };
 
 pub const Config = struct {
     arch: Arch,
     hidden: u32,
     layers: u32,
+    /// Times a forward runs through all the layers. The weights are shared; every run has KV caches of its own, and the
+    /// final norm is applied after each run (loop_norm) or only after the last.
+    loops: u32 = 1,
+    loop_norm: bool = false,
     heads: u32,
     kv_heads: u32,
     head_dim: u32,
@@ -157,11 +168,12 @@ pub fn archOf(root: std.json.Value) ?Arch {
     if (arr != .array or arr.array.items.len == 0 or arr.array.items[0] != .string) return null;
     const name = arr.array.items[0].string;
     if (std.mem.eql(u8, name, "LlamaForCausalLM")) return .llama;
+    if (std.mem.eql(u8, name, "NanbeigeForCausalLM")) return .nanbeige;
     if (std.mem.eql(u8, name, "Lfm3ForCausalLM")) return .lfm3;
     return null;
 }
 
-/// Whether the model folder holds a checkpoint for this engine (config.json names Llama or LFM3).
+/// Whether the model folder holds a checkpoint for this engine (config.json names Llama, Nanbeige or LFM3).
 pub fn isDenseModel(a: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -205,7 +217,7 @@ pub fn parseConfig(a: std.mem.Allocator, config_json: []const u8, generation_jso
         cfg.tie = v.bool;
     };
     switch (arch) {
-        .llama => {
+        .llama, .nanbeige => {
             cfg.eps = @floatCast(try num(o.get("rms_norm_eps") orelse .{ .float = 1e-6 }));
             cfg.theta_full = try num(o.get("rope_theta") orelse .{ .float = 10000.0 });
             cfg.freqs_full = D / 2;
@@ -214,6 +226,18 @@ pub fn parseConfig(a: std.mem.Allocator, config_json: []const u8, generation_jso
             if (o.get("mlp_bias")) |v| if (v == .bool and v.bool) return error.UnsupportedBias;
             if (o.get("hidden_act")) |v| if (v != .string or !std.mem.eql(u8, v.string, "silu")) return error.UnsupportedActivation;
             for (0..cfg.layers) |i| cfg.kinds[i] = .full;
+            if (arch == .nanbeige) {
+                // As modeling_nanbeige.py counts them: one more than the loss weights of the earlier runs, or num_loops.
+                cfg.loops = try uintOr(o, "num_loops", 1);
+                if (o.get("loop_loss_weights")) |v| if (v == .array and v.array.items.len > 0) {
+                    cfg.loops = std.math.cast(u32, v.array.items.len + 1) orelse return error.UnsupportedLoops;
+                };
+                if (cfg.loops > MAX_LOOPS) return error.UnsupportedLoops;
+                cfg.loop_norm = true;
+                if (o.get("skip_loop_final_norm")) |v| if (v == .bool) {
+                    cfg.loop_norm = !v.bool;
+                };
+            }
         },
         .lfm3 => {
             cfg.eps = @floatCast(try num(o.get("norm_eps") orelse .{ .float = 1e-5 }));
@@ -592,8 +616,9 @@ const Layer = struct {
     mix_out: QMat, // o_proj / out_proj
     gu: QMat, // fused gate|up
     down: QMat,
-    kc: ?VkBuf = null,
-    vc: ?VkBuf = null,
+    // KV caches, one pair a run through the layers (Config.loops)
+    kc: [MAX_LOOPS]?VkBuf = @splat(null),
+    vc: [MAX_LOOPS]?VkBuf = @splat(null),
     qk_norm: ?VkBuf = null,
     conv_w: ?VkBuf = null,
     conv_state: ?VkBuf = null,
@@ -601,8 +626,8 @@ const Layer = struct {
     s_norm1: i32 = -1,
     s_in: i32 = -1,
     s_in_mb: i32 = -1,
-    s_prep: i32 = -1,
-    s_attn: i32 = -1,
+    s_prep: [MAX_LOOPS]i32 = @splat(-1),
+    s_attn: [MAX_LOOPS]i32 = @splat(-1),
     s_conv: i32 = -1,
     s_out: i32 = -1,
     s_out_mb: i32 = -1,
@@ -630,7 +655,7 @@ fn checkMemory(cfg: Config, bits: u32, max_ctx: u32) !void {
             w += 4 * H * H;
         } else {
             w += cfg.qkvRows() * H + H * cfg.heads * D;
-            state += @as(u64, max_ctx) * cfg.kv_heads * D * 4;
+            state += @as(u64, max_ctx) * cfg.kv_heads * D * 4 * cfg.loops;
         }
     }
     const need = w * bits / 8 + w / 16 + state + (64 << 20);
@@ -680,6 +705,7 @@ pub const DenseEngine = struct {
     rope_sliding: VkBuf,
     dummy: VkBuf,
     s_final: i32 = -1,
+    s_loop: i32 = -1,
     lm_sets: LmChunks = .{},
     pos: u32 = 0,
     /// Token ids already run through the model, in order (the KV cache and conv state hold them).
@@ -713,6 +739,7 @@ pub const DenseEngine = struct {
             spv(&spv_attn, 5, @sizeOf(PcAttn)),
             spv(&spv_swiglu, 2, @sizeOf(PcSwiglu)),
             spv(&spv_conv, 4, @sizeOf(PcConv)),
+            spv(&spv_norm_r, 2, @sizeOf(PcNorm)),
         };
         const vk = c.tf_vk_l0_open(&pipes, pipes.len) orelse return error.VkOpenFailed;
         errdefer c.tf_vk_l0_close(vk);
@@ -777,7 +804,7 @@ pub const DenseEngine = struct {
                     return std.fmt.bufPrint(buf, "{s}{s}", .{ p, s }) catch unreachable;
                 }
             }.f;
-            const llama = cfg.arch == .llama;
+            const llama = cfg.arch != .lfm3;
             L.* = .{
                 .kind = kind,
                 .op_norm = try loadVecF32(vk, ck, nm(&name_buf, lp, if (llama) "input_layernorm.weight" else "operator_norm.weight"), H, t),
@@ -819,11 +846,13 @@ pub const DenseEngine = struct {
                     try readVecF32(ck, nm(&name_buf, lp, "self_attn.k_norm.weight"), L.qk_norm.?.f32s()[D .. 2 * D], t);
                 }
                 try addJobs(a, &jobs, try ck.get(nm(&name_buf, lp, "self_attn.o_proj.weight")), L.mix_out, 0);
-                L.kc = try VkBuf.alloc(vk, @as(usize, max_ctx) * nkv * 2);
-                L.vc = try VkBuf.alloc(vk, @as(usize, max_ctx) * nkv * 2);
+                for (0..cfg.loops) |loop| {
+                    L.kc[loop] = try VkBuf.alloc(vk, @as(usize, max_ctx) * nkv * 2);
+                    L.vc[loop] = try VkBuf.alloc(vk, @as(usize, max_ctx) * nkv * 2);
+                }
             }
         }
-        e.final_norm = try loadVecF32(vk, ck, if (cfg.arch == .llama) "model.norm.weight" else "model.embedding_norm.weight", H, t);
+        e.final_norm = try loadVecF32(vk, ck, if (cfg.arch != .lfm3) "model.norm.weight" else "model.embedding_norm.weight", H, t);
         e.lm = try allocQ(vk, bits, cfg.vocab, H);
         const lm_name = if (!cfg.tie and ck.has("lm_head.weight")) "lm_head.weight" else "model.embed_tokens.weight";
         try addJobs(a, &jobs, try ck.get(lm_name), e.lm, 0);
@@ -835,7 +864,7 @@ pub const DenseEngine = struct {
         if (std.c.getenv("TF_VK_DENSE_LAYERS")) |v| e.run_layers = @min(e.layers.len, std.fmt.parseInt(usize, std.mem.span(v), 10) catch e.layers.len);
         e.weight_bytes = e.countWeightBytes();
         e.load_ms = (nowNs() - t0) / 1_000_000;
-        std.debug.print("VK_DENSE_LOAD arch={s} layers={d} hidden={d} vocab={d} bits={d} weight_mb={d} max_ctx={d} load_ms={d}\n", .{ @tagName(cfg.arch), cfg.layers, H, cfg.vocab, bits, e.weight_bytes >> 20, max_ctx, e.load_ms });
+        std.debug.print("VK_DENSE_LOAD arch={s} layers={d} loops={d} hidden={d} vocab={d} bits={d} weight_mb={d} max_ctx={d} load_ms={d}\n", .{ @tagName(cfg.arch), cfg.layers, cfg.loops, H, cfg.vocab, bits, e.weight_bytes >> 20, max_ctx, e.load_ms });
         return e;
     }
 
@@ -885,8 +914,12 @@ pub const DenseEngine = struct {
             } else {
                 const rope = if (L.kind == .sliding) e.rope_sliding else e.rope_full;
                 const qkn = if (L.qk_norm) |b| b else e.dummy;
-                L.s_prep = try e.set(P_PREP, &.{ e.mixbuf.id, e.q.id, L.kc.?.id, L.vc.?.id, rope.id, qkn.id });
-                L.s_attn = try e.set(P_ATTN, &.{ e.q.id, L.kc.?.id, L.vc.?.id, e.mixbuf.id, e.o.id });
+                for (0..e.cfg.loops) |loop| {
+                    const kc = L.kc[loop].?.id;
+                    const vc = L.vc[loop].?.id;
+                    L.s_prep[loop] = try e.set(P_PREP, &.{ e.mixbuf.id, e.q.id, kc, vc, rope.id, qkn.id });
+                    L.s_attn[loop] = try e.set(P_ATTN, &.{ e.q.id, kc, vc, e.mixbuf.id, e.o.id });
+                }
             }
             const so = try e.gemvSets(e.o, L.mix_out, e.y);
             L.s_out = so[0];
@@ -902,6 +935,7 @@ pub const DenseEngine = struct {
             L.s_down_mb = sd[1];
             L.s_res2 = try e.set(P_RESID, &.{ e.y.id, (L.post_ffn orelse e.dummy).id, e.r.id });
         }
+        if (e.cfg.loop_norm) e.s_loop = try e.set(P_NORM_R, &.{ e.r.id, e.final_norm.id });
         e.s_final = try e.set(P_NORM, &.{ e.r.id, e.final_norm.id, e.xn.id });
         e.lm_sets = try LmChunks.make(e.vk, e.xn.id, e.lm, e.logits.id);
     }
@@ -943,18 +977,22 @@ pub const DenseEngine = struct {
         const nkv = cfg.kv_heads;
         const qkv_stride = cfg.qkvRows();
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
-        for (e.layers[0..e.run_layers], 0..) |*L, li| {
-            if (n > 1 and li > 0 and li % PROMPT_SUBMIT_LAYERS == 0) {
+        const per_submit = if (cfg.arch == .nanbeige) PROMPT_SUBMIT_LAYERS_WIDE else PROMPT_SUBMIT_LAYERS;
+        for (0..cfg.loops) |loop| for (e.layers[0..e.run_layers], 0..) |*L, li| {
+            const done = loop * e.run_layers + li;
+            if (n > 1 and done > 0 and done % per_submit == 0) {
                 if (c.tf_vk_l0_submit_wait(e.vk) != 0) return error.VkSubmitFailed;
                 if (c.tf_vk_l0_begin(e.vk) != 0) return error.VkBeginFailed;
             }
+            // The run before this one ends in the final norm; the last run's is part of the output head below.
+            if (loop > 0 and li == 0 and cfg.loop_norm) e.dispatch(P_NORM_R, e.s_loop, PcNorm{ .n = H, .eps = cfg.eps, .in_tok = 0 }, n, 1);
             e.dispatch(P_NORM, L.s_norm1, PcNorm{ .n = H, .eps = cfg.eps, .in_tok = 0 }, n, 1);
             e.gemv(.{ L.s_in, L.s_in_mb }, L.mix_in, n);
             if (L.kind == .conv) {
                 e.dispatch(P_CONV, L.s_conv, PcConv{ .h = H, .n_tok = n, .l = cfg.conv_l }, (H + 63) / 64, 1);
             } else {
-                e.dispatch(P_PREP, L.s_prep, PcPrep{ .nh = nh, .nkv = nkv, .qkv_stride = qkv_stride, .pos0 = e.pos, .qk_norm = @intFromBool(L.qk_norm != null), .eps = cfg.eps }, nh + nkv, n);
-                e.dispatch(P_ATTN, L.s_attn, PcAttn{
+                e.dispatch(P_PREP, L.s_prep[loop], PcPrep{ .nh = nh, .nkv = nkv, .qkv_stride = qkv_stride, .pos0 = e.pos, .qk_norm = @intFromBool(L.qk_norm != null), .eps = cfg.eps }, nh + nkv, n);
+                e.dispatch(P_ATTN, L.s_attn[loop], PcAttn{
                     .nh = nh,
                     .nkv = nkv,
                     .pos0 = e.pos,
@@ -971,7 +1009,7 @@ pub const DenseEngine = struct {
             e.dispatch(P_SWIGLU, L.s_swiglu, PcSwiglu{ .inter = cfg.inter }, (cfg.inter + 255) / 256, n);
             e.gemv(.{ L.s_down, L.s_down_mb }, L.down, n);
             e.dispatch(P_RESID, L.s_res2, PcResid{ .n = H, .eps = cfg.eps, .mode = @intFromBool(L.post_ffn != null) }, n, 1);
-        }
+        };
         if (want_logits) {
             e.dispatch(P_NORM, e.s_final, PcNorm{ .n = H, .eps = cfg.eps, .in_tok = n - 1 }, 1, 1);
             const lm = &e.lm_sets;
@@ -997,8 +1035,8 @@ pub const DenseEngine = struct {
             .{ .name = "y.bf16", .buf = e.y, .bytes = @as(usize, n) * cfg.hidden * 2 },
             .{ .name = "gu.bf16", .buf = e.gu, .bytes = @as(usize, n) * 2 * cfg.inter * 2 },
             .{ .name = "act.bf16", .buf = e.act, .bytes = @as(usize, n) * cfg.inter * 2 },
-            .{ .name = "kc0.bf16", .buf = e.layers[0].kc orelse e.dummy, .bytes = if (e.layers[0].kc != null) @as(usize, e.pos + n) * cfg.kv_heads * D * 2 else 0 },
-            .{ .name = "vc0.bf16", .buf = e.layers[0].vc orelse e.dummy, .bytes = if (e.layers[0].vc != null) @as(usize, e.pos + n) * cfg.kv_heads * D * 2 else 0 },
+            .{ .name = "kc0.bf16", .buf = e.layers[0].kc[0] orelse e.dummy, .bytes = if (e.layers[0].kc[0] != null) @as(usize, e.pos + n) * cfg.kv_heads * D * 2 else 0 },
+            .{ .name = "vc0.bf16", .buf = e.layers[0].vc[0] orelse e.dummy, .bytes = if (e.layers[0].vc[0] != null) @as(usize, e.pos + n) * cfg.kv_heads * D * 2 else 0 },
         };
         for (items) |it| {
             var pb: [512]u8 = undefined;

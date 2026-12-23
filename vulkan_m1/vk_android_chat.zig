@@ -11,8 +11,8 @@ const reply_splice = @import("reply_splice.zig");
 threadlocal var tls_anchor: u8 align(64) = 0;
 var stopped = std.atomic.Value(bool).init(false);
 var cached_engine: ?*engine_mod.VkQwen4Engine = null;
-/// The last finished run's exact tokens (reply_splice.zig).
-var last_run: ?reply_splice.Last = null;
+/// The last finished run's exact tokens.
+var last_run: reply_splice.Keeper = .{};
 
 const Callback = *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void;
 
@@ -85,27 +85,6 @@ fn generateEntry(model: [*:0]const u8, prompt: []const u8, spans: []const templa
     return 0;
 }
 
-/// The prompt's tokens; the last run's own tokens stand in for the part of the chat it covers (reply_splice.zig).
-fn promptIds(a: std.mem.Allocator, tokenizer: *const tok.Tokenizer, model: []const u8, prompt: []const u8, spans: []const template.Span) ![]u32 {
-    if (last_run) |*l| if (l.restAt(model, prompt, spans)) |at| {
-        const rest_spans = try reply_splice.restSpans(a, spans, at);
-        defer a.free(rest_spans);
-        const rest = try tokenizer.encodeMasked(a, prompt[at..], rest_spans);
-        defer a.free(rest);
-        return std.mem.concat(a, u32, &.{ l.ids, rest });
-    };
-    return if (spans.len == 0) tokenizer.encode(a, prompt) else tokenizer.encodeMasked(a, prompt, spans);
-}
-
-/// Keeps this run for the next prompt. Without it the next one is encoded from its text, so a failure is not an error.
-fn keepRun(a: std.mem.Allocator, tokenizer: *const tok.Tokenizer, model: []const u8, prompt: []const u8, spans: []const template.Span, prompt_ids: []const u32, reply_ids: []const u32) void {
-    if (last_run) |*l| l.deinit(a);
-    last_run = null;
-    const text = tokenizer.decode(a, reply_ids, true) catch return;
-    defer a.free(text);
-    last_run = reply_splice.Last.init(a, model, prompt, spans, text, prompt_ids, reply_ids) catch null;
-}
-
 fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, callback: Callback, ctx: ?*anyopaque) !void {
     const a = std.heap.c_allocator;
     var threaded = std.Io.Threaded.init(a, .{});
@@ -146,7 +125,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
 
     var tokenizer = try tok.loadTokenizer(io, a, model);
     defer tokenizer.deinit();
-    const ids = try promptIds(a, &tokenizer, model, prompt, spans);
+    const ids = try last_run.promptIds(a, &tokenizer, model, prompt, spans);
     defer a.free(ids);
     const want_max_ctx: u32 = blk: {
         if (std.c.getenv("TF_VK_MAX_CTX")) |v| {
@@ -432,7 +411,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
             if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
         }
     }
-    keepRun(a, &tokenizer, model, prompt, spans, ids, generated.items);
+    last_run.keep(a, &tokenizer, model, prompt, spans, ids, generated.items);
     var digest: [32]u8 = undefined;
     sha.final(&digest);
     if (std.c.getenv("TF_VK_PRINT_IDS")) |ep| {

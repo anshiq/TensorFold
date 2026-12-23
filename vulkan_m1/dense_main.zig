@@ -42,6 +42,7 @@ pub fn main(init: std.process.Init) !u8 {
         defer tokenizer.deinit();
         const ids = if (p.spans.len == 0) try tokenizer.encode(a, p.s) else try tokenizer.encodeMasked(a, p.s, p.spans);
         defer a.free(ids);
+        std.debug.print("PROMPT_SPANS {any}\n", .{p.spans});
         std.debug.print("PROMPT_TEXT {s}\n", .{p.s});
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(a);

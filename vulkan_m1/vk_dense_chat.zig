@@ -5,11 +5,14 @@
 const std = @import("std");
 const tok = @import("tokenizer");
 const dense = @import("vk_dense.zig");
+const reply_splice = @import("reply_splice.zig");
 
 pub const Callback = *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void;
 pub const Span = @import("template").Span;
 
 pub var cached: ?*dense.DenseEngine = null;
+/// The last finished run's exact tokens: a tool call the model wrote does not encode back to the same ones.
+var last_run: reply_splice.Keeper = .{};
 
 pub fn isDenseModel(a: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
     return dense.isDenseModel(a, io, dir);
@@ -67,7 +70,7 @@ pub fn run(
 ) !void {
     var tokenizer = try tok.loadTokenizer(io, a, model);
     defer tokenizer.deinit();
-    const ids = if (spans.len == 0) try tokenizer.encode(a, prompt) else try tokenizer.encodeMasked(a, prompt, spans);
+    const ids = try last_run.promptIds(a, &tokenizer, model, prompt, spans);
     defer a.free(ids);
 
     const max_ctx = maxCtxFromEnv();
@@ -143,6 +146,7 @@ pub fn run(
         next = try eng.forward(&.{next}, true);
         if (do_sha) sha.update(std.mem.sliceAsBytes(eng.logitsBf16()));
     }
+    last_run.keep(a, &tokenizer, model, prompt, spans, ids, generated.items);
     var digest: [32]u8 = undefined;
     sha.final(&digest);
     if (envFlag("TF_VK_PRINT_IDS")) std.debug.print("VK_CHAT_IDS prompt={any} reply={any}\n", .{ ids, generated.items });

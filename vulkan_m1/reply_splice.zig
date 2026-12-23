@@ -50,6 +50,9 @@ pub const Last = struct {
         if (spans.len < l.spans.len) return null;
         for (l.spans, spans[0..l.spans.len]) |x, y| if (x[0] != y[0] or x[1] != y[1]) return null;
         for (spans[l.spans.len..]) |s| {
+            // Nanbeige's template writes the role from the message, so the "assistant" that the last prompt ended with is
+            // content here. The markers around it are still the template's own.
+            if (s[1] <= l.prompt.len and std.mem.eql(u8, prompt[s[0]..s[1]], "assistant")) continue;
             if (s[0] < l.prompt.len) return null;
             if (s[0] < at + turn_end.len and s[1] > at) return null;
         }
@@ -64,6 +67,32 @@ pub fn restSpans(a: std.mem.Allocator, spans: []const Span, at: usize) ![]Span {
     for (spans) |s| if (s[0] >= at) try out.append(a, .{ s[0] - at, s[1] - at });
     return out.toOwnedSlice(a);
 }
+
+/// The last run of one engine, for its next prompt. `tokenizer` is a pointer to a tokenizer.zig Tokenizer.
+pub const Keeper = struct {
+    last: ?Last = null,
+
+    /// The prompt's tokens; the last run's own tokens stand in for the part of the chat it covers. Caller frees.
+    pub fn promptIds(k: *const Keeper, a: std.mem.Allocator, tokenizer: anytype, model: []const u8, prompt: []const u8, spans: []const Span) ![]u32 {
+        if (k.last) |*l| if (l.restAt(model, prompt, spans)) |at| {
+            const rest_spans = try restSpans(a, spans, at);
+            defer a.free(rest_spans);
+            const rest = try tokenizer.encodeMasked(a, prompt[at..], rest_spans);
+            defer a.free(rest);
+            return std.mem.concat(a, u32, &.{ l.ids, rest });
+        };
+        return if (spans.len == 0) tokenizer.encode(a, prompt) else tokenizer.encodeMasked(a, prompt, spans);
+    }
+
+    /// Keeps this run. Without it the next prompt is encoded from its text, so a failure is not an error.
+    pub fn keep(k: *Keeper, a: std.mem.Allocator, tokenizer: anytype, model: []const u8, prompt: []const u8, spans: []const Span, prompt_ids: []const u32, reply_ids: []const u32) void {
+        if (k.last) |*l| l.deinit(a);
+        k.last = null;
+        const text = tokenizer.decode(a, reply_ids, true) catch return;
+        defer a.free(text);
+        k.last = Last.init(a, model, prompt, spans, text, prompt_ids, reply_ids) catch null;
+    }
+};
 
 const t = std.testing;
 const P1 = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n";
@@ -111,6 +140,15 @@ test "a message that spells the markers never matches" {
     try t.expect(l.restAt("m", P1 ++ R ++ TAIL, &.{ S1[0], .{ P1.len, at + 10 } }) == null); // the end is typed text
     try t.expect(l.restAt("m", P1 ++ R ++ TAIL, &.{ S1[0], .{ P1.len - 3, at } }) == null);
     try t.expect(l.restAt("m", P1 ++ R ++ TAIL, &.{}) == null);
+}
+
+test "a role written from the message still matches" {
+    var l = try sample();
+    defer l.deinit(t.allocator);
+    const at = P1.len + R.len;
+    const role = P1.len - "assistant\n".len;
+    try t.expectEqual(@as(?usize, at), l.restAt("m", P1 ++ R ++ TAIL, &.{ S1[0], .{ role, role + 9 }, .{ P1.len, at } }));
+    try t.expect(l.restAt("m", P1 ++ R ++ TAIL, &.{ S1[0], .{ role - 1, role + 9 }, .{ P1.len, at } }) == null); // part of a marker
 }
 
 test "an empty reply is not kept" {

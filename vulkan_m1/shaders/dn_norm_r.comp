@@ -1,0 +1,38 @@
+#version 450
+#include "common.glsl"
+
+// Dense engine RMSNorm of the f32 residual in place: R[t] = bf16(w * (R[t] * rsqrt(mean(R[t]^2) + eps))), kept as f32.
+// Between two runs through the layers of a looped model (Nanbeige 4.3), whose next run starts from the normed state.
+// Dispatch: (n_tok, 1, 1) with 256 threads/group.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer RBuf { float R[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf { float W[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    float eps;
+    uint in_tok;
+} pc;
+
+shared float sh[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint b = (pc.in_tok + gl_WorkGroupID.x) * pc.n;
+    float s = 0.0;
+    for (uint i = tid; i < pc.n; i += 256u) {
+        float v = R[b + i];
+        s = fma(v, v, s);
+    }
+    sh[tid] = s;
+    barrier();
+    for (uint w = 128u; w > 0u; w >>= 1u) {
+        if (tid < w) sh[tid] += sh[tid + w];
+        barrier();
+    }
+    float inv = inversesqrt(sh[0] / float(pc.n) + pc.eps);
+    for (uint i = tid; i < pc.n; i += 256u) {
+        R[b + i] = bf(to_bf16(W[i] * cut(R[b + i] * inv)));
+    }
+}
