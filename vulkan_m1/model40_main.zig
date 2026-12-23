@@ -58,12 +58,15 @@ const c = struct {
         byte_len: usize,
         binding_count: u32,
         pc_bytes: u32,
+        array_mask: u32 = 0,
+        array_count: u32 = 0,
     };
 
     pub extern "c" fn tf_vk_l0_open(pipes: [*]const TfVkSpv, pipe_count: u32) ?*anyopaque;
     pub extern "c" fn tf_vk_l0_close(ctx: *anyopaque) void;
     pub extern "c" fn tf_vk_l0_alloc(ctx: *anyopaque, bytes: usize, out_mapped: *?*anyopaque) i32;
     pub extern "c" fn tf_vk_l0_make_set(ctx: *anyopaque, pipe_id: u32, buf_ids: [*]const i32, count: u32) i32;
+    pub extern "c" fn tf_vk_l0_set_array(ctx: *anyopaque, pipe_id: u32, set_id: i32, binding: u32, buf_ids: [*]const i32, offsets: ?[*]const u64, ranges: ?[*]const u64, n: u32) i32;
     pub extern "c" fn tf_vk_l0_make_set_ranged(ctx: *anyopaque, pipe_id: u32, buf_ids: [*]const i32, offsets: [*]const u64, ranges: [*]const u64, count: u32) i32;
     pub extern "c" fn tf_vk_l0_begin(ctx: *anyopaque) c_int;
     pub extern "c" fn tf_vk_l0_dispatch(ctx: *anyopaque, pipe_id: u32, set_id: i32, pc: *const anyopaque, pc_bytes: u32, gx: u32, gy: u32, gz: u32) void;
@@ -135,6 +138,14 @@ const spv_hc_wb_norm_m2 align(4) = @embedFile("shaders/spv/hc_wb_norm_m2.spv").*
 const spv_bf16_gemv_m2 align(4) = @embedFile("shaders/spv/bf16_gemv_m2.spv").*;
 const spv_moe_combine_m2 align(4) = @embedFile("shaders/spv/moe_combine_shared_m2.spv").*;
 const spv_writeback_m2 align(4) = @embedFile("shaders/spv/writeback_m2.spv").*;
+
+/// MoE pipeline with part-array weight and scale bindings; this harness binds its two halves as parts 0 and 1.
+fn spvMoe(bytes: anytype, bindings: u32, pc_bytes: u32) c.TfVkSpv {
+    var s = spv(bytes, bindings, pc_bytes);
+    s.array_mask = (1 << 1) | (1 << 2);
+    s.array_count = 32;
+    return s;
+}
 
 fn spv(bytes: anytype, bindings: u32, pc_bytes: u32) c.TfVkSpv {
     return .{ .words = @ptrCast(@alignCast(bytes)), .byte_len = bytes.len, .binding_count = bindings, .pc_bytes = pc_bytes };
@@ -946,6 +957,17 @@ const ExpertCache = struct {
         }
     }
 
+    fn bindParts(ec: *const ExpertCache, vk: *anyopaque, pipe: u32, set: i32) !i32 {
+        if (set < 0) return error.VkAllocFailed;
+        const hi: u64 = @max(@as(u64, 1), @as(u64, ec.slots) -| ec.half_slots);
+        const s_ids = [_]i32{ ec.b_s.id, ec.b_s.id };
+        const s_off = [_]u64{ 0, @as(u64, @min(ec.half_slots, ec.slots - 1)) * ec.s_stride };
+        const s_rng = [_]u64{ @as(u64, ec.half_slots) * ec.s_stride, hi * ec.s_stride };
+        if (c.tf_vk_l0_set_array(vk, pipe, set, 1, &[_]i32{ ec.b_w0.id, ec.b_w1.id }, null, null, 2) != 0) return error.VkAllocFailed;
+        if (c.tf_vk_l0_set_array(vk, pipe, set, 2, &s_ids, &s_off, &s_rng, 2) != 0) return error.VkAllocFailed;
+        return set;
+    }
+
     fn init(a: std.mem.Allocator, vk: *anyopaque, cache_mb: usize, mi: u32, d: u32, exp_bits: u8) !ExpertCache {
         const gate_w: u32 = (mi * (d / 8)) * @as(u32, exp_bits);
         const up_w: u32 = gate_w;
@@ -1549,7 +1571,7 @@ pub fn main(init: std.process.Init) !void {
         spv(&spv_gdn_recur, 7, 20),
         spv(&spv_writeback, 3, 12),
         spv(&spv_router_route, 5, 12),
-        if (exp_bits == 2) spv(&spv_moe_q2, 8, 36) else if (exp_bits == 3) spv(&spv_moe_q3, 8, 36) else spv(&spv_moe_nvfp4, 8, 36),
+        if (exp_bits == 2) spvMoe(&spv_moe_q2, 8, 36) else if (exp_bits == 3) spvMoe(&spv_moe_q3, 8, 36) else spvMoe(&spv_moe_nvfp4, 8, 36),
         spv(&spv_swiglu, 3, 4),
         spv(&spv_shared_gua, 8, 8),
         spv(&spv_moe_combine, 3, 8),
@@ -1559,7 +1581,7 @@ pub fn main(init: std.process.Init) !void {
         spv(&spv_ple_conv, 5, 12),
         spv(&spv_router_logits, 4, 8),
         spv(&spv_route_topk, 3, 8),
-        if (exp_bits == 2) spv(&spv_moe_gate_up_silu_q2, 9, 32) else if (exp_bits == 3) spv(&spv_moe_gate_up_silu_q3, 9, 32) else spv(&spv_moe_gate_up_silu, 9, 32),
+        if (exp_bits == 2) spvMoe(&spv_moe_gate_up_silu_q2, 9, 32) else if (exp_bits == 3) spvMoe(&spv_moe_gate_up_silu_q3, 9, 32) else spvMoe(&spv_moe_gate_up_silu, 9, 32),
         spv(&spv_argmax_p1, 4, 4),
         spv(&spv_argmax_p2, 4, 0),
         spv(&spv_q8_gemv_sn, 5, 20),
@@ -1574,8 +1596,8 @@ pub fn main(init: std.process.Init) !void {
         spv(&spv_q4_gemv_sn, 5, 20),
         spv(&spv_q4_gemv_m2, 5, 24),
         spv(&spv_q4_gemv_sn_m2, 5, 24),
-        if (exp_bits == 2) spv(&spv_moe_gate_up_silu_q2_m2, 8, 36) else if (exp_bits == 3) spv(&spv_moe_gate_up_silu_q3_m2, 8, 36) else spv(&spv_moe_gate_up_silu_m2, 8, 36),
-        if (exp_bits == 2) spv(&spv_moe_q2_m2, 7, 36) else if (exp_bits == 3) spv(&spv_moe_q3_m2, 7, 36) else spv(&spv_moe_nvfp4_m2, 7, 36),
+        if (exp_bits == 2) spvMoe(&spv_moe_gate_up_silu_q2_m2, 8, 36) else if (exp_bits == 3) spvMoe(&spv_moe_gate_up_silu_q3_m2, 8, 36) else spvMoe(&spv_moe_gate_up_silu_m2, 8, 36),
+        if (exp_bits == 2) spvMoe(&spv_moe_q2_m2, 7, 36) else if (exp_bits == 3) spvMoe(&spv_moe_q3_m2, 7, 36) else spvMoe(&spv_moe_nvfp4_m2, 7, 36),
         spv(&spv_shared_gua_q4, 8, 8),
         spv(&spv_shared_gua_q4_m2, 8, 8),
         spv(&spv_hc_up_mix_q4, 6, 12),
@@ -1911,8 +1933,8 @@ pub fn main(init: std.process.Init) !void {
     const s_argmax_p2 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_ARGMAX_P2, &[_]i32{ b_am_pv.id, b_am_pi.id, b_am_pnf.id, b_am_out.id }, 4);
     const s_route_topk = c.tf_vk_l0_make_set(vk, c.VK_PIPE_ROUTE_TOPK, &[_]i32{ b_rlog.id, b_picks.id, b_wts.id }, 3);
     const s_pf_topk = c.tf_vk_l0_make_set(vk, c.VK_PIPE_ROUTE_TOPK, &[_]i32{ b_pf_logs.id, b_pf_picks.id, b_pf_wts.id }, 3);
-    const s_moe_gus = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_GATE_UP_SILU, &[_]i32{ b_mixed.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_gate.id, ec.b_gs_up.id, b_picks.id, ec.b_slot_map.id, b_moe_act.id, ec.b_w1.id }, 9);
-    const s_moe_down = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_NVFP4, &[_]i32{ b_moe_act.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_down.id, b_picks.id, ec.b_slot_map.id, b_moe_ys.id, ec.b_w1.id }, 8);
+    const s_moe_gus = try ec.bindParts(vk, c.VK_PIPE_MOE_GATE_UP_SILU, c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_GATE_UP_SILU, &[_]i32{ b_mixed.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_gate.id, ec.b_gs_up.id, b_picks.id, ec.b_slot_map.id, b_moe_act.id, ec.b_w1.id }, 9));
+    const s_moe_down = try ec.bindParts(vk, c.VK_PIPE_MOE_NVFP4, c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_NVFP4, &[_]i32{ b_moe_act.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_down.id, b_picks.id, ec.b_slot_map.id, b_moe_ys.id, ec.b_w1.id }, 8));
     const s_combine = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_COMBINE, &[_]i32{ b_moe_ys.id, b_wts.id, b_mlp_out.id }, 3);
     const s_wb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_WRITEBACK, &[_]i32{ b_h.id, b_mlp_out.id, b_inj.id }, 3);
 
@@ -1949,12 +1971,12 @@ pub fn main(init: std.process.Init) !void {
         s_pf_topk_t1 = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_ROUTE_TOPK, &[_]i32{ b_pf_logs.id, b_pf_picks.id, b_pf_wts.id }, &o_rt, &r_rt, 3);
         const o_mg = [_]u64{ D * 2, 0, 0, 0, 0, PICKS_STRIDE_B, 0, TK * MI * 2, 0 };
         const r_mg = [_]u64{ D * 2, 0, 0, 0, 0, PICKS_STRIDE_B, 0, TK * MI * 2, 0 };
-        s_moe_gus_t1 = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_MOE_GATE_UP_SILU, &[_]i32{ b_mixed.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_gate.id, ec.b_gs_up.id, b_picks.id, ec.b_slot_map.id, b_moe_act.id, ec.b_w1.id }, &o_mg, &r_mg, 9);
+        s_moe_gus_t1 = try ec.bindParts(vk, c.VK_PIPE_MOE_GATE_UP_SILU, c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_MOE_GATE_UP_SILU, &[_]i32{ b_mixed.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_gate.id, ec.b_gs_up.id, b_picks.id, ec.b_slot_map.id, b_moe_act.id, ec.b_w1.id }, &o_mg, &r_mg, 9));
         const o_md = [_]u64{ TK * MI * 2, 0, 0, 0, PICKS_STRIDE_B, 0, TK * D * 2, 0 };
         const r_md = [_]u64{ TK * MI * 2, 0, 0, 0, PICKS_STRIDE_B, 0, TK * D * 2, 0 };
-        s_moe_down_t1 = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_MOE_NVFP4, &[_]i32{ b_moe_act.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_down.id, b_picks.id, ec.b_slot_map.id, b_moe_ys.id, ec.b_w1.id }, &o_md, &r_md, 8);
-        s_moe_gus_m2 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_GATE_UP_SILU_M2, &[_]i32{ b_mixed.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_gate.id, ec.b_gs_up.id, ec.b_union.id, b_moe_act.id, ec.b_w1.id }, 8);
-        s_moe_down_m2 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_NVFP4_M2, &[_]i32{ b_moe_act.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_down.id, ec.b_union.id, b_moe_ys.id, ec.b_w1.id }, 7);
+        s_moe_down_t1 = try ec.bindParts(vk, c.VK_PIPE_MOE_NVFP4, c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_MOE_NVFP4, &[_]i32{ b_moe_act.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_down.id, b_picks.id, ec.b_slot_map.id, b_moe_ys.id, ec.b_w1.id }, &o_md, &r_md, 8));
+        s_moe_gus_m2 = try ec.bindParts(vk, c.VK_PIPE_MOE_GATE_UP_SILU_M2, c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_GATE_UP_SILU_M2, &[_]i32{ b_mixed.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_gate.id, ec.b_gs_up.id, ec.b_union.id, b_moe_act.id, ec.b_w1.id }, 8));
+        s_moe_down_m2 = try ec.bindParts(vk, c.VK_PIPE_MOE_NVFP4_M2, c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_NVFP4_M2, &[_]i32{ b_moe_act.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_down.id, ec.b_union.id, b_moe_ys.id, ec.b_w1.id }, 7));
         s_combine_m2 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_COMBINE_M2, &[_]i32{ b_moe_ys.id, b_wts.id, b_mlp_out.id }, 3);
         s_wb_m2 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_WRITEBACK_M2, &[_]i32{ b_h.id, b_mlp_out.id, b_inj.id }, 3);
         const o_cb = [_]u64{ TK * D * 2, PICKS_STRIDE_B, D * 2 };

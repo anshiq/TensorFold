@@ -33,6 +33,8 @@ typedef struct {
     VkPipeline pipe;
     uint32_t bindings;
     uint32_t pc_bytes;
+    uint32_t array_mask;
+    uint32_t array_count;
 } VkPipe;
 
 typedef struct {
@@ -49,6 +51,8 @@ typedef struct {
     VkFence fence;
     VkQueryPool qpool;
     float ts_period;
+    uint64_t max_ssbo;
+    uint64_t ssbo_align;
     VkDescriptorPool desc_pool;
     VkPipe pipes[MAX_PIPES];
     uint32_t pipe_count;
@@ -130,6 +134,8 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
     vkGetPhysicalDeviceMemoryProperties(c->phys, &c->mem_props);
 
     c->ts_period = props2.properties.limits.timestampPeriod;
+    c->max_ssbo = props2.properties.limits.maxStorageBufferRange;
+    c->ssbo_align = props2.properties.limits.minStorageBufferOffsetAlignment;
     fprintf(stderr, "VK_CAPS device=\"%s\" api=%u.%u.%u subgroup=%u sg_ops=0x%x "
             "s8=%u s16=%u f16=%u i8=%u bda=%u timeline=%u max_ssbo=%u max_shm=%u\n",
             props2.properties.deviceName,
@@ -146,6 +152,34 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
         fprintf(stderr, "VK_HEAP idx=%u mb=%.1f flags=0x%x\n",
                 i, (double)c->mem_props.memoryHeaps[i].size / (1024.0 * 1024.0),
                 c->mem_props.memoryHeaps[i].flags);
+    }
+
+    /* Part-array pipelines need dynamic SSBO array indexing and more storage buffers; fail here when missing. */
+    {
+        const VkPhysicalDeviceLimits *lim = &props2.properties.limits;
+        uint32_t need = 0, uses_arrays = 0;
+        for (uint32_t i = 0; i < pipe_count; ++i) {
+            uint32_t n = 0;
+            for (uint32_t j = 0; j < pipes[i].binding_count; ++j) {
+                int is_array = pipes[i].array_count > 1 && ((pipes[i].array_mask >> j) & 1u);
+                n += is_array ? pipes[i].array_count : 1u;
+                uses_arrays |= (uint32_t)is_array;
+            }
+            if (n > need) need = n;
+        }
+        fprintf(stderr, "VK_LIMITS stage_ssbo=%u set_ssbo=%u stage_res=%u ssbo_dyn_index=%u need_ssbo=%u\n",
+                lim->maxPerStageDescriptorStorageBuffers, lim->maxDescriptorSetStorageBuffers,
+                lim->maxPerStageResources, f2.features.shaderStorageBufferArrayDynamicIndexing, need);
+        if (uses_arrays && !f2.features.shaderStorageBufferArrayDynamicIndexing) {
+            fprintf(stderr, "VK_L0_ERR device lacks shaderStorageBufferArrayDynamicIndexing, needed by the MoE shaders\n");
+            goto fail;
+        }
+        if (need > lim->maxPerStageDescriptorStorageBuffers || need > lim->maxDescriptorSetStorageBuffers ||
+            need > lim->maxPerStageResources) {
+            fprintf(stderr, "VK_L0_ERR a pipeline needs %u storage buffers, over the device limits (stage %u, set %u, resources %u)\n",
+                    need, lim->maxPerStageDescriptorStorageBuffers, lim->maxDescriptorSetStorageBuffers, lim->maxPerStageResources);
+            goto fail;
+        }
     }
 
     uint32_t nq = 0;
@@ -181,16 +215,21 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
         .queueCount = 1,
         .pQueuePriorities = &prio,
     };
+    VkPhysicalDeviceFeatures en10 = {
+        .shaderStorageBufferArrayDynamicIndexing = f2.features.shaderStorageBufferArrayDynamicIndexing,
+    };
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .pNext = &en11,
+        .pEnabledFeatures = &en10,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &qci,
     };
     CHECK(vkCreateDevice(c->phys, &dci, NULL, &c->device));
     vkGetDeviceQueue(c->device, c->family, 0, &c->queue);
 
-    VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, MAX_SETS * 8 };
+    /* + room for 32 sets with two 32-entry part arrays each. */
+    VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, MAX_SETS * 8 + 32 * 2 * 32 };
     VkDescriptorPoolCreateInfo dpci = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets = MAX_SETS,
@@ -206,7 +245,7 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
             b[j] = (VkDescriptorSetLayoutBinding){
                 .binding = j,
                 .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                .descriptorCount = 1,
+                .descriptorCount = ((pipes[i].array_mask >> j) & 1u) ? pipes[i].array_count : 1u,
                 .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
             };
         }
@@ -252,6 +291,8 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
         CHECK(pr);
         c->pipes[i].bindings = pipes[i].binding_count;
         c->pipes[i].pc_bytes = pipes[i].pc_bytes;
+        c->pipes[i].array_mask = pipes[i].array_count > 1 ? pipes[i].array_mask : 0;
+        c->pipes[i].array_count = pipes[i].array_count > 1 ? pipes[i].array_count : 1;
     }
 
     VkCommandPoolCreateInfo cci = {
@@ -382,27 +423,76 @@ int32_t tf_vk_l0_make_set_ranged(void *opaque, uint32_t pipe_id, const int32_t *
     };
     VkDescriptorSet ds = VK_NULL_HANDLE;
     if (vkAllocateDescriptorSets(c->device, &dsai, &ds) != VK_SUCCESS) return -1;
-    VkDescriptorBufferInfo infos[16];
+    VkDescriptorBufferInfo infos[16 + 64];
     VkWriteDescriptorSet writes[16];
+    uint32_t ninfo = 0;
     for (uint32_t i = 0; i < count; ++i) {
         int32_t bid = buf_ids[i];
         if (bid < 0 || (uint32_t)bid >= c->buf_count) return -1;
         uint64_t off = offsets ? offsets[i] : 0;
         uint64_t rng = (ranges && ranges[i] > 0) ? ranges[i] : (c->bufs[bid].size - off);
-        infos[i] = (VkDescriptorBufferInfo){ c->bufs[bid].buffer, off, rng };
+        uint32_t cnt = ((c->pipes[pipe_id].array_mask >> i) & 1u) ? c->pipes[pipe_id].array_count : 1u;
+        if (ninfo + cnt > 16 + 64) return -1;
+        /* An array binding gets a placeholder here; tf_vk_l0_set_array gives it its parts before any dispatch. */
+        if (cnt > 1 && rng > c->max_ssbo) rng = c->max_ssbo;
+        if (rng > c->max_ssbo)
+            /* A binding over maxStorageBufferRange is invalid Vulkan; some drivers read it as zeros. */
+            fprintf(stderr, "VK_WARN binding over maxStorageBufferRange: pipe=%u binding=%u buf=%d off=%llu range_mb=%.1f limit_mb=%.1f\n", pipe_id, i, bid, (unsigned long long)off, rng / 1048576.0, c->max_ssbo / 1048576.0);
+        for (uint32_t e = 0; e < cnt; ++e) infos[ninfo + e] = (VkDescriptorBufferInfo){ c->bufs[bid].buffer, off, rng };
         writes[i] = (VkWriteDescriptorSet){
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstSet = ds,
             .dstBinding = i,
-            .descriptorCount = 1,
+            .descriptorCount = cnt,
             .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            .pBufferInfo = &infos[i],
+            .pBufferInfo = &infos[ninfo],
         };
+        ninfo += cnt;
     }
     vkUpdateDescriptorSets(c->device, count, writes, 0, NULL);
     int32_t sid = (int32_t)c->set_count++;
     c->sets[sid] = ds;
     return sid;
+}
+
+int32_t tf_vk_l0_set_array(void *opaque, uint32_t pipe_id, int32_t set_id, uint32_t binding, const int32_t *buf_ids,
+                           const uint64_t *offsets, const uint64_t *ranges, uint32_t n) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c || pipe_id >= c->pipe_count || set_id < 0 || (uint32_t)set_id >= c->set_count || n == 0) return -1;
+    if (((c->pipes[pipe_id].array_mask >> binding) & 1u) == 0) return -1;
+    uint32_t cnt = c->pipes[pipe_id].array_count;
+    VkDescriptorBufferInfo infos[64];
+    if (cnt > 64) return -1;
+    for (uint32_t e = 0; e < cnt; ++e) {
+        uint32_t k = e < n ? e : n - 1;
+        int32_t bid = buf_ids[k];
+        if (bid < 0 || (uint32_t)bid >= c->buf_count) return -1;
+        uint64_t off = offsets ? offsets[k] : 0;
+        uint64_t rng = (ranges && ranges[k] > 0) ? ranges[k] : (c->bufs[bid].size - off);
+        if (rng > c->max_ssbo)
+            fprintf(stderr, "VK_WARN binding over maxStorageBufferRange: pipe=%u binding=%u[%u] buf=%d range_mb=%.1f limit_mb=%.1f\n", pipe_id, binding, e, bid, rng / 1048576.0, c->max_ssbo / 1048576.0);
+        infos[e] = (VkDescriptorBufferInfo){ c->bufs[bid].buffer, off, rng };
+    }
+    VkWriteDescriptorSet w = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = c->sets[set_id],
+        .dstBinding = binding,
+        .descriptorCount = cnt,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .pBufferInfo = infos,
+    };
+    vkUpdateDescriptorSets(c->device, 1, &w, 0, NULL);
+    return 0;
+}
+
+uint64_t tf_vk_l0_max_storage_range(void *opaque) {
+    VkCtx *c = (VkCtx *)opaque;
+    return c ? c->max_ssbo : 0;
+}
+
+uint64_t tf_vk_l0_storage_offset_align(void *opaque) {
+    VkCtx *c = (VkCtx *)opaque;
+    return c ? c->ssbo_align : 0;
 }
 
 int32_t tf_vk_l0_make_set(void *opaque, uint32_t pipe_id, const int32_t *buf_ids, uint32_t count) {

@@ -8,13 +8,15 @@
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer XBuf { uvec4 X8[]; };
-layout(set = 0, binding = 1) readonly buffer WBuf0 { uvec2 W8_0[]; };
-layout(set = 0, binding = 2) readonly buffer SBuf { uint8_t S[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf0 { uvec2 d[]; } W8A[TF_CACHE_PARTS];  // expert-cache weight parts
+layout(set = 0, binding = 2) readonly buffer SBuf { uint8_t d[]; } SA[TF_CACHE_PARTS];  // scales of the same parts
+#define W8_0 W8A[part].d
+#define W8_1 W8A[part].d
+#define S SA[part].d
 layout(set = 0, binding = 3) readonly buffer GsBuf { float GS[]; };
 layout(set = 0, binding = 4) readonly buffer IdBuf { uint IDS[]; };
 layout(set = 0, binding = 5) readonly buffer MapBuf { uint SLOT_MAP[]; };
 layout(set = 0, binding = 6) writeonly buffer OutBuf { uint16_t OUT[]; };
-layout(set = 0, binding = 7) readonly buffer WBuf1 { uvec2 W8_1[]; };
 
 layout(push_constant) uniform PC {
     uint slots;
@@ -62,10 +64,12 @@ void main() {
 
     uint K = pc.k;
     uint ks = K >> 4u;
-    bool use_hi = (pslot >= pc.half_slots);
-    uint local_slot = use_hi ? (pslot - pc.half_slots) : pslot;
+    // The cache is split into parts of half_slots slots, each bound within maxStorageBufferRange.
+    uint part = pslot / pc.half_slots;
+    uint local_slot = pslot - part * pc.half_slots;
+    bool use_hi = false;
     uint w8_base = (local_slot * pc.w_stride_bytes + pc.w_proj_off) >> 3u;
-    uint s_base = pslot * pc.s_stride_bytes + pc.s_proj_off;
+    uint s_base = local_slot * pc.s_stride_bytes + pc.s_proj_off;
     float gs = GS[pslot];
     uint x8_base = ((slot / pc.repeat) * K) >> 3u;
 

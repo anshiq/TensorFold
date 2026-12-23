@@ -68,6 +68,8 @@ typedef struct TfVkSpv {
     size_t byte_len;
     uint32_t binding_count;
     uint32_t pc_bytes;
+    uint32_t array_mask;   /* bit j: binding j is an array of array_count buffers (expert-cache parts) */
+    uint32_t array_count;
 } TfVkSpv;
 
 void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count);
@@ -75,6 +77,14 @@ void tf_vk_l0_close(void *ctx);
 
 /* Allocate a persistently mapped HOST_VISIBLE|HOST_COHERENT storage buffer. Returns handle >= 0 or -1. */
 int32_t tf_vk_l0_alloc(void *ctx, size_t bytes, void **out_mapped);
+
+/* maxStorageBufferRange and minStorageBufferOffsetAlignment of the device: no binding may be larger. */
+uint64_t tf_vk_l0_max_storage_range(void *ctx);
+uint64_t tf_vk_l0_storage_offset_align(void *ctx);
+
+/* Fills array binding `binding`: element i gets buf_ids[min(i, n-1)] (NULL or 0 range = whole). 0 or -1. */
+int32_t tf_vk_l0_set_array(void *ctx, uint32_t pipe_id, int32_t set_id, uint32_t binding, const int32_t *buf_ids,
+                           const uint64_t *offsets, const uint64_t *ranges, uint32_t n);
 
 /* Allocate and write a descriptor set once at init. Returns set_id >= 0 or -1. */
 int32_t tf_vk_l0_make_set(void *ctx, uint32_t pipe_id, const int32_t *buf_ids, uint32_t count);

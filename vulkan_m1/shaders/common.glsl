@@ -5,6 +5,8 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 
+#define TF_CACHE_PARTS 32
+
 float bf(uint16_t bits) {
     return uintBitsToFloat(uint(bits) << 16u);
 }

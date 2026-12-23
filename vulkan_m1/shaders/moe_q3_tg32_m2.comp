@@ -6,12 +6,14 @@
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer XBuf { uvec4 X8[]; };
-layout(set = 0, binding = 1) readonly buffer WBuf0 { uint16_t W3_0[]; };
-layout(set = 0, binding = 2) readonly buffer SBuf { uint8_t S[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf0 { uint16_t d[]; } W3A[TF_CACHE_PARTS];  // expert-cache weight parts
+layout(set = 0, binding = 2) readonly buffer SBuf { uint8_t d[]; } SA[TF_CACHE_PARTS];  // scales of the same parts
+#define W3_0 W3A[part].d
+#define W3_1 W3A[part].d
+#define S SA[part].d
 layout(set = 0, binding = 3) readonly buffer GsBuf { float GS[]; };
 layout(set = 0, binding = 4) readonly buffer UnionBuf { uvec4 UNION[]; };
 layout(set = 0, binding = 5) writeonly buffer OutBuf { uint16_t OUT[]; };
-layout(set = 0, binding = 6) readonly buffer WBuf1 { uint16_t W3_1[]; };
 
 layout(push_constant) uniform PC {
     uint n_uniq;
@@ -75,12 +77,12 @@ void dot16_quad_q3(uvec2 p0, uvec2 p1, uvec2 p2, uvec2 p3, uvec4 xa, uvec4 xb,
     d3 += dot8_q3(p3.y, b0, b1, b2, b3, b4, b5, b6, b7);
 }
 
-uvec2 load_q3_0(uint idx) {
+uvec2 load_q3_0(uint part, uint idx) {
     uint h0 = uint(W3_0[idx]), h1 = uint(W3_0[idx + 1u]), h2 = uint(W3_0[idx + 2u]);
     return uvec2(h0 | ((h1 & 0xffu) << 16u), (h1 >> 8u) | (h2 << 8u));
 }
 
-uvec2 load_q3_1(uint idx) {
+uvec2 load_q3_1(uint part, uint idx) {
     uint h0 = uint(W3_1[idx]), h1 = uint(W3_1[idx + 1u]), h2 = uint(W3_1[idx + 2u]);
     return uvec2(h0 | ((h1 & 0xffu) << 16u), (h1 >> 8u) | (h2 << 8u));
 }
@@ -101,10 +103,12 @@ void main() {
 
     uint K = pc.k;
     uint ks = K >> 4u;
-    bool use_hi = (pslot >= pc.half_slots);
-    uint local_slot = use_hi ? (pslot - pc.half_slots) : pslot;
+    // The cache is split into parts of half_slots slots, each bound within maxStorageBufferRange.
+    uint part = pslot / pc.half_slots;
+    uint local_slot = pslot - part * pc.half_slots;
+    bool use_hi = false;
     uint w3_base = (local_slot * pc.w_stride_bytes + pc.w_proj_off) >> 1u;
-    uint s_base = pslot * pc.s_stride_bytes + pc.s_proj_off;
+    uint s_base = local_slot * pc.s_stride_bytes + pc.s_proj_off;
     float gs = GS[pslot];
 
     uint c0 = col0;
@@ -124,8 +128,8 @@ void main() {
         if (use_hi) {
             for (uint blk = lane; blk < ks; blk += 16u) {
                 uint b3 = blk * 3u;
-                uvec2 p0 = load_q3_1(w0_row + b3), p1 = load_q3_1(w1_row + b3);
-                uvec2 p2 = load_q3_1(w2_row + b3), p3 = load_q3_1(w3_row + b3);
+                uvec2 p0 = load_q3_1(part, w0_row + b3), p1 = load_q3_1(part, w1_row + b3);
+                uvec2 p2 = load_q3_1(part, w2_row + b3), p3 = load_q3_1(part, w3_row + b3);
                 float sc0 = fp8_e4m3_pos(S[s0_row + blk]), sc1 = fp8_e4m3_pos(S[s1_row + blk]);
                 float sc2 = fp8_e4m3_pos(S[s2_row + blk]), sc3 = fp8_e4m3_pos(S[s3_row + blk]);
                 float d0, d1, d2, d3;
@@ -139,8 +143,8 @@ void main() {
         } else {
             for (uint blk = lane; blk < ks; blk += 16u) {
                 uint b3 = blk * 3u;
-                uvec2 p0 = load_q3_0(w0_row + b3), p1 = load_q3_0(w1_row + b3);
-                uvec2 p2 = load_q3_0(w2_row + b3), p3 = load_q3_0(w3_row + b3);
+                uvec2 p0 = load_q3_0(part, w0_row + b3), p1 = load_q3_0(part, w1_row + b3);
+                uvec2 p2 = load_q3_0(part, w2_row + b3), p3 = load_q3_0(part, w3_row + b3);
                 float sc0 = fp8_e4m3_pos(S[s0_row + blk]), sc1 = fp8_e4m3_pos(S[s1_row + blk]);
                 float sc2 = fp8_e4m3_pos(S[s2_row + blk]), sc3 = fp8_e4m3_pos(S[s3_row + blk]);
                 float d0, d1, d2, d3;
@@ -173,7 +177,7 @@ void main() {
             for (uint blk = lane; blk < ks; blk += 16u) {
                 uint b3 = blk * 3u;
                 float d0, d1, d2, d3;
-                dot16_quad_q3(load_q3_1(w0_row + b3), load_q3_1(w1_row + b3), load_q3_1(w2_row + b3), load_q3_1(w3_row + b3),
+                dot16_quad_q3(load_q3_1(part, w0_row + b3), load_q3_1(part, w1_row + b3), load_q3_1(part, w2_row + b3), load_q3_1(part, w3_row + b3),
                               X8[x8_base + (blk << 1u)], X8[x8_base + (blk << 1u) + 1u], d0, d1, d2, d3);
                 t0 = fma(d0, fp8_e4m3_pos(S[s0_row + blk]), t0); t1 = fma(d1, fp8_e4m3_pos(S[s1_row + blk]), t1);
                 t2 = fma(d2, fp8_e4m3_pos(S[s2_row + blk]), t2); t3 = fma(d3, fp8_e4m3_pos(S[s3_row + blk]), t3);
@@ -182,7 +186,7 @@ void main() {
             for (uint blk = lane; blk < ks; blk += 16u) {
                 uint b3 = blk * 3u;
                 float d0, d1, d2, d3;
-                dot16_quad_q3(load_q3_0(w0_row + b3), load_q3_0(w1_row + b3), load_q3_0(w2_row + b3), load_q3_0(w3_row + b3),
+                dot16_quad_q3(load_q3_0(part, w0_row + b3), load_q3_0(part, w1_row + b3), load_q3_0(part, w2_row + b3), load_q3_0(part, w3_row + b3),
                               X8[x8_base + (blk << 1u)], X8[x8_base + (blk << 1u) + 1u], d0, d1, d2, d3);
                 t0 = fma(d0, fp8_e4m3_pos(S[s0_row + blk]), t0); t1 = fma(d1, fp8_e4m3_pos(S[s1_row + blk]), t1);
                 t2 = fma(d2, fp8_e4m3_pos(S[s2_row + blk]), t2); t3 = fma(d3, fp8_e4m3_pos(S[s3_row + blk]), t3);

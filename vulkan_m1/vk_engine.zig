@@ -70,12 +70,17 @@ const c = struct {
         byte_len: usize,
         binding_count: u32,
         pc_bytes: u32,
+        array_mask: u32 = 0,
+        array_count: u32 = 0,
     };
 
     pub extern "c" fn tf_vk_l0_open(pipes: [*]const TfVkSpv, pipe_count: u32) ?*anyopaque;
     pub extern "c" fn tf_vk_l0_close(ctx: *anyopaque) void;
     pub extern "c" fn tf_vk_l0_alloc(ctx: *anyopaque, bytes: usize, out_mapped: *?*anyopaque) i32;
     pub extern "c" fn tf_vk_l0_make_set(ctx: *anyopaque, pipe_id: u32, buf_ids: [*]const i32, count: u32) i32;
+    pub extern "c" fn tf_vk_l0_max_storage_range(ctx: *anyopaque) u64;
+    pub extern "c" fn tf_vk_l0_storage_offset_align(ctx: *anyopaque) u64;
+    pub extern "c" fn tf_vk_l0_set_array(ctx: *anyopaque, pipe_id: u32, set_id: i32, binding: u32, buf_ids: [*]const i32, offsets: ?[*]const u64, ranges: ?[*]const u64, n: u32) i32;
     pub extern "c" fn tf_vk_l0_make_set_ranged(ctx: *anyopaque, pipe_id: u32, buf_ids: [*]const i32, offsets: [*]const u64, ranges: [*]const u64, count: u32) i32;
     pub extern "c" fn tf_vk_l0_begin(ctx: *anyopaque) c_int;
     pub extern "c" fn tf_vk_l0_dispatch(ctx: *anyopaque, pipe_id: u32, set_id: i32, pc: *const anyopaque, pc_bytes: u32, gx: u32, gy: u32, gz: u32) void;
@@ -163,6 +168,17 @@ fn spv(bytes: anytype, bindings: u32, pc_bytes: u32) c.TfVkSpv {
     return .{ .words = @ptrCast(@alignCast(bytes)), .byte_len = bytes.len, .binding_count = bindings, .pc_bytes = pc_bytes };
 }
 
+/// Expert-cache parts a MoE shader binds (TF_CACHE_PARTS in shaders/common.glsl).
+const CACHE_PARTS: u32 = 32;
+
+/// A MoE pipeline: binding 1 (weights) and binding 2 (scales) are arrays of CACHE_PARTS cache parts.
+fn spvMoe(bytes: anytype, bindings: u32, pc_bytes: u32) c.TfVkSpv {
+    var s = spv(bytes, bindings, pc_bytes);
+    s.array_mask = (1 << 1) | (1 << 2);
+    s.array_count = CACHE_PARTS;
+    return s;
+}
+
 inline fn bf(bits: u16) f32 {
     return @bitCast(@as(u32, bits) << 16);
 }
@@ -239,6 +255,60 @@ const VkBuf = struct {
 };
 
 const Q8Mat = struct { n: u32, k: u32, w: VkBuf, s: VkBuf, b: VkBuf };
+
+/// Output head as row chunks whose weight, scale and bias bindings each fit maxStorageBufferRange.
+const LmSets = struct {
+    const MAX = 16;
+    count: u32 = 0,
+    set: [MAX]i32 = @splat(-1),
+    row0: [MAX]u32 = @splat(0),
+    rows: [MAX]u32 = @splat(0),
+
+    fn make(vk: *anyopaque, pipe: u32, x_id: i32, m: Q8Mat, y_id: i32) !LmSets {
+        var out: LmSets = .{};
+        const limit: usize = @intCast(c.tf_vk_l0_max_storage_range(vk));
+        if (m.w.len <= limit and m.s.len <= limit and m.b.len <= limit) {
+            out.count = 1;
+            out.set[0] = c.tf_vk_l0_make_set(vk, pipe, &[_]i32{ x_id, m.w.id, m.s.id, m.b.id, y_id }, 5);
+            out.rows[0] = m.n;
+            return out;
+        }
+        const w_row: usize = m.w.len / m.n;
+        const s_row: usize = m.s.len / m.n;
+        const align_bytes: usize = @max(@as(usize, 1), @as(usize, @intCast(c.tf_vk_l0_storage_offset_align(vk))));
+        // Whole workgroups (16 rows) and offsets on the device's alignment: rows in multiples of 256.
+        var per: usize = (limit / @max(w_row, s_row)) / 256 * 256;
+        while (per > 0 and ((per * w_row) % align_bytes != 0 or (per * s_row) % align_bytes != 0)) per -= 256;
+        if (per == 0) return error.VkBindingLimit;
+        var row0: usize = 0;
+        while (row0 < m.n) {
+            if (out.count == MAX) return error.VkBindingLimit;
+            const rows = @min(per, m.n - row0);
+            const offs = [_]u64{ 0, row0 * w_row, row0 * s_row, row0 * s_row, 0 };
+            const rngs = [_]u64{ 0, rows * w_row, rows * s_row, rows * s_row, 0 };
+            const sid = c.tf_vk_l0_make_set_ranged(vk, pipe, &[_]i32{ x_id, m.w.id, m.s.id, m.b.id, y_id }, &offs, &rngs, 5);
+            if (sid < 0) return error.VkAllocFailed;
+            out.set[out.count] = sid;
+            out.row0[out.count] = @intCast(row0);
+            out.rows[out.count] = @intCast(rows);
+            out.count += 1;
+            row0 += rows;
+        }
+        std.debug.print("VK_LM_HEAD chunks={d} rows_per_chunk={d} (binding limit {d} MB)\n", .{ out.count, per, limit >> 20 });
+        return out;
+    }
+
+    /// Dispatches every chunk with `pc` (a PcQ8 or PcQ8M2 for the whole head), then one barrier.
+    fn dispatch(l: *const LmSets, vk: *anyopaque, pipe: u32, pc: anytype) void {
+        for (0..l.count) |i| {
+            var p = pc;
+            p.n = l.rows[i];
+            p.out_off = pc.out_off + l.row0[i];
+            c.tf_vk_l0_dispatch_nb(vk, pipe, l.set[i], &p, @sizeOf(@TypeOf(p)), (l.rows[i] + 15) / 16, 1, 1);
+        }
+        c.tf_vk_l0_barrier(vk);
+    }
+};
 
 fn loadQ8Chunked(vk: *anyopaque, r: *reader_mod.Reader, name: []const u8, n: u32, k: u32, scratch: []u8) !Q8Mat {
     const elems: usize = @as(usize, n) * @as(usize, k);
@@ -566,6 +636,9 @@ const ExpertCache = struct {
     gate_s: u32,
     up_s: u32,
     down_s: u32,
+    /// Weights in n_parts parts of half_slots slots, each within maxStorageBufferRange; b_w0/b_w1 alias parts 0/1.
+    w_parts: [CACHE_PARTS]VkBuf,
+    n_parts: u32,
     b_w0: VkBuf,
     b_w1: VkBuf,
     b_s: VkBuf,
@@ -1120,8 +1193,8 @@ const ExpertCache = struct {
         const wdst: []u8 = if (m.is_stage)
             ec.stage_w[sl * ec.w_stride + w_off ..][0..w_len]
         else blk: {
-            const wbuf = if (sl >= ec.half_slots) ec.b_w1 else ec.b_w0;
-            const local_sl: usize = if (sl >= ec.half_slots) sl - ec.half_slots else sl;
+            const wbuf = ec.w_parts[sl / ec.half_slots];
+            const local_sl: usize = sl % ec.half_slots;
             break :blk wbuf.ptr[local_sl * ec.w_stride + w_off ..][0..w_len];
         };
         const sdst: []u8 = if (m.is_stage)
@@ -1232,6 +1305,26 @@ const ExpertCache = struct {
         }
     }
 
+    /// Points the part arrays of a MoE set (binding 1: weights, binding 2: scale windows) at the cache parts.
+    fn bindParts(ec: *const ExpertCache, vk: *anyopaque, pipe: u32, set: i32) !i32 {
+        if (set < 0) return error.VkAllocFailed;
+        var ids: [CACHE_PARTS]i32 = undefined;
+        var s_ids: [CACHE_PARTS]i32 = undefined;
+        var s_off: [CACHE_PARTS]u64 = undefined;
+        var s_rng: [CACHE_PARTS]u64 = undefined;
+        for (0..ec.n_parts) |p| {
+            ids[p] = ec.w_parts[p].id;
+            s_ids[p] = ec.b_s.id;
+            const first: u64 = @as(u64, p) * ec.half_slots;
+            const count: u64 = @max(@as(u64, 1), @min(@as(u64, ec.half_slots), @as(u64, ec.slots) -| first));
+            s_off[p] = @min(first, ec.slots - 1) * ec.s_stride;
+            s_rng[p] = count * ec.s_stride;
+        }
+        if (c.tf_vk_l0_set_array(vk, pipe, set, 1, &ids, null, null, ec.n_parts) != 0) return error.VkAllocFailed;
+        if (c.tf_vk_l0_set_array(vk, pipe, set, 2, &s_ids, &s_off, &s_rng, ec.n_parts) != 0) return error.VkAllocFailed;
+        return set;
+    }
+
     fn init(a: std.mem.Allocator, vk: *anyopaque, cache_mb: usize, mi: u32, d: u32, exp_bits: u8) !ExpertCache {
         const gate_w: u32 = (mi * (d / 8)) * @as(u32, exp_bits);
         const up_w: u32 = gate_w;
@@ -1242,16 +1335,34 @@ const ExpertCache = struct {
         const down_s: u32 = d * (mi / 16);
         const s_stride: u32 = gate_s + up_s + down_s;
         const per_slot: usize = @as(usize, w_stride) + @as(usize, s_stride) + 12;
-        const max_per_ssbo: u32 = @intCast((@as(usize, 2040) * 1024 * 1024) / w_stride);
-        const max_slots: u32 = max_per_ssbo * 2;
+        // No weight part or scale window may pass maxStorageBufferRange, which some drivers read as zeros.
+        const ssbo_limit: usize = @min(@as(usize, 2040) * 1024 * 1024, @as(usize, @intCast(c.tf_vk_l0_max_storage_range(vk))));
+        const part_slots: u32 = @intCast(@min(ssbo_limit / w_stride, ssbo_limit / s_stride));
+        if (part_slots == 0) return error.VkBindingLimit;
+        // Scale windows start at multiples of part_slots * s_stride.
+        const s_align: usize = @max(@as(usize, 1), @as(usize, @intCast(c.tf_vk_l0_storage_offset_align(vk))));
+        if ((@as(usize, part_slots) * s_stride) % s_align != 0) return error.VkBindingLimit;
+        // The legacy two-half slot cap, so a device with a large binding limit keeps the two-part layout.
+        const legacy_max_slots: u32 = @intCast(((@as(usize, 2040) * 1024 * 1024) / w_stride) * 2);
+        const max_slots: u32 = @min(part_slots * CACHE_PARTS, legacy_max_slots);
         const want_slots: u32 = @intCast(@max(@as(usize, 16), (cache_mb * 1024 * 1024) / per_slot));
         const slots = @min(want_slots, max_slots);
-        const half_slots: u32 = (slots + 1) / 2;
-        const hi_slots: u32 = @max(@as(u32, 1), slots - half_slots);
+        // Two parts split the slots evenly; with more, every part but the last holds part_slots slots.
+        const needed: u32 = (slots + part_slots - 1) / part_slots;
+        const n_parts: u32 = @max(@as(u32, 2), needed);
+        const half_slots: u32 = if (needed <= 2) (slots + 1) / 2 else part_slots;
 
-        const b_w0 = try VkBuf.alloc(vk, @as(usize, half_slots) * w_stride);
-        const b_w1 = try VkBuf.alloc(vk, @as(usize, hi_slots) * w_stride);
+        var w_parts: [CACHE_PARTS]VkBuf = undefined;
+        for (0..n_parts) |p| {
+            const first: u32 = @as(u32, @intCast(p)) * half_slots;
+            const count: u32 = @max(@as(u32, 1), @min(half_slots, slots -| first));
+            w_parts[p] = try VkBuf.alloc(vk, @as(usize, count) * w_stride);
+        }
+        for (n_parts..CACHE_PARTS) |p| w_parts[p] = w_parts[0];
+        const b_w0 = w_parts[0];
+        const b_w1 = w_parts[if (n_parts > 1) 1 else 0];
         const b_s = try VkBuf.alloc(vk, @as(usize, slots) * s_stride);
+        if (n_parts > 2) std.debug.print("VK_EXPERT_CACHE parts={d} slots_per_part={d} (binding limit {d} MB)\n", .{ n_parts, half_slots, ssbo_limit >> 20 });
         const b_gs_gate = try VkBuf.alloc(vk, @as(usize, slots) * 4);
         const b_gs_up = try VkBuf.alloc(vk, @as(usize, slots) * 4);
         const b_gs_down = try VkBuf.alloc(vk, @as(usize, slots) * 4);
@@ -1268,6 +1379,8 @@ const ExpertCache = struct {
         return .{
             .slots = slots,
             .half_slots = half_slots,
+            .w_parts = w_parts,
+            .n_parts = n_parts,
             .exp_bits = exp_bits,
             .w_stride = w_stride,
             .s_stride = s_stride,
@@ -1423,8 +1536,8 @@ const ExpertCache = struct {
                 ec.key_to_slot[key] = pslot;
                 protected[i] = pslot;
                 if (st_idx) |si| {
-                    const wbuf = if (psu >= ec.half_slots) ec.b_w1 else ec.b_w0;
-                    const local_sl: usize = if (psu >= ec.half_slots) psu - ec.half_slots else psu;
+                    const wbuf = ec.w_parts[psu / ec.half_slots];
+                    const local_sl: usize = psu % ec.half_slots;
                     @memcpy(wbuf.ptr[local_sl * ec.w_stride ..][0..ec.w_stride], ec.stage_w[si * ec.w_stride ..][0..ec.w_stride]);
                     @memcpy(ec.b_s.ptr[psu * ec.s_stride ..][0..ec.s_stride], ec.stage_s[si * ec.s_stride ..][0..ec.s_stride]);
                     ec.b_gs_gate.asF32()[psu] = ec.stage_gs[si][0];
@@ -1831,7 +1944,7 @@ const MtpSets = struct {
     s_final_norm: i32,
     s_final_down: i32,
     s_final_up: i32,
-    s_lm_head: i32,
+    s_lm_head: LmSets,
 };
 
 const PcWbNorm = extern struct { hidden: u32, streams: u32, do_wb: u32, round_hf: u32, eps: f32 };
@@ -2174,7 +2287,7 @@ pub const VkQwen4Engine = struct {
     s_final_norm: i32,
     s_final_down: i32,
     s_final_up: i32,
-    s_lm_head: i32,
+    s_lm_head: LmSets,
     s_argmax_p1: i32,
     s_argmax_p2: i32,
 
@@ -2214,7 +2327,7 @@ pub const VkQwen4Engine = struct {
             spv(&spv_gdn_recur, 7, 20),
             spv(&spv_writeback, 3, 12),
             spv(&spv_router_route, 5, 12),
-            if (exp_bits == 2) spv(&spv_moe_q2, 8, 36) else if (exp_bits == 3) spv(&spv_moe_q3, 8, 36) else spv(&spv_moe_nvfp4, 8, 36),
+            if (exp_bits == 2) spvMoe(&spv_moe_q2, 8, 36) else if (exp_bits == 3) spvMoe(&spv_moe_q3, 8, 36) else spvMoe(&spv_moe_nvfp4, 8, 36),
             spv(&spv_swiglu, 3, 4),
             spv(&spv_shared_gua, 8, 8),
             spv(&spv_moe_combine, 3, 8),
@@ -2224,7 +2337,7 @@ pub const VkQwen4Engine = struct {
             spv(&spv_ple_conv, 5, 12),
             spv(&spv_router_logits, 4, 8),
             spv(&spv_route_topk, 3, 8),
-            if (exp_bits == 2) spv(&spv_moe_gate_up_silu_q2, 9, 32) else if (exp_bits == 3) spv(&spv_moe_gate_up_silu_q3, 9, 32) else spv(&spv_moe_gate_up_silu, 9, 32),
+            if (exp_bits == 2) spvMoe(&spv_moe_gate_up_silu_q2, 9, 32) else if (exp_bits == 3) spvMoe(&spv_moe_gate_up_silu_q3, 9, 32) else spvMoe(&spv_moe_gate_up_silu, 9, 32),
             spv(&spv_argmax_p1, 4, 4),
             spv(&spv_argmax_p2, 4, 0),
             spv(&spv_q8_gemv_sn, 5, 20),
@@ -2239,8 +2352,8 @@ pub const VkQwen4Engine = struct {
             spv(&spv_q4_gemv_sn, 5, 20),
             spv(&spv_q4_gemv_m2, 5, 24),
             spv(&spv_q4_gemv_sn_m2, 5, 24),
-            if (exp_bits == 2) spv(&spv_moe_gate_up_silu_q2_m2, 8, 36) else if (exp_bits == 3) spv(&spv_moe_gate_up_silu_q3_m2, 8, 36) else spv(&spv_moe_gate_up_silu_m2, 8, 36),
-            if (exp_bits == 2) spv(&spv_moe_q2_m2, 7, 36) else if (exp_bits == 3) spv(&spv_moe_q3_m2, 7, 36) else spv(&spv_moe_nvfp4_m2, 7, 36),
+            if (exp_bits == 2) spvMoe(&spv_moe_gate_up_silu_q2_m2, 8, 36) else if (exp_bits == 3) spvMoe(&spv_moe_gate_up_silu_q3_m2, 8, 36) else spvMoe(&spv_moe_gate_up_silu_m2, 8, 36),
+            if (exp_bits == 2) spvMoe(&spv_moe_q2_m2, 7, 36) else if (exp_bits == 3) spvMoe(&spv_moe_q3_m2, 7, 36) else spvMoe(&spv_moe_nvfp4_m2, 7, 36),
             spv(&spv_shared_gua_q4, 8, 8),
             spv(&spv_shared_gua_q4_m2, 8, 8),
             spv(&spv_hc_up_mix_q4, 6, 12),
@@ -2251,8 +2364,8 @@ pub const VkQwen4Engine = struct {
             spv(&spv_moe_combine_m2, 3, 12),
             spv(&spv_writeback_m2, 3, 16),
             spv(&spv_copy_u32, 2, 12),
-            spv(&spv_moe_gate_up_silu_q2_mb, 9, 32),
-            spv(&spv_moe_q2_down_mb, 8, 32),
+            spvMoe(&spv_moe_gate_up_silu_q2_mb, 9, 32),
+            spvMoe(&spv_moe_q2_down_mb, 8, 32),
             spv(&spv_qsa_prep_mb, 6, 40),
             spv(&spv_qsa_attn_mb, 5, 32),
             spv(&spv_q4_gemv_sn_mb, 5, 32),
@@ -2630,12 +2743,12 @@ pub const VkQwen4Engine = struct {
             s_pf_topk_t1 = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_ROUTE_TOPK, &[_]i32{ b_pf_logs.id, b_pf_picks.id, b_pf_wts.id }, &o_rt, &r_rt, 3);
             const o_mg = [_]u64{ D * 2, 0, 0, 0, 0, PICKS_STRIDE_B, 0, TK * MI * 2, 0 };
             const r_mg = [_]u64{ D * 2, 0, 0, 0, 0, PICKS_STRIDE_B, 0, TK * MI * 2, 0 };
-            s_moe_gus_t1 = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_MOE_GATE_UP_SILU, &[_]i32{ b_mixed.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_gate.id, ec.b_gs_up.id, b_picks.id, ec.b_slot_map.id, b_moe_act.id, ec.b_w1.id }, &o_mg, &r_mg, 9);
+            s_moe_gus_t1 = try ec.bindParts(vk, c.VK_PIPE_MOE_GATE_UP_SILU, c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_MOE_GATE_UP_SILU, &[_]i32{ b_mixed.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_gate.id, ec.b_gs_up.id, b_picks.id, ec.b_slot_map.id, b_moe_act.id, ec.b_w1.id }, &o_mg, &r_mg, 9));
             const o_md = [_]u64{ TK * MI * 2, 0, 0, 0, PICKS_STRIDE_B, 0, TK * D * 2, 0 };
             const r_md = [_]u64{ TK * MI * 2, 0, 0, 0, PICKS_STRIDE_B, 0, TK * D * 2, 0 };
-            s_moe_down_t1 = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_MOE_NVFP4, &[_]i32{ b_moe_act.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_down.id, b_picks.id, ec.b_slot_map.id, b_moe_ys.id, ec.b_w1.id }, &o_md, &r_md, 8);
-            s_moe_gus_m2 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_GATE_UP_SILU_M2, &[_]i32{ b_mixed.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_gate.id, ec.b_gs_up.id, ec.b_union.id, b_moe_act.id, ec.b_w1.id }, 8);
-            s_moe_down_m2 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_NVFP4_M2, &[_]i32{ b_moe_act.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_down.id, ec.b_union.id, b_moe_ys.id, ec.b_w1.id }, 7);
+            s_moe_down_t1 = try ec.bindParts(vk, c.VK_PIPE_MOE_NVFP4, c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_MOE_NVFP4, &[_]i32{ b_moe_act.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_down.id, b_picks.id, ec.b_slot_map.id, b_moe_ys.id, ec.b_w1.id }, &o_md, &r_md, 8));
+            s_moe_gus_m2 = try ec.bindParts(vk, c.VK_PIPE_MOE_GATE_UP_SILU_M2, c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_GATE_UP_SILU_M2, &[_]i32{ b_mixed.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_gate.id, ec.b_gs_up.id, ec.b_union.id, b_moe_act.id, ec.b_w1.id }, 8));
+            s_moe_down_m2 = try ec.bindParts(vk, c.VK_PIPE_MOE_NVFP4_M2, c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_NVFP4_M2, &[_]i32{ b_moe_act.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_down.id, ec.b_union.id, b_moe_ys.id, ec.b_w1.id }, 7));
             const o_cb = [_]u64{ TK * D * 2, PICKS_STRIDE_B, D * 2 };
             const r_cb = [_]u64{ TK * D * 2, PICKS_STRIDE_B, D * 2 };
             s_combine_t1 = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_MOE_COMBINE, &[_]i32{ b_moe_ys.id, b_wts.id, b_mlp_out.id }, &o_cb, &r_cb, 3);
@@ -2721,7 +2834,7 @@ pub const VkQwen4Engine = struct {
                 .s_final_norm = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HC_WB_NORM, &[_]i32{ b_mtp_h.id, b_branch.id, b_inj.id, m_fn.id, b_normed.id }, 5),
                 .s_final_down = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q8_GEMV_SN, &[_]i32{ b_normed.id, m_fd.w.id, m_fd.s.id, m_fd.b.id, b_low.id }, 5),
                 .s_final_up = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HC_UP_MIX, &[_]i32{ b_low.id, m_fu.w.id, m_fu.s.id, m_fu.b.id, b_normed.id, b_mixed.id }, 6),
-                .s_lm_head = c.tf_vk_l0_make_set(vk, p_lm, &[_]i32{ b_mixed.id, w_lm.w.id, w_lm.s.id, w_lm.b.id, b_logits.id }, 5),
+                .s_lm_head = try LmSets.make(vk, p_lm, b_mixed.id, w_lm, b_logits.id),
             };
         }
 
@@ -2887,10 +3000,10 @@ pub const VkQwen4Engine = struct {
                 ck.?.b_moe_tiles = b_mt;
                 ck.?.b_moe_tiles_alt = b_mt_alt;
                 ck.?.b_moe_pairs = b_mp;
-                ck.?.s_moe_gus_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_GATE_UP_SILU_MB, &[_]i32{ b_mx.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_gate.id, ec.b_gs_up.id, b_mt.id, b_mp.id, b_ma.id, ec.b_w1.id }, 9);
-                ck.?.s_moe_gus_mb_alt = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_GATE_UP_SILU_MB, &[_]i32{ b_mx.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_gate.id, ec.b_gs_up.id, b_mt_alt.id, b_mp.id, b_ma.id, ec.b_w1.id }, 9);
-                ck.?.s_moe_down_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_DOWN_MB, &[_]i32{ b_ma.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_down.id, b_mt.id, b_mp.id, b_my.id, ec.b_w1.id }, 8);
-                ck.?.s_moe_down_mb_alt = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_DOWN_MB, &[_]i32{ b_ma.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_down.id, b_mt_alt.id, b_mp.id, b_my.id, ec.b_w1.id }, 8);
+                ck.?.s_moe_gus_mb = try ec.bindParts(vk, c.VK_PIPE_MOE_GATE_UP_SILU_MB, c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_GATE_UP_SILU_MB, &[_]i32{ b_mx.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_gate.id, ec.b_gs_up.id, b_mt.id, b_mp.id, b_ma.id, ec.b_w1.id }, 9));
+                ck.?.s_moe_gus_mb_alt = try ec.bindParts(vk, c.VK_PIPE_MOE_GATE_UP_SILU_MB, c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_GATE_UP_SILU_MB, &[_]i32{ b_mx.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_gate.id, ec.b_gs_up.id, b_mt_alt.id, b_mp.id, b_ma.id, ec.b_w1.id }, 9));
+                ck.?.s_moe_down_mb = try ec.bindParts(vk, c.VK_PIPE_MOE_DOWN_MB, c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_DOWN_MB, &[_]i32{ b_ma.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_down.id, b_mt.id, b_mp.id, b_my.id, ec.b_w1.id }, 8));
+                ck.?.s_moe_down_mb_alt = try ec.bindParts(vk, c.VK_PIPE_MOE_DOWN_MB, c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_DOWN_MB, &[_]i32{ b_ma.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_down.id, b_mt_alt.id, b_mp.id, b_my.id, ec.b_w1.id }, 8));
                 ck.?.s_moe_ys_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_my.id, b_moe_ys.id }, 2);
                 if (ck.?.hc_mb_on and q4_mode) {
                     const b_sact = try VkBuf.alloc(vk, max_t * MI * 2);
@@ -2976,8 +3089,8 @@ pub const VkQwen4Engine = struct {
             .s_route_topk = c.tf_vk_l0_make_set(vk, c.VK_PIPE_ROUTE_TOPK, &[_]i32{ b_rlog.id, b_picks.id, b_wts.id }, 3),
             .s_pf_topk = c.tf_vk_l0_make_set(vk, c.VK_PIPE_ROUTE_TOPK, &[_]i32{ b_pf_logs.id, b_pf_picks.id, b_pf_wts.id }, 3),
             .s_pf_topk_t1 = s_pf_topk_t1,
-            .s_moe_gus = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_GATE_UP_SILU, &[_]i32{ b_mixed.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_gate.id, ec.b_gs_up.id, b_picks.id, ec.b_slot_map.id, b_moe_act.id, ec.b_w1.id }, 9),
-            .s_moe_down = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_NVFP4, &[_]i32{ b_moe_act.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_down.id, b_picks.id, ec.b_slot_map.id, b_moe_ys.id, ec.b_w1.id }, 8),
+            .s_moe_gus = try ec.bindParts(vk, c.VK_PIPE_MOE_GATE_UP_SILU, c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_GATE_UP_SILU, &[_]i32{ b_mixed.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_gate.id, ec.b_gs_up.id, b_picks.id, ec.b_slot_map.id, b_moe_act.id, ec.b_w1.id }, 9)),
+            .s_moe_down = try ec.bindParts(vk, c.VK_PIPE_MOE_NVFP4, c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_NVFP4, &[_]i32{ b_moe_act.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_down.id, b_picks.id, ec.b_slot_map.id, b_moe_ys.id, ec.b_w1.id }, 8)),
             .s_moe_gus_m2 = s_moe_gus_m2,
             .s_moe_down_m2 = s_moe_down_m2,
             .s_combine = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_COMBINE, &[_]i32{ b_moe_ys.id, b_wts.id, b_mlp_out.id }, 3),
@@ -2985,7 +3098,7 @@ pub const VkQwen4Engine = struct {
             .s_final_norm = c.tf_vk_l0_make_set(vk, if (want_mtp) c.VK_PIPE_HC_WB_NORM_M2 else c.VK_PIPE_HC_WB_NORM, &[_]i32{ b_h.id, b_branch.id, b_inj.id, fn_norm.id, b_normed.id }, 5),
             .s_final_down = c.tf_vk_l0_make_set(vk, if (want_mtp) p_gemv_m2 else p_gemv, &[_]i32{ b_normed.id, fn_down.w.id, fn_down.s.id, fn_down.b.id, b_low.id }, 5),
             .s_final_up = c.tf_vk_l0_make_set(vk, if (want_mtp) p_hc_up_m2 else p_hc_up, &[_]i32{ b_low.id, fn_up.w.id, fn_up.s.id, fn_up.b.id, b_normed.id, b_mixed.id }, 6),
-            .s_lm_head = c.tf_vk_l0_make_set(vk, if (want_mtp) p_lm_m2 else p_lm, &[_]i32{ b_mixed.id, w_lm.w.id, w_lm.s.id, w_lm.b.id, b_logits.id }, 5),
+            .s_lm_head = try LmSets.make(vk, if (want_mtp) p_lm_m2 else p_lm, b_mixed.id, w_lm, b_logits.id),
             .s_argmax_p1 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_ARGMAX_P1, &[_]i32{ b_logits.id, b_am_pv.id, b_am_pi.id, b_am_pnf.id }, 4),
             .s_argmax_p2 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_ARGMAX_P2, &[_]i32{ b_am_pv.id, b_am_pi.id, b_am_pnf.id, b_am_out.id }, 4),
             .s_route_topk_t1 = s_route_topk_t1,
@@ -3302,7 +3415,7 @@ pub const VkQwen4Engine = struct {
                 const pc_fu: PcUpMix = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR };
                 c.tf_vk_l0_dispatch(eng.vk, eng.p_hc_up, eng.s_final_up, &pc_fu, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
                 const pc_lm: PcQ8 = .{ .n = eng.VOCAB, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S };
-                c.tf_vk_l0_dispatch(eng.vk, eng.p_lm, eng.s_lm_head, &pc_lm, @sizeOf(PcQ8), (eng.VOCAB + 15) / 16, 1, 1);
+                eng.s_lm_head.dispatch(eng.vk, eng.p_lm, pc_lm);
                 const pc_am: PcArgmax = .{ .vocab = eng.VOCAB };
                 c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1, &pc_am, @sizeOf(PcArgmax), 256, 1, 1);
                 c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_ARGMAX_P2, eng.s_argmax_p2, &pc_am, 0, 1, 1, 1);
@@ -3494,7 +3607,7 @@ pub const VkQwen4Engine = struct {
                     c.tf_vk_l0_barrier(eng.vk);
                 }
                 const pc_lm: PcQ8M2 = .{ .n = eng.VOCAB, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.VOCAB };
-                c.tf_vk_l0_dispatch(eng.vk, eng.p_lm_m2, eng.s_lm_head, &pc_lm, @sizeOf(PcQ8M2), (eng.VOCAB + 15) / 16, 1, 1);
+                eng.s_lm_head.dispatch(eng.vk, eng.p_lm_m2, pc_lm);
                 const pc_am: PcArgmax = .{ .vocab = eng.VOCAB };
                 c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1, &pc_am, @sizeOf(PcArgmax), 256, 1, 1);
                 c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1_t1, &pc_am, @sizeOf(PcArgmax), 256, 1, 1);
@@ -4857,7 +4970,7 @@ pub const VkQwen4Engine = struct {
         const pc_fu: PcUpMix = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR };
         c.tf_vk_l0_dispatch(vk, eng.p_hc_up, ms.s_final_up, &pc_fu, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
         const pc_lm: PcQ8 = .{ .n = eng.VOCAB, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S };
-        c.tf_vk_l0_dispatch(vk, eng.p_lm, ms.s_lm_head, &pc_lm, @sizeOf(PcQ8), (eng.VOCAB + 15) / 16, 1, 1);
+        ms.s_lm_head.dispatch(vk, eng.p_lm, pc_lm);
         const pc_am: PcArgmax = .{ .vocab = eng.VOCAB };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1, &pc_am, @sizeOf(PcArgmax), 256, 1, 1);
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ARGMAX_P2, eng.s_argmax_p2, &pc_am, 0, 1, 1, 1);

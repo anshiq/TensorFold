@@ -23,6 +23,8 @@ const c = struct {
         byte_len: usize,
         binding_count: u32,
         pc_bytes: u32,
+        array_mask: u32 = 0,
+        array_count: u32 = 0,
     };
 
     pub extern "c" fn tf_vk_l0_open(pipes: [*]const TfVkSpv, pipe_count: u32) ?*anyopaque;
@@ -48,6 +50,13 @@ const spv_moe_nvfp4 align(4) = @embedFile("shaders/spv/moe_nvfp4_tg32.spv").*;
 const spv_swiglu align(4) = @embedFile("shaders/spv/swiglu.spv").*;
 const spv_shared_gua align(4) = @embedFile("shaders/spv/shared_gate_up_act.spv").*;
 const spv_moe_combine align(4) = @embedFile("shaders/spv/moe_combine_shared.spv").*;
+
+fn spvMoe(bytes: []const u8, bindings: u32, pc_bytes: u32) c.TfVkSpv {
+    var s = spv(bytes, bindings, pc_bytes);
+    s.array_mask = (1 << 1) | (1 << 2);
+    s.array_count = 32;
+    return s;
+}
 
 fn spv(bytes: []const u8, bindings: u32, pc_bytes: u32) c.TfVkSpv {
     return .{
@@ -417,7 +426,7 @@ pub fn main(init: std.process.Init) !void {
         spv(&spv_gdn_recur, 7, 20),
         spv(&spv_writeback, 3, 12),
         spv(&spv_router_route, 5, 12),
-        spv(&spv_moe_nvfp4, 7, 32),
+        spvMoe(&spv_moe_nvfp4, 8, 36),
         spv(&spv_swiglu, 3, 4),
         spv(&spv_shared_gua, 8, 8),
         spv(&spv_moe_combine, 3, 8),
@@ -536,10 +545,10 @@ pub fn main(init: std.process.Init) !void {
     const s_mlp_inj = c.tf_vk_l0_make_set(vk, c.VK_PIPE_BF16_GEMV, &[_]i32{ b_normed.id, mlp_inj.id, b_inj.id }, 3);
     const s_mlp_up = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HC_UP_MIX, &[_]i32{ b_low.id, mlp_up.w.id, mlp_up.s.id, mlp_up.b.id, b_normed.id, b_mixed.id }, 6);
     const s_router = c.tf_vk_l0_make_set(vk, c.VK_PIPE_ROUTER_ROUTE, &[_]i32{ b_mixed.id, w_router.id, w_sgate.id, b_picks.id, b_wts.id }, 5);
-    const s_moe_gate = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_NVFP4, &[_]i32{ b_mixed.id, b_exp_w.id, b_exp_s.id, b_exp_gs_gate.id, b_picks.id, b_slot_map.id, b_moe_gate.id }, 7);
-    const s_moe_up = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_NVFP4, &[_]i32{ b_mixed.id, b_exp_w.id, b_exp_s.id, b_exp_gs_up.id, b_picks.id, b_slot_map.id, b_moe_up.id }, 7);
+    const s_moe_gate = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_NVFP4, &[_]i32{ b_mixed.id, b_exp_w.id, b_exp_s.id, b_exp_gs_gate.id, b_picks.id, b_slot_map.id, b_moe_gate.id, b_exp_w.id }, 8);
+    const s_moe_up = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_NVFP4, &[_]i32{ b_mixed.id, b_exp_w.id, b_exp_s.id, b_exp_gs_up.id, b_picks.id, b_slot_map.id, b_moe_up.id, b_exp_w.id }, 8);
     const s_swiglu = c.tf_vk_l0_make_set(vk, c.VK_PIPE_SWIGLU, &[_]i32{ b_moe_gate.id, b_moe_up.id, b_moe_act.id }, 3);
-    const s_moe_down = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_NVFP4, &[_]i32{ b_moe_act.id, b_exp_w.id, b_exp_s.id, b_exp_gs_down.id, b_picks.id, b_slot_map.id, b_moe_ys.id }, 7);
+    const s_moe_down = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_NVFP4, &[_]i32{ b_moe_act.id, b_exp_w.id, b_exp_s.id, b_exp_gs_down.id, b_picks.id, b_slot_map.id, b_moe_ys.id, b_exp_w.id }, 8);
     const s_sh_gua = c.tf_vk_l0_make_set(vk, c.VK_PIPE_SHARED_GUA, &[_]i32{ b_mixed.id, sh_gate.w.id, sh_gate.s.id, sh_gate.b.id, sh_up.w.id, sh_up.s.id, sh_up.b.id, b_sh_act.id }, 8);
     const s_sh_down = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q8_GEMV, &[_]i32{ b_sh_act.id, sh_down.w.id, sh_down.s.id, sh_down.b.id, b_mlp_out.id }, 5);
     const s_combine = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_COMBINE, &[_]i32{ b_moe_ys.id, b_wts.id, b_mlp_out.id }, 3);
@@ -566,7 +575,7 @@ pub fn main(init: std.process.Init) !void {
     const PcGdnFront = extern struct { keys: u32, values: u32, conv_bf16: u32 };
     const PcGdnRecur = extern struct { keys: u32, values: u32, gate_sig: u32, norm_mid: u32, eps: f32 };
     const PcRouter = extern struct { k: u32, experts: u32, topk: u32 };
-    const PcMoe = extern struct { slots: u32, n: u32, k: u32, repeat: u32, w_stride: u32, s_stride: u32, w_off: u32, s_off: u32 };
+    const PcMoe = extern struct { slots: u32, n: u32, k: u32, repeat: u32, w_stride: u32, s_stride: u32, w_off: u32, s_off: u32, half_slots: u32 = 0xffffffff };
     const PcSwiglu = extern struct { count: u32 };
     const PcShGua = extern struct { n: u32, k: u32 };
     const PcComb = extern struct { hidden: u32, topk: u32 };
@@ -664,9 +673,9 @@ pub fn main(init: std.process.Init) !void {
         // --- SUBMIT 2: Pooled NVFP4 gate/up -> SwiGLU -> down + Shared expert -> Combine -> Writeback ---
         if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
         const pc_mg: PcMoe = .{ .slots = TK, .n = MI, .k = D, .repeat = TK, .w_stride = w_stride, .s_stride = s_stride, .w_off = 0, .s_off = 0 };
-        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_MOE_NVFP4, s_moe_gate, &pc_mg, @sizeOf(PcMoe), (MI + 7) / 8, TK, 1);
+        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_MOE_NVFP4, s_moe_gate, &pc_mg, @sizeOf(PcMoe), (MI + 3) / 4, TK, 1);
         const pc_mu2: PcMoe = .{ .slots = TK, .n = MI, .k = D, .repeat = TK, .w_stride = w_stride, .s_stride = s_stride, .w_off = gate_w_bytes, .s_off = gate_s_bytes };
-        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_MOE_NVFP4, s_moe_up, &pc_mu2, @sizeOf(PcMoe), (MI + 7) / 8, TK, 1);
+        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_MOE_NVFP4, s_moe_up, &pc_mu2, @sizeOf(PcMoe), (MI + 3) / 4, TK, 1);
         const pc_sg: PcShGua = .{ .n = MI, .k = D };
         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_SHARED_GUA, s_sh_gua, &pc_sg, @sizeOf(PcShGua), (MI + 7) / 8, 1, 1);
         c.tf_vk_l0_barrier(vk);
@@ -676,7 +685,7 @@ pub fn main(init: std.process.Init) !void {
         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q8_GEMV, s_sh_down, &pc_sd, @sizeOf(PcQ8), (D + 15) / 16, 1, 1);
         c.tf_vk_l0_barrier(vk);
         const pc_md2: PcMoe = .{ .slots = TK, .n = D, .k = MI, .repeat = 1, .w_stride = w_stride, .s_stride = s_stride, .w_off = gate_w_bytes + up_w_bytes, .s_off = gate_s_bytes + up_s_bytes };
-        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_NVFP4, s_moe_down, &pc_md2, @sizeOf(PcMoe), (D + 7) / 8, TK, 1);
+        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_NVFP4, s_moe_down, &pc_md2, @sizeOf(PcMoe), (D + 3) / 4, TK, 1);
         const pc_cb: PcComb = .{ .hidden = D, .topk = TK };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_COMBINE, s_combine, &pc_cb, @sizeOf(PcComb), D / 128, 1, 1);
         const pc_wb: PcWb = .{ .hidden = D, .streams = S, .round_hf = 1 };

@@ -19,6 +19,8 @@ const c = struct {
         byte_len: usize,
         binding_count: u32,
         pc_bytes: u32,
+        array_mask: u32 = 0,
+        array_count: u32 = 0,
     };
     pub extern "c" fn tf_vk_l0_open(pipes: [*]const TfVkSpv, pipe_count: u32) ?*anyopaque;
     pub extern "c" fn tf_vk_l0_close(ctx: *anyopaque) void;
