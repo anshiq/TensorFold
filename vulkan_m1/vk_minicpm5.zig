@@ -26,6 +26,10 @@ const c = struct {
     pub extern "c" fn tf_vk_l0_close(ctx: *anyopaque) void;
     pub extern "c" fn tf_vk_l0_alloc(ctx: *anyopaque, bytes: usize, out_mapped: *?*anyopaque) i32;
     pub extern "c" fn tf_vk_l0_make_set(ctx: *anyopaque, pipe_id: u32, buf_ids: [*]const i32, count: u32) i32;
+    pub extern "c" fn tf_vk_l0_make_set_ranged(ctx: *anyopaque, pipe_id: u32, buf_ids: [*]const i32, offsets: ?[*]const u64, ranges: ?[*]const u64, count: u32) i32;
+    pub extern "c" fn tf_vk_l0_set_array(ctx: *anyopaque, pipe_id: u32, set_id: i32, binding: u32, buf_ids: [*]const i32, offsets: ?[*]const u64, ranges: ?[*]const u64, n: u32) i32;
+    pub extern "c" fn tf_vk_l0_max_storage_range(ctx: *anyopaque) u64;
+    pub extern "c" fn tf_vk_l0_storage_offset_align(ctx: *anyopaque) u64;
     pub extern "c" fn tf_vk_l0_begin(ctx: *anyopaque) c_int;
     pub extern "c" fn tf_vk_l0_dispatch(ctx: *anyopaque, pipe_id: u32, set_id: i32, pc: *const anyopaque, pc_bytes: u32, gx: u32, gy: u32, gz: u32) void;
     pub extern "c" fn tf_vk_l0_submit_wait(ctx: *anyopaque) c_int;
@@ -100,6 +104,17 @@ const PcCombineMb = extern struct { hidden: u32, topk: u32, pick_stride: u32 };
 
 fn spv(bytes: []const u8, bindings: u32, pc_bytes: u32) c.TfVkSpv {
     return .{ .words = @ptrCast(@alignCast(bytes.ptr)), .byte_len = bytes.len, .binding_count = bindings, .pc_bytes = pc_bytes };
+}
+
+/// Expert-cache parts a MoE shader binds (TF_CACHE_PARTS in shaders/common.glsl).
+const CACHE_PARTS: u32 = 32;
+
+/// A MoE pipeline: binding 1 (weights) and binding 2 (scales) are arrays of CACHE_PARTS cache parts.
+fn spvMoe(bytes: []const u8, bindings: u32, pc_bytes: u32) c.TfVkSpv {
+    var s = spv(bytes, bindings, pc_bytes);
+    s.array_mask = (1 << 1) | (1 << 2);
+    s.array_count = CACHE_PARTS;
+    return s;
 }
 
 pub const Config = struct {
@@ -447,6 +462,109 @@ const DenseMat = struct {
     }
 };
 
+/// Output head as row chunks whose weight, scale and bias bindings each fit maxStorageBufferRange (128 MB on
+/// Adreno 750, where the 8-bit heads of these models take 250 MB and more). One chunk where the whole head fits.
+const LmChunks = struct {
+    const MAX = 16;
+    count: u32 = 0,
+    set: [MAX]i32 = @splat(-1),
+    row0: [MAX]u32 = @splat(0),
+    rows: [MAX]u32 = @splat(0),
+
+    fn make(vk: *anyopaque, x_id: i32, m: DenseMat, y_id: i32) !LmChunks {
+        var out: LmChunks = .{};
+        const ids = [_]i32{ x_id, m.w.id, m.s.id, m.b.id, y_id };
+        const limit: usize = @intCast(c.tf_vk_l0_max_storage_range(vk));
+        const w_row: usize = m.w.len / m.n;
+        const s_row: usize = m.s.len / m.n;
+        var per: usize = m.n;
+        if (m.w.len > limit or m.s.len > limit) {
+            // Offsets on the device's alignment: rows in multiples of 256.
+            const align_bytes: usize = @max(@as(usize, 1), @as(usize, @intCast(c.tf_vk_l0_storage_offset_align(vk))));
+            per = (limit / @max(w_row, s_row)) / 256 * 256;
+            while (per > 0 and ((per * w_row) % align_bytes != 0 or (per * s_row) % align_bytes != 0)) per -= 256;
+            if (per == 0) return error.VkBindingLimit;
+        }
+        var row0: usize = 0;
+        while (row0 < m.n) {
+            if (out.count == MAX) return error.VkBindingLimit;
+            const rows = @min(per, m.n - row0);
+            const offs = [_]u64{ 0, row0 * w_row, row0 * s_row, row0 * s_row, 0 };
+            const rngs = [_]u64{ 0, rows * w_row, rows * s_row, rows * s_row, 0 };
+            const sid = c.tf_vk_l0_make_set_ranged(vk, P_Q8, &ids, &offs, &rngs, ids.len);
+            if (sid < 0) return error.VkSetFailed;
+            out.set[out.count] = sid;
+            out.row0[out.count] = @intCast(row0);
+            out.rows[out.count] = @intCast(rows);
+            out.count += 1;
+            row0 += rows;
+        }
+        if (out.count > 1) std.debug.print("VK_LM_HEAD chunks={d} rows_per_chunk={d} (binding limit {d} MB)\n", .{ out.count, per, limit >> 20 });
+        return out;
+    }
+
+    fn dispatch(l: *const LmChunks, vk: *anyopaque, k: u32) void {
+        for (l.set[0..l.count], l.row0[0..l.count], l.rows[0..l.count]) |s, row0, rows| {
+            const pc = PcQ8{ .n = rows, .k = k, .out_offset = row0 };
+            c.tf_vk_l0_dispatch(vk, P_Q8, s, &pc, @sizeOf(PcQ8), (rows + 7) / 8, 1, 1);
+        }
+    }
+};
+
+/// The expert cache: weights in parts of part_slots slots, each within maxStorageBufferRange; scales in one buffer that
+/// the shaders see through one window a part. A device with a large limit keeps two halves.
+const ExpertPool = struct {
+    slots: u32,
+    part_slots: u32,
+    n_parts: u32,
+    w: [CACHE_PARTS]VkBuf,
+    s: VkBuf,
+
+    fn alloc(vk: *anyopaque, want: u32) !ExpertPool {
+        const limit: usize = @min(@as(usize, 2040) << 20, @as(usize, @intCast(c.tf_vk_l0_max_storage_range(vk))));
+        const fit: u32 = @intCast(@min(limit / W_SLOT_BYTES, limit / S_SLOT_BYTES));
+        if (fit == 0) return error.VkBindingLimit;
+        const s_align: usize = @max(@as(usize, 1), @as(usize, @intCast(c.tf_vk_l0_storage_offset_align(vk))));
+        const slots = @min(want, fit * CACHE_PARTS);
+        const needed = (slots + fit - 1) / fit;
+        const n_parts = @max(@as(u32, 2), needed);
+        const part_slots = if (needed <= 2) (slots + 1) / 2 else fit;
+        if ((@as(usize, part_slots) * S_SLOT_BYTES) % s_align != 0) return error.VkBindingLimit;
+        var p: ExpertPool = .{ .slots = slots, .part_slots = part_slots, .n_parts = n_parts, .w = undefined, .s = undefined };
+        for (0..n_parts) |i| p.w[i] = try VkBuf.alloc(vk, @as(usize, p.partLen(i)) * W_SLOT_BYTES);
+        p.s = try VkBuf.alloc(vk, @as(usize, slots) * S_SLOT_BYTES);
+        if (n_parts > 2) std.debug.print("VK_EXPERT_CACHE parts={d} slots_per_part={d} (binding limit {d} MB)\n", .{ n_parts, part_slots, limit >> 20 });
+        return p;
+    }
+
+    fn partLen(p: *const ExpertPool, i: usize) u32 {
+        return @min(p.part_slots, p.slots - @as(u32, @intCast(i)) * p.part_slots);
+    }
+
+    fn weights(p: *const ExpertPool, slot: u32) []u8 {
+        return p.w[slot / p.part_slots].ptr[@as(usize, slot % p.part_slots) * W_SLOT_BYTES ..][0..W_SLOT_BYTES];
+    }
+
+    /// A MoE descriptor set whose weight and scale arrays point at the cache parts.
+    fn makeSet(p: *const ExpertPool, vk: *anyopaque, pipe: u32, ids: []const i32) !i32 {
+        const set = c.tf_vk_l0_make_set(vk, pipe, ids.ptr, @intCast(ids.len));
+        if (set < 0) return error.VkSetFailed;
+        var w_ids: [CACHE_PARTS]i32 = undefined;
+        var s_ids: [CACHE_PARTS]i32 = undefined;
+        var s_off: [CACHE_PARTS]u64 = undefined;
+        var s_rng: [CACHE_PARTS]u64 = undefined;
+        for (0..p.n_parts) |i| {
+            w_ids[i] = p.w[i].id;
+            s_ids[i] = p.s.id;
+            s_off[i] = @as(u64, i) * p.part_slots * S_SLOT_BYTES;
+            s_rng[i] = @as(u64, p.partLen(i)) * S_SLOT_BYTES;
+        }
+        if (c.tf_vk_l0_set_array(vk, pipe, set, 1, &w_ids, null, null, p.n_parts) != 0) return error.VkSetFailed;
+        if (c.tf_vk_l0_set_array(vk, pipe, set, 2, &s_ids, &s_off, &s_rng, p.n_parts) != 0) return error.VkSetFailed;
+        return set;
+    }
+};
+
 fn loadF32Buf(a: std.mem.Allocator, vk: *anyopaque, ck: *const Ckpt, name: []const u8, expect: usize) !VkBuf {
     const info = try ck.get(name);
     const raw = try a.alloc(u8, @intCast(info.nbytes));
@@ -528,6 +646,8 @@ pub const MiniCpm5Vk = struct {
     final_norm: VkBuf,
     set_final_norm: i32,
     lm_head: DenseMat,
+    /// The 8-bit head in chunks; empty for a BF16 head, which is bound whole.
+    lm_sets: LmChunks,
 
     // Scratch buffers
     r_buf: VkBuf,
@@ -554,8 +674,7 @@ pub const MiniCpm5Vk = struct {
     // NVFP4 expert pool
     pool_slots: u32,
     half_slots: u32,
-    w_pool0: VkBuf,
-    w_pool1: VkBuf,
+    pool: ExpertPool,
     s_pool: VkBuf,
     gs_g: VkBuf,
     gs_u: VkBuf,
@@ -599,16 +718,16 @@ pub const MiniCpm5Vk = struct {
             spv(&spv_attn, 5, @sizeOf(PcAttn)),
             spv(&spv_router, 3, @sizeOf(PcRouter)),
             spv(&spv_topk, 4, @sizeOf(PcTopk)),
-            spv(&spv_moe_gu, 9, @sizeOf(PcMoeGu)),
-            spv(&spv_moe_dn, 8, @sizeOf(PcMoeDn)),
+            spvMoe(&spv_moe_gu, 8, @sizeOf(PcMoeGu)),
+            spvMoe(&spv_moe_dn, 7, @sizeOf(PcMoeDn)),
             spv(&spv_combine, 3, @sizeOf(PcCombine)),
             spv(&spv_q8_mb, 5, @sizeOf(PcQ8Mb)),
             spv(&spv_bf16_mb, 3, @sizeOf(PcBf16Mb)),
             spv(&spv_prep_mb, 5, @sizeOf(PcPrepMb)),
             spv(&spv_attn_mb, 5, @sizeOf(PcAttnMb)),
             spv(&spv_topk_mb, 4, @sizeOf(PcTopkMb)),
-            spv(&spv_moe_gu_mb, 9, @sizeOf(PcMoeGuMb)),
-            spv(&spv_moe_dn_mb, 8, @sizeOf(PcMoeDnMb)),
+            spvMoe(&spv_moe_gu_mb, 8, @sizeOf(PcMoeGuMb)),
+            spvMoe(&spv_moe_dn_mb, 7, @sizeOf(PcMoeDnMb)),
             spv(&spv_combine_mb, 3, @sizeOf(PcCombineMb)),
         };
         const vk = c.tf_vk_l0_open(&pipes, pipes.len) orelse return error.VkOpenFailed;
@@ -647,11 +766,10 @@ pub const MiniCpm5Vk = struct {
         const max_experts: usize = moe_layers * cfg.experts;
         const slot_bytes_tot = W_SLOT_BYTES + S_SLOT_BYTES + 12;
         const want_slots = @max(@as(usize, cfg.topk * 2), @min(max_experts, (cache_mb << 20) / slot_bytes_tot));
-        const pool_slots: u32 = @intCast(@max(want_slots, 32));
-        const half_slots: u32 = (pool_slots + 1) / 2;
-        const w_pool0 = try VkBuf.alloc(vk, @as(usize, half_slots) * W_SLOT_BYTES);
-        const w_pool1 = try VkBuf.alloc(vk, @as(usize, @max(pool_slots - half_slots, 1)) * W_SLOT_BYTES);
-        const s_pool = try VkBuf.alloc(vk, @as(usize, pool_slots) * S_SLOT_BYTES);
+        const pool = try ExpertPool.alloc(vk, @intCast(@max(want_slots, 32)));
+        const pool_slots = pool.slots;
+        const half_slots = pool.part_slots;
+        const s_pool = pool.s;
         const gs_g = try VkBuf.alloc(vk, @as(usize, pool_slots) * 4);
         const gs_u = try VkBuf.alloc(vk, @as(usize, pool_slots) * 4);
         const gs_d = try VkBuf.alloc(vk, @as(usize, pool_slots) * 4);
@@ -735,10 +853,10 @@ pub const MiniCpm5Vk = struct {
 
                 lay.slot_map = try VkBuf.alloc(vk, cfg.experts * 4);
                 @memset(lay.slot_map.u32s(), 0xffffffff);
-                lay.set_moe_gu = c.tf_vk_l0_make_set(vk, P_MOE_GU, &[_]i32{ x_buf.id, w_pool0.id, s_pool.id, gs_g.id, gs_u.id, picks_buf.id, lay.slot_map.id, moe_a_buf.id, w_pool1.id }, 9);
-                lay.set_moe_gu_mb = c.tf_vk_l0_make_set(vk, P_MOE_GU_MB, &[_]i32{ x_buf.id, w_pool0.id, s_pool.id, gs_g.id, gs_u.id, picks_buf.id, lay.slot_map.id, moe_a_buf.id, w_pool1.id }, 9);
-                lay.set_moe_dn = c.tf_vk_l0_make_set(vk, P_MOE_DN, &[_]i32{ moe_a_buf.id, w_pool0.id, s_pool.id, gs_d.id, picks_buf.id, lay.slot_map.id, moe_y_buf.id, w_pool1.id }, 8);
-                lay.set_moe_dn_mb = c.tf_vk_l0_make_set(vk, P_MOE_DN_MB, &[_]i32{ moe_a_buf.id, w_pool0.id, s_pool.id, gs_d.id, picks_buf.id, lay.slot_map.id, moe_y_buf.id, w_pool1.id }, 8);
+                lay.set_moe_gu = try pool.makeSet(vk, P_MOE_GU, &[_]i32{ x_buf.id, pool.w[0].id, s_pool.id, gs_g.id, gs_u.id, picks_buf.id, lay.slot_map.id, moe_a_buf.id });
+                lay.set_moe_gu_mb = try pool.makeSet(vk, P_MOE_GU_MB, &[_]i32{ x_buf.id, pool.w[0].id, s_pool.id, gs_g.id, gs_u.id, picks_buf.id, lay.slot_map.id, moe_a_buf.id });
+                lay.set_moe_dn = try pool.makeSet(vk, P_MOE_DN, &[_]i32{ moe_a_buf.id, pool.w[0].id, s_pool.id, gs_d.id, picks_buf.id, lay.slot_map.id, moe_y_buf.id });
+                lay.set_moe_dn_mb = try pool.makeSet(vk, P_MOE_DN_MB, &[_]i32{ moe_a_buf.id, pool.w[0].id, s_pool.id, gs_d.id, picks_buf.id, lay.slot_map.id, moe_y_buf.id });
 
                 lay.experts = try a.alloc(ExpertLoc, cfg.experts);
                 for (0..cfg.experts) |ei| {
@@ -764,7 +882,8 @@ pub const MiniCpm5Vk = struct {
         const set_final_norm = c.tf_vk_l0_make_set(vk, P_NORM, &[_]i32{ r_buf.id, final_norm.id, x_buf.id }, 3);
         var lm_head = try DenseMat.alloc(vk, cfg.vocab, H, dense_bf16);
         try lm_head.loadRows(a, ck, try ck.get("lm_head.weight"), 0, cfg.vocab);
-        try lm_head.bind(vk, x_buf.id, logits_buf.id);
+        var lm_sets: LmChunks = .{};
+        if (dense_bf16) try lm_head.bind(vk, x_buf.id, logits_buf.id) else lm_sets = try LmChunks.make(vk, x_buf.id, lm_head, logits_buf.id);
 
         const set_resid_x = c.tf_vk_l0_make_set(vk, P_RESID, &[_]i32{ x_buf.id, final_norm.id, r_buf.id }, 3);
         const set_resid_sh = c.tf_vk_l0_make_set(vk, P_RESID, &[_]i32{ sh_out_buf.id, final_norm.id, r_buf.id }, 3);
@@ -791,6 +910,7 @@ pub const MiniCpm5Vk = struct {
             .final_norm = final_norm,
             .set_final_norm = set_final_norm,
             .lm_head = lm_head,
+            .lm_sets = lm_sets,
             .r_buf = r_buf,
             .x_buf = x_buf,
             .qkv_buf = qkv_buf,
@@ -813,8 +933,7 @@ pub const MiniCpm5Vk = struct {
             .row_tmp = row_tmp,
             .pool_slots = pool_slots,
             .half_slots = half_slots,
-            .w_pool0 = w_pool0,
-            .w_pool1 = w_pool1,
+            .pool = pool,
             .s_pool = s_pool,
             .gs_g = gs_g,
             .gs_u = gs_u,
@@ -823,7 +942,7 @@ pub const MiniCpm5Vk = struct {
             .stepped = stepped,
         };
         std.debug.print("VK_MINICPM5 opened layers={d}/{d} dense={s} pool_slots={d} ({d:.0} MiB) ctx={d}\n", .{
-            n_run, cfg.layers, if (dense_bf16) "bf16" else "q8", pool_slots,
+            n_run,                                                                                cfg.layers, if (dense_bf16) "bf16" else "q8", pool_slots,
             @as(f64, @floatFromInt(@as(usize, pool_slots) * slot_bytes_tot)) / (1024.0 * 1024.0), max_ctx,
         });
         return self;
@@ -891,10 +1010,7 @@ pub const MiniCpm5Vk = struct {
                 self.layers[prev.layer].slot_map.u32s()[prev.eid] = 0xffffffff;
             }
             const loc = lay.experts[eid];
-            const w_dst = if (best >= self.half_slots)
-                self.w_pool1.ptr[@as(usize, best - self.half_slots) * W_SLOT_BYTES ..][0..W_SLOT_BYTES]
-            else
-                self.w_pool0.ptr[@as(usize, best) * W_SLOT_BYTES ..][0..W_SLOT_BYTES];
+            const w_dst = self.pool.weights(best);
             const s_dst = self.s_pool.ptr[@as(usize, best) * S_SLOT_BYTES ..][0..S_SLOT_BYTES];
 
             // Collect 6 NVFP4 weight/scale reads and coalesce adjacent spans (gate+up weights & scales merge!)
@@ -1007,7 +1123,7 @@ pub const MiniCpm5Vk = struct {
         }
         if (want_logits) {
             c.tf_vk_l0_dispatch(self.vk, P_NORM, self.set_final_norm, &pc_norm, @sizeOf(PcNorm), 1, 1, 1);
-            self.lm_head.dispatch(self.vk);
+            if (self.lm_head.bf16) self.lm_head.dispatch(self.vk) else self.lm_sets.dispatch(self.vk, H);
         }
         try self.submitWait();
         self.stepped[self.pos] = tok;
@@ -1123,7 +1239,7 @@ pub const MiniCpm5Vk = struct {
         if (want_logits) {
             const pc_fn = PcNorm{ .n = H, .eps = self.cfg.eps, .in_tok = n_tok - 1 };
             c.tf_vk_l0_dispatch(self.vk, P_NORM, self.set_final_norm, &pc_fn, @sizeOf(PcNorm), 1, 1, 1);
-            self.lm_head.dispatch(self.vk);
+            if (self.lm_head.bf16) self.lm_head.dispatch(self.vk) else self.lm_sets.dispatch(self.vk, H);
         }
         try self.submitWait();
         for (tokens, 0..) |tok, ti| self.stepped[self.pos + ti] = tok;
