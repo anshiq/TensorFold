@@ -1,54 +1,83 @@
 /// Our Metal sources, compiled into one metallib that executables embed.
 pub const kernels = [_][]const u8{
-    "zig/kernels/metal/runtime_tests.metal",
-    "zig/kernels/metal/nemotron/expert_up.metal",
-    "zig/kernels/metal/nemotron/expert_down.metal",
+    "zig/kernels/metal/core/runtime_tests.metal",
+    "zig/kernels/metal/nemotron/expert_rows_aot.metal",
     "zig/kernels/metal/nemotron/add_norm_moe_xs.metal", // for the hand-authored <4096,512,1> (add_norm_moe_xs_bolt) instantiation
 };
 
 /// Generated Nemotron kernels, also compiled under fast math as a control.
+pub const kernel_deps = [_][]const u8{
+    "zig/kernels/metal/nemotron/rowdot.h",
+    "zig/kernels/metal/nemotron/expert_rows.metal",
+};
+
 pub const generated = kernels[1..];
 
 /// Kimi K3's kernels: one metallib, sharing kimi_common.h.
 pub const kimi_dir = "zig/kernels/metal/kimi";
 pub const kimi_kernels = [_][]const u8{ "dense.metal", "dense_mma.metal", "norms.metal", "experts.metal", "kda.metal", "mla.metal", "synth.metal" };
+pub const kimi_deps = [_][]const u8{
+    "zig/kernels/metal/kimi/kimi_common.h",
+    "zig/kernels/metal/core/fp4_e8m0.h",
+    "zig/kernels/metal/core/mxfp4_experts.h",
+};
 
-/// Packed kernels for compilers refusing uint4b_format; keep in step with tools/zig/gen_nemotron_kernels.py.
+/// NemoChonk (Mistral 5 Nano) kernels: one metallib, sharing nc_common.h.
+pub const nemochonk_dir = "zig/kernels/metal/nemochonk";
+pub const nemochonk_headers = [_][]const u8{ "nc_common.h", "dense_common.h", "experts_common.h", "gdp_common.h", "lbf11_common.h" };
+pub const nemochonk_kernels = [_][]const u8{
+    "wide_res.metal",
+    "wide_res_fast.metal",
+    "norms_argmax.metal",
+    "grammar_mask.metal",
+    "dense_bf16.metal",
+    "dense_bf16_nax.metal",
+    "lbf11_pack.metal",
+    "lbf11_dense.metal",
+    "lbf11_sk.metal",
+    "lbf11_nax.metal",
+    "experts.metal",
+    "experts_nax.metal",
+    "experts_nax_dec.metal",
+    "experts_comp.metal",
+    "experts_comp_nax.metal",
+    "gdp_dec.metal",
+    "gdp_dec8.metal",
+    "gdp_round.metal",
+    "gdp_chunk_wy.metal",
+    "gdp_chunk_nax.metal",
+    "gdp_tree.metal",
+    "dsa.metal",
+    "dsa_nax.metal",
+    "dsa_tree.metal",
+    "dflash2.metal",
+    "dflash2_lbf11.metal",
+    "vision.metal",
+};
+
+/// Muse Glimmer 1.5 kernels: one metallib, sharing mg_common.h.
+pub const muse_glimmer_dir = "zig/kernels/metal/muse_glimmer";
+pub const muse_glimmer_headers = [_][]const u8{"mg_common.h"};
+pub const muse_glimmer_kernels = [_][]const u8{
+    "mg_dense.metal",
+    "mg_dense_fused.metal",
+    "mg_q4k.metal",
+    "mg_ops.metal",
+    "mg_attn.metal",
+    "mg_attn_nax.metal",
+    "mg_dflash2.metal",
+    "mg_dflash2_attn_nax.metal",
+    "mg_dflash2_q8.metal",
+    "mg_vision.metal",
+    "mg_exl3_fuse.metal",
+};
+
+/// Packed Nemotron kernels for compilers refusing uint4b_format (one AOT unit and its templates).
 pub const nemotron_packed = [_][]const u8{
-    "zig/kernels/metal/nemotron/coop_down_1_0.metal",
-    "zig/kernels/metal/nemotron/coop_down_2_0.metal",
-    "zig/kernels/metal/nemotron/coop_down_2_1.metal",
-    "zig/kernels/metal/nemotron/coop_draft_1_0.metal",
-    "zig/kernels/metal/nemotron/coop_draft_2_0.metal",
-    "zig/kernels/metal/nemotron/coop_draft_2_1.metal",
-    "zig/kernels/metal/nemotron/coop_eh_1_0.metal",
-    "zig/kernels/metal/nemotron/coop_eh_1_0_sk.metal",
-    "zig/kernels/metal/nemotron/coop_eh_2_0.metal",
-    "zig/kernels/metal/nemotron/coop_eh_2_0_sk.metal",
-    "zig/kernels/metal/nemotron/coop_eh_2_1.metal",
-    "zig/kernels/metal/nemotron/coop_eh_2_1_sk.metal",
-    "zig/kernels/metal/nemotron/coop_head_1_0.metal",
-    "zig/kernels/metal/nemotron/coop_head_2_0.metal",
-    "zig/kernels/metal/nemotron/coop_head_2_1.metal",
-    "zig/kernels/metal/nemotron/coop_in_1_0.metal",
-    "zig/kernels/metal/nemotron/coop_in_1_0_sk.metal",
-    "zig/kernels/metal/nemotron/coop_in_2_0.metal",
-    "zig/kernels/metal/nemotron/coop_in_2_0_sk.metal",
-    "zig/kernels/metal/nemotron/coop_in_2_1.metal",
-    "zig/kernels/metal/nemotron/coop_in_2_1_sk.metal",
-    "zig/kernels/metal/nemotron/coop_out_1_0.metal",
-    "zig/kernels/metal/nemotron/coop_out_1_0_sk.metal",
-    "zig/kernels/metal/nemotron/coop_out_2_0.metal",
-    "zig/kernels/metal/nemotron/coop_out_2_0_sk.metal",
-    "zig/kernels/metal/nemotron/coop_out_2_1.metal",
-    "zig/kernels/metal/nemotron/coop_out_2_1_sk.metal",
-    "zig/kernels/metal/nemotron/coop_qkv_1_0.metal",
-    "zig/kernels/metal/nemotron/coop_qkv_2_0.metal",
-    "zig/kernels/metal/nemotron/coop_qkv_2_1.metal",
-    "zig/kernels/metal/nemotron/coop_up_1_0.metal",
-    "zig/kernels/metal/nemotron/coop_up_2_0.metal",
-    "zig/kernels/metal/nemotron/coop_up_2_1.metal",
-    "zig/kernels/metal/nemotron/up_relu2_1_0.metal",
-    "zig/kernels/metal/nemotron/up_relu2_2_0.metal",
-    "zig/kernels/metal/nemotron/up_relu2_2_1.metal",
+    "zig/kernels/metal/nemotron/coop_packed.metal",
+};
+pub const nemotron_packed_deps = [_][]const u8{
+    "zig/kernels/metal/nemotron/coop.metal",
+    "zig/kernels/metal/nemotron/coop_sk.metal",
+    "zig/kernels/metal/nemotron/up_relu2.metal",
 };

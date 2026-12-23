@@ -1,7 +1,8 @@
 // TensorFold TFQ v6 (TFQ, 1.5..6.0 bpw zero-LUT pure-ALU IH-4 SWAR) CUDA kernel entry points.
 #include "tfq6_dense.cuh"
-#include "tfq6_moe.cuh"
-
+#include "tfq6_moe_staged.cuh"
+#include "tfq6_moe_prefill.cuh"
+#include "tfq6_moe_plan.cuh"
 #define DEFINE_TFQ6_RATE_KERNELS(R) \
 extern "C" __global__ __launch_bounds__(256, 3) void tf_tfq6_decode_a16_r##R( \
     const uint32_t* words, const uint16_t* scales, const uint16_t* su, const uint16_t* sv, \
@@ -29,6 +30,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void tf_tfq6_prefill_a8_r##R( \
     tfq6_prefill_a8_impl<R>(sm, words, scales, sv, x_i8, x_sc, out, M, N, C, orig_N, ldo, out_f32, base); \
 }
 
+DEFINE_TFQ6_RATE_KERNELS(1)
+DEFINE_TFQ6_RATE_KERNELS(2)
 DEFINE_TFQ6_RATE_KERNELS(3)
 DEFINE_TFQ6_RATE_KERNELS(4)
 DEFINE_TFQ6_RATE_KERNELS(5)
@@ -43,6 +46,7 @@ DEFINE_TFQ6_RATE_KERNELS(12)
 
 #define TFQ6_MIXED_SWITCH(RATE, CALL) \
     switch (RATE) { \
+        case 1u:  CALL(1u);  break; case 2u:  CALL(2u);  break; \
         case 3u:  CALL(3u);  break; case 4u:  CALL(4u);  break; \
         case 5u:  CALL(5u);  break; case 6u:  CALL(6u);  break; \
         case 7u:  CALL(7u);  break; case 8u:  CALL(8u);  break; \
@@ -93,6 +97,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void tf_tfq6_prefill_a8_mixed(
     TFQ6_MIXED_SWITCH(rowblk_rates[br], DO_PFA8)
     #undef DO_PFA8
 }
+#include "tfq6_rows.cuh"
 #undef TFQ6_MIXED_SWITCH
 
 // Remaps global routed expert ids into [0, count) for EP-in-TP ranks, setting non-owned ids to -1.
@@ -420,19 +425,21 @@ extern "C" __global__ __launch_bounds__(256, 2) void tf_tfq6_moe_ergo_up_relu2_b
     tfq6m_ergo_up_batched_impl<4u, TFQ6_MOE_PREFILL_BM, 20u>(words, scales, su_sv, metas, x, tiles, bucket_slots, act_out, dims, inter, experts, top_k, x_stride, flags);
 }
 
-// Normative A8 INT8 Tensor Core (mma.sync.m16n8k32.s8) batched SwiGLU gate+up MoE (TILE_BM=16, 18.3 KiB SMEM).
+// Normative A8 INT8 Tensor Core (mma.sync.m16n8k32.s8) batched SwiGLU gate+up MoE (TILE_BM=16, 41.3 KiB SMEM).
 extern "C" __global__ __launch_bounds__(256, 2) void tf_tfq6_moe_gu_swiglu_a8_batched(
     const uint32_t* __restrict__ words, const uint16_t* __restrict__ scales,
     const uint16_t* __restrict__ su_sv, const Tfq6ExpertMeta* __restrict__ metas,
     const void* __restrict__ x, const Tfq6MoeTile* __restrict__ tiles, const uint32_t* __restrict__ bucket_slots,
     void* __restrict__ act_out, uint32_t dims, uint32_t inter, uint32_t experts,
-    uint32_t top_k, uint32_t x_stride, uint32_t act_mode, float param0, float param1, uint32_t flags
+    uint32_t top_k, uint32_t x_stride, uint32_t act_mode, float param0, float param1, uint32_t flags,
+    const uint8_t* __restrict__ xq_g, const float* __restrict__ xs_g, const uint8_t* __restrict__ xq_u, const float* __restrict__ xs_u
 ) {
     Tfq6MoeTile tl = tiles[blockIdx.x];
     if (tl.nb == 0u || tl.expert >= experts) return;
     uint32_t br = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
     __shared__ uint32_t s_slots[TFQ6_MOE_PREFILL_BM];
-    __shared__ Tfq6MoeA8Sm sm;
+    __shared__ union { Tfq6MoeA8Sm a; Tfq6MoeA8StageSm st; } sh;
+    Tfq6MoeA8Sm& sm = sh.a;
     __shared__ alignas(16) float s_yg[TFQ6_MOE_PREFILL_BM][128];
     if (tid < tl.nb) s_slots[tid] = bucket_slots[tl.off + tid];
     __syncthreads();
@@ -509,6 +516,15 @@ extern "C" __global__ __launch_bounds__(256, 2) void tf_tfq6_moe_gu_swiglu_a8_ba
             s_yg[g+8u][c0]=ag[2]; s_yg[g+8u][c0+1]=ag[3]; s_yg[g+8u][c0+8]=ag[6]; s_yg[g+8u][c0+9]=ag[7];
             sm.y[g+8u][c0]=au[2]; sm.y[g+8u][c0+1]=au[3]; sm.y[g+8u][c0+8]=au[6]; sm.y[g+8u][c0+9]=au[7];
         }
+    } else if (nbc <= TFQ6_MOE_A8_STAGE_NBC && (flags & 8u) == 0u) {
+        // each projection staged, X from xq_* when given (flags bit 3 keeps the former reference loop below)
+        float ag[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f }, au[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+        tfq6m_proj_a8_staged<true>(g_rw, g_sc, su_sv, em.gate_su_off, g_su, x, x_stride, dims, in_f32, s_slots, top_k, nbc, em.gate_rate_x2, tl.nb, sh.st, ag, warp, lane, xq_g, xs_g);
+        __syncthreads();
+        tfq6m_proj_a8_staged<true>(u_rw, u_sc, su_sv, em.up_su_off, u_su, x, x_stride, dims, in_f32, s_slots, top_k, nbc, em.up_rate_x2, tl.nb, sh.st, au, warp, lane, xq_u, xs_u);
+        __syncthreads();
+        tfq6m_put_a8(ag, s_yg, tl.nb, warp, lane);
+        tfq6m_put_a8(au, sm.y, tl.nb, warp, lane);
     } else {
         tfq6m_proj_a8_mma<true>(g_rw, g_sc, su_sv, em.gate_su_off, g_su, x, x_stride, dims, in_f32, s_slots, top_k, nbc, em.gate_rate_x2, tl.nb, sm, s_yg, warp, lane);
         __syncthreads();
@@ -531,13 +547,13 @@ extern "C" __global__ __launch_bounds__(256, 2) void tf_tfq6_moe_gu_swiglu_a8_ba
     }
 }
 
-// Normative A8 INT8 Tensor Core (mma.sync.m16n8k32.s8) batched down_proj MoE (TILE_BM=16, 10.4 KiB SMEM).
+// Normative A8 INT8 Tensor Core (mma.sync.m16n8k32.s8) batched down_proj MoE (TILE_BM=16, 33.3 KiB SMEM).
 extern "C" __global__ __launch_bounds__(256, 2) void tf_tfq6_moe_down_a8_batched(
     const uint32_t* __restrict__ words, const uint16_t* __restrict__ scales,
     const uint16_t* __restrict__ su_sv, const Tfq6ExpertMeta* __restrict__ metas,
     const void* __restrict__ act_in, const Tfq6MoeTile* __restrict__ tiles, const uint32_t* __restrict__ bucket_slots,
     void* __restrict__ ey, uint32_t dims, uint32_t inter, uint32_t experts,
-    uint32_t top_k, uint32_t out_slot_stride, uint32_t flags
+    uint32_t top_k, uint32_t out_slot_stride, uint32_t flags, const uint8_t* __restrict__ xq_d, const float* __restrict__ xs_d
 ) {
     Tfq6MoeTile tl = tiles[blockIdx.x];
     if (tl.nb == 0u) return;
@@ -553,7 +569,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void tf_tfq6_moe_down_a8_batched
         return;
     }
     __shared__ uint32_t s_slots[TFQ6_MOE_PREFILL_BM];
-    __shared__ Tfq6MoeA8Sm sm;
+    __shared__ union { Tfq6MoeA8Sm a; Tfq6MoeA8StageSm st; } sh;
+    Tfq6MoeA8Sm& sm = sh.a;
     if (tid < tl.nb) s_slots[tid] = bucket_slots[tl.off + tid];
     __syncthreads();
 
@@ -562,7 +579,14 @@ extern "C" __global__ __launch_bounds__(256, 2) void tf_tfq6_moe_down_a8_batched
     bool d_su = (em.flags & 16u) != 0u, d_sv = (em.flags & 32u) != 0u;
     const uint32_t* d_rw = words + em.down_word_off + static_cast<uint64_t>(br) * nbc * (256ull * em.down_rate_x2);
     const uint16_t* d_sc = scales + em.down_sc_off + static_cast<uint64_t>(br) * nbc;
-    tfq6m_proj_a8_mma<false>(d_rw, d_sc, su_sv, em.down_su_off, d_su, act_in, inter, inter, act_f32, s_slots, top_k, nbc, em.down_rate_x2, tl.nb, sm, sm.y, warp, lane);
+    if (nbc <= TFQ6_MOE_A8_STAGE_NBC && (flags & 8u) == 0u) {
+        float ad[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+        tfq6m_proj_a8_staged<false>(d_rw, d_sc, su_sv, em.down_su_off, d_su, act_in, inter, inter, act_f32, s_slots, top_k, nbc, em.down_rate_x2, tl.nb, sh.st, ad, warp, lane, xq_d, xs_d);
+        __syncthreads();
+        tfq6m_put_a8(ad, sm.y, tl.nb, warp, lane);
+    } else {
+        tfq6m_proj_a8_mma<false>(d_rw, d_sc, su_sv, em.down_su_off, d_su, act_in, inter, inter, act_f32, s_slots, top_k, nbc, em.down_rate_x2, tl.nb, sm, sm.y, warp, lane);
+    }
     __syncthreads();
 
     uint32_t col = br * 128u + lane * 4u;

@@ -27,8 +27,8 @@ const decode_tree_conv_w10_mod = @import("decode_tree_conv_w10.zig");
 const decode_gnr_w10_mod = @import("decode_gnr_w10.zig");
 const decode_prep_w10_mod = @import("decode_prep_w10.zig");
 const tree_ops = @import("tree_ops.zig");
-const mv = @import("mv.zig");
-const mv_mma = @import("mv_mma.zig");
+const mv = @import("../../../core/metal_mv.zig");
+const mv_mma = @import("../../../core/metal_mv_mma.zig");
 pub const Profile = @import("profile.zig").Profile;
 
 const mw = @import("model_weights.zig");
@@ -120,7 +120,7 @@ pub const Model = struct {
         m.tap_cache_slots = .{ 5, 23, 41 };
         const config_path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
         defer gpa.free(config_path);
-        const text = try std.Io.Dir.cwd().readFileAlloc(io, config_path, gpa, .limited(1 << 24));
+        const text = try std.Io.Dir.cwd().readFileAlloc(io, config_path, gpa, .limited(64 << 20));
         defer gpa.free(text);
         var why: cfg.Why = .{};
         m.config = cfg.parse(gpa, text, &why) catch |err| {

@@ -2,6 +2,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const lanes = @import("lanes");
+const headk4 = @import("headk4.zig");
 const Sampling = lanes.Sampling;
 
 extern "c" fn exp(x: f64) f64;
@@ -87,15 +88,17 @@ pub fn bf16(bits: u16) f32 {
 
 pub const toBf16 = @import("core").bf16_round.bits; // round to nearest even
 
-/// The Markov head's tables (bf16 [V, rank]) and the confidence head's projection (fp32 [hidden + rank]).
+/// The Markov head's tables (bf16 [V, rank] or opt-in K4) and confidence projection (fp32 [hidden + rank]).
 pub const Markov = struct {
     w1: []const u16, // markov_head.embed
     w2: []const u16, // markov_head.head
     rank: u32,
     conf: ?[]const f32 = null,
+    head4: ?*const headk4.Head = null,
 
-    /// markov_w2[id] . markov_w1[prev] (bf16 products, fp32 sum).
+    /// markov_w2[id] . markov_w1[prev] (bf16 or K4 products, fp32 sum).
     pub fn bias(m: Markov, prev: u32, id: u32) f32 {
+        if (m.head4) |h| return h.bias(prev, id);
         const a = m.w1[@as(usize, prev) * m.rank ..][0..m.rank];
         const b = m.w2[@as(usize, id) * m.rank ..][0..m.rank];
         var acc: f32 = 0.0;
@@ -133,6 +136,7 @@ pub const Markov = struct {
 
     /// A confidence from its hidden part (`hidDots`): the Markov part after `prev` added in order, then the sigmoid.
     pub fn confidenceAfter(m: Markov, hid_part: f32, d: usize, prev: u32) f32 {
+        if (m.head4) |h| return h.confidenceAfter(hid_part, d, prev);
         const cw = m.conf orelse return 0.5;
         var acc = hid_part;
         const me = m.w1[@as(usize, prev) * m.rank ..][0..m.rank];
@@ -147,6 +151,7 @@ const V = @Vector(vlanes, f32);
 
 /// z = base + Markov bias after `prev` (-inf where id < 0); candidates in vector lanes, each in rank order: same bits.
 pub fn markovZ(m: Markov, ids: []const i32, base: []const f32, prev: u32, z: []f32) void {
+    if (m.head4) |h| return h.markovZ(ids, base, prev, z);
     const a = m.w1[@as(usize, prev) * m.rank ..][0..m.rank];
     var c0: usize = 0;
     while (c0 < ids.len) : (c0 += vlanes) {
@@ -415,4 +420,52 @@ test "the context ring and the block's ids" {
 /// Read TF_DSV41_DRAFT_TEMP_SCALE (default 1.0 = unchanged, 0.0 = greedy draft).
 pub fn draftTempScale() !f64 {
     return @import("sys").environment.read(f64, "TF_DSV41_DRAFT_TEMP_SCALE", 1.0);
+}
+
+/// Read TF_DSV41_DRAFT_TEMP_ADAPT (default false = static scale; true = EMA confidence ramp).
+pub fn draftTempAdapt() !bool {
+    return @import("sys").environment.read(bool, "TF_DSV41_DRAFT_TEMP_ADAPT", false);
+}
+
+/// Update running EMA of mean draft confidence for TF_DSV41_DRAFT_TEMP_ADAPT.
+pub fn updateConfEma(prev: ?f64, conf: []const f32) ?f64 {
+    if (conf.len == 0) return prev;
+    var sum: f64 = 0.0;
+    for (conf) |f| sum += f;
+    const mean = sum / @as(f64, @floatFromInt(conf.len));
+    return if (prev) |p| p * 0.70 + mean * 0.30 else mean;
+}
+
+/// Per-slot adaptive draft temperature scale gated by EMA draft confidence (0.64..0.78 -> base..1.0).
+pub fn adaptiveScale(base_scale: f64, adapt: bool, conf_ema: ?f64) f64 {
+    if (!adapt or base_scale == 1.0) return base_scale;
+    const c = conf_ema orelse return base_scale;
+    const lo: f64 = 0.64;
+    const hi: f64 = 0.78;
+    if (c <= lo) return base_scale;
+    if (c >= hi) return 1.0;
+    const w = (hi - c) / (hi - lo);
+    return 1.0 - w * (1.0 - base_scale);
+}
+
+test "adaptiveScale relaxes high-confidence streams toward 1.0 and preserves low-confidence base_scale" {
+    try std.testing.expectEqual(@as(f64, 0.7), adaptiveScale(0.7, false, 0.90));
+    try std.testing.expectEqual(@as(f64, 0.7), adaptiveScale(0.7, true, null));
+    try std.testing.expectEqual(@as(f64, 0.7), adaptiveScale(0.7, true, 0.50));
+    try std.testing.expectEqual(@as(f64, 0.7), adaptiveScale(0.7, true, 0.64));
+    // Round each subtraction, division and multiplication to binary64 in the helper's order.
+    try std.testing.expectEqual(@as(u64, 0x3feb333333333332), @as(u64, @bitCast(adaptiveScale(0.7, true, 0.71))));
+    try std.testing.expectEqual(@as(f64, 1.0), adaptiveScale(0.7, true, 0.78));
+    try std.testing.expectEqual(@as(f64, 1.0), adaptiveScale(0.7, true, 0.95));
+    try std.testing.expectEqual(@as(f64, 1.0), adaptiveScale(1.0, true, 0.40));
+}
+
+test "confidence EMA initializes, preserves empty input and follows the exact recurrence" {
+    try std.testing.expectEqual(@as(?f64, null), updateConfEma(null, &.{}));
+    const initial = updateConfEma(null, &.{ 0.25, 0.75 });
+    try std.testing.expectEqual(@as(?f64, 0.5), initial);
+    try std.testing.expectEqual(initial, updateConfEma(initial, &.{}));
+    const next = updateConfEma(initial, &.{ 0.5, 1.0 }).?;
+    // Binary64 products 0.5 * 0.70 and 0.75 * 0.30, then their binary64 sum.
+    try std.testing.expectEqual(@as(u64, 0x3fe2666666666666), @as(u64, @bitCast(next)));
 }

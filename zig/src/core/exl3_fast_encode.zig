@@ -15,6 +15,9 @@ const View = x3.View;
 const Rows = x3.Rows;
 const Experts = x3.Experts;
 
+/// Use the 32-col routed kernel for eligible widths by default (live rows=1 winner).
+pub const routed32_default: bool = true;
+
 pub const Options = struct {
     /// Input `x` already holds rotated FP16 `[rows][k]` (skips `tf_exl3_fast_rotate_in`).
     prerotated: bool = false,
@@ -22,10 +25,16 @@ pub const Options = struct {
     no_epilogue: bool = false,
     /// Override `p.prefer_moe128` for this call (used by tests and contracts to qualify both paths).
     force_moe128: ?bool = null,
-    /// Force the indirect-bucketed MoE plan even when `rows < 15` (used by unit tests and contracts).
+    /// The caller built the table with no mul1 expert: skip the bucketed plan, whose fast buckets decode mul1 only.
+    no_mul1: bool = false,
+    /// Force the indirect-bucketed MoE plan at any row count and codebook (used by unit tests and contracts).
     force_bucketed: bool = false,
     /// Force 16-col narrow dense kernels even when `n > p.narrow_n`.
     force_narrow: bool = false,
+    /// Force the 16-col routed kernel even when the 32-col kernel is eligible.
+    force_narrow16: bool = false,
+    /// Force the 32-col routed kernel even below the multi-row threshold.
+    force_narrow32: bool = false,
 };
 
 fn bind(e: mtl.ComputeEncoder, v: View, index: usize) void {
@@ -112,7 +121,7 @@ fn encodeRotateOutReduce(p: *const Pipelines, e: mtl.ComputeEncoder, partials: V
     e.barrier();
 }
 
-/// Fast dense EXL3 projection: 128-col fused / 16-col narrow Split-K for `rows <= 8`, SGMM 16/32/64 for `rows >= 9`.
+/// Fast dense EXL3: fused 128-col or narrow 16-col Split-K for rows <= 8; SGMM 16/32/64 for rows >= 9.
 pub fn encodeDense(p: *const Pipelines, e: mtl.ComputeEncoder, m: Matrix, x: View, y: View, scratch: View, r: Rows, opts: Options) !void {
     try m.validate();
     if (r.grouped) return error.InvalidExl3GroupedRows;
@@ -260,7 +269,7 @@ pub fn encodeIndexed(p: *const Pipelines, e: mtl.ComputeEncoder, experts: Expert
     } else {
         const use_moe128 = opts.force_moe128 orelse p.prefer_moe128;
         const can_plan = a.rows <= fast.moe_plan_max_rows and
-            (a.rows >= 15 or opts.force_bucketed) and
+            (opts.force_bucketed or (a.rows >= 15 and !opts.no_mul1)) and
             scratch.buffer.length() >= scratch.offset + partials_off + fast.moe_plan_bytes;
         if (use_moe128 and can_plan) {
             a.splits = 128;
@@ -271,7 +280,7 @@ pub fn encodeIndexed(p: *const Pipelines, e: mtl.ComputeEncoder, experts: Expert
             e.setValue(a, 3);
             e.dispatchGroups(.{ .width = 1 }, .{ .width = 32 });
             e.barrier();
-            inline for (0..5) |bi| {
+            inline for (0..6) |bi| {
                 e.setPipeline(p.moe128_buckets[bi]);
                 bind(e, rot_in, 0);
                 bind(e, experts.descriptors, 1);
@@ -291,7 +300,7 @@ pub fn encodeIndexed(p: *const Pipelines, e: mtl.ComputeEncoder, experts: Expert
             e.setValue(a, 3);
             e.dispatchGroups(.{ .width = 1 }, .{ .width = 32 });
             e.barrier();
-            inline for (0..5) |bi| {
+            inline for (0..6) |bi| {
                 e.setPipeline(p.moe_buckets[bi]);
                 bind(e, rot_in, 0);
                 bind(e, experts.descriptors, 1);
@@ -315,14 +324,25 @@ pub fn encodeIndexed(p: *const Pipelines, e: mtl.ComputeEncoder, experts: Expert
             e.barrier();
         } else {
             a.splits = 1;
-            e.setPipeline(p.routed_narrow);
-            bind(e, rot_in, 0);
-            bind(e, experts.descriptors, 1);
-            bind(e, routes, 2);
-            bind(e, sums, 3);
-            e.setValue(a, 4);
-            e.setBuffer(p.codebook_table, 0, 5);
-            e.dispatchGroups(.{ .width = a.n / 16, .height = a.rows }, .{ .width = 256 });
+            if (opts.force_narrow32 or (!opts.force_narrow16 and routed32_default and a.n % 32 == 0)) {
+                e.setPipeline(p.routed_narrow32);
+                bind(e, rot_in, 0);
+                bind(e, experts.descriptors, 1);
+                bind(e, routes, 2);
+                bind(e, sums, 3);
+                e.setValue(a, 4);
+                e.setBuffer(p.codebook_table, 0, 5);
+                e.dispatchGroups(.{ .width = a.n / 32, .height = a.rows }, .{ .width = 256 });
+            } else {
+                e.setPipeline(p.routed_narrow);
+                bind(e, rot_in, 0);
+                bind(e, experts.descriptors, 1);
+                bind(e, routes, 2);
+                bind(e, sums, 3);
+                e.setValue(a, 4);
+                e.setBuffer(p.codebook_table, 0, 5);
+                e.dispatchGroups(.{ .width = a.n / 16, .height = a.rows }, .{ .width = 256 });
+            }
             e.barrier();
         }
     }
@@ -429,4 +449,23 @@ pub fn encodeRotCombine(
     const warps: usize = @max(@as(usize, 1), @min(@as(usize, 8), @as(usize, d.picks)));
     e.dispatchGroups(.{ .width = d.n / 128, .height = d.rows }, .{ .width = warps * 32 });
     e.barrier();
+}
+
+/// The hyper-connection post of rot_combine's output: streams [rows][4][n], post [rows][4], comb [rows][16].
+pub const HcPost = struct { res: View, post: View, comb: View, out: View };
+
+/// encodeRotCombine plus the hc_post of each bf16 it writes to `y`, in one launch; no barrier after, as hc_post.
+pub fn encodeRotCombPost(p: *const Pipelines, e: anytype, sums: View, shared_down: View, route_ids: View, down_desc: View, y: View, hc: HcPost, d: RotCombine) void {
+    e.setPipeline(p.rot_combpost);
+    inline for (.{ sums, shared_down, route_ids, down_desc, y }, 0..) |v, i| e.setBuffer(v.buffer, v.offset, i);
+    e.setValue(d, 5);
+    inline for (.{ hc.res, hc.post, hc.comb, hc.out }, 6..) |v, i| e.setBuffer(v.buffer, v.offset, i);
+    const warps: usize = @max(@as(usize, 1), @min(@as(usize, 8), @as(usize, d.picks)));
+    e.dispatchGroups(.{ .width = d.n / 128, .height = d.rows }, .{ .width = warps * 32 });
+}
+
+/// The combine of a fused MoE: with `hc`, the combine and its hc_post in one launch, else encodeRotCombine.
+pub fn encodeRotCombineTail(p: *const Pipelines, e: mtl.ComputeEncoder, sums: View, shared_down: View, route_ids: View, down_desc: View, y: View, hc: ?HcPost, d: RotCombine) void {
+    if (hc) |h| return encodeRotCombPost(p, e, sums, shared_down, route_ids, down_desc, y, h, d);
+    encodeRotCombine(p, e, sums, shared_down, route_ids, down_desc, y, d);
 }

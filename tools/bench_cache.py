@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import re
 import sys
 
 import bench_concurrent as bench
@@ -9,6 +10,7 @@ import bench_timing
 from bench_evidence import token_equal
 from bench_auth import read_api_key, redact
 
+SHA256 = re.compile(r"[0-9a-f]{64}")
 
 FIELDS = ("prompt_tokens", "cached_tokens", "tokens", "cache_state", "complete", "token_sha", "token_sha256",
           "output_sha256", "ttft_s", "decode_tps", "error", "unmeasured", "elapsed_s",
@@ -16,29 +18,63 @@ FIELDS = ("prompt_tokens", "cached_tokens", "tokens", "cache_state", "complete",
           "last_output_s", "tool_calls", "tool_sha256")
 
 
+def _sha256(value):
+    return isinstance(value, str) and SHA256.fullmatch(value) is not None
+
+
+def _pos_int(value):
+    return type(value) is int and value > 0
+
+
 def receipt(run, phase, reference=None):
     """Export counters and hashes only, with no origin, model alias, raw prompt, output or server error text."""
     out = {"phase": phase, **{k: run[k] for k in FIELDS if k in run}}
     if reference is not None:
         out["equal_first_tokens"] = token_equal(reference, run)
-        out["equal_first_output"] = (None if not run.get("output_sha256") or not reference.get("output_sha256")
-                                     else run["output_sha256"] == reference["output_sha256"])
+        a, b = reference.get("output_sha256"), run.get("output_sha256")
+        out["equal_first_output"] = a == b if _sha256(a) and _sha256(b) else None
     return out
 
 
 def qualify(rows, expected=None, require_cold=False, require_reuse=False):
     """Qualification needs observed output and affirmative evidence for each requested assertion."""
-    if not rows or any(r.get("error") or not r.get("complete") or not r.get("tokens") or not r.get("output_sha256") for r in rows):
+    if not isinstance(rows, (list, tuple)) or not rows or any(not isinstance(r, dict) for r in rows):
+        return False
+    if expected is not None and not _pos_int(expected):
+        return False
+    if any(r.get("error") is not None or r.get("complete") is not True or not _pos_int(r.get("tokens"))
+           or not _sha256(r.get("output_sha256")) for r in rows):
         return False
     if any(r.get("equal_first_tokens") is False or r.get("equal_first_output") is False for r in rows):
         return False
-    if expected is not None and any(r.get("prompt_tokens") != expected for r in rows):
+    if expected is not None and any(type(r.get("prompt_tokens")) is not int or r["prompt_tokens"] != expected for r in rows):
         return False
-    if require_cold and rows[0]["cache_state"] != "cold":
+    if require_cold and rows[0].get("cache_state") != "cold":
         return False
-    if require_reuse and any(r["cache_state"] != "reused" for r in rows if r["phase"] == "repeated"):
-        return False
+    if require_reuse:
+        repeated = [r for r in rows if r.get("phase") == "repeated"]
+        if not repeated or any(r.get("cache_state") != "reused" for r in repeated):
+            return False
     return True
+
+
+def concurrent_metrics(runs):
+    """Summarize observed concurrent reuse and first-to-second output chunk gaps, in seconds."""
+    verified = [r for r in runs if r.get("complete") is True and r.get("error") is None
+                and type(r.get("cached_tokens")) is int and type(r.get("prompt_tokens")) is int
+                and 0 <= r["cached_tokens"] <= r["prompt_tokens"]
+                and r.get("cache_state") == ("cold" if r["cached_tokens"] == 0 else "reused")]
+    gaps = []
+    for run in runs:
+        offsets = bench_timing.request(run)["chunk_offsets_s"]
+        if offsets is not None and len(offsets) >= 2:
+            gaps.append(offsets[1] - offsets[0])
+    observed = bool(runs) and len(verified) == len(runs)
+    return {"requests": len(runs), "cache_verified_requests": len(verified),
+            "cached_tokens": sum(r["cached_tokens"] for r in verified) if observed else None,
+            "cold_fallbacks": sum(r["cached_tokens"] == 0 for r in verified) if observed else None,
+            "chunk1_to_chunk2_requests": len(gaps),
+            "max_chunk1_to_chunk2_gap_s": max(gaps) if gaps else None}
 
 
 def main(argv=None):
@@ -67,7 +103,7 @@ def main(argv=None):
                 prompt = json.load(f)
             if not isinstance(prompt, list) or not prompt or any(type(n) is not int or not 0 <= n <= 0xffffffff for n in prompt):
                 raise ValueError("invalid_token_array")
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             p.error("prompt file must contain a nonempty JSON array of unsigned 32-bit token IDs")
     item = {"name": "fixture", "kind": "completion", "prompt": prompt}
     first = bench.stream(args.base.rstrip("/"), args.model, item, args.tokens, 0, 1234, api_key=api_key)
@@ -79,8 +115,9 @@ def main(argv=None):
     report = {"schema_version": 1, "fixture_sha256": hashlib.sha256(json.dumps(prompt).encode()).hexdigest(),
               "requested_reply_tokens": args.tokens, "temperature": 0, "seed": 1234, "rows": rows,
               "concurrent_timing": bench_timing.workload(runs),
+              "concurrent": concurrent_metrics(runs),
               "qualified": qualify(rows, args.expected_prompt_tokens, args.require_cold, args.require_reuse)}
-    encoded = json.dumps(redact(report, api_key), indent=2) + "\n"
+    encoded = json.dumps(redact(report, api_key), indent=2, allow_nan=False) + "\n"
     if args.output:
         with open(args.output, "w", encoding="utf-8") as f:
             f.write(encoded)

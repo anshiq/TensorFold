@@ -4,6 +4,7 @@ const Allocator = std.mem.Allocator;
 const lanes = @import("lanes");
 const iface = @import("iface.zig");
 const dspark = @import("dspark.zig");
+const headk4 = @import("headk4.zig");
 
 extern "c" fn exp(x: f64) f64;
 
@@ -339,6 +340,7 @@ pub const Drafter = struct {
     passes: u64 = 0,
     ingests: u64 = 0, // ingest calls (tests)
     check_ring: bool = false, // each context row must equal the target's committed taps at its position (tests)
+    head4: ?*const headk4.Head = null, // HeadK4 (tests): chains and sibling trees on this 4-bit Markov head
     /// `begin` / `collect` (passAsync): the pass reads rings at `begin`, the host takes results at `collect`; all slots
     stash_drafts: []u32,
     stash_conf: []f32,
@@ -387,7 +389,7 @@ pub const Drafter = struct {
     }
 
     pub fn markovHeads(x: *const Drafter) dspark.Markov {
-        return .{ .w1 = x.w1, .w2 = x.w2, .rank = x.shape.rank, .conf = x.cw };
+        return .{ .w1 = x.w1, .w2 = x.w2, .rank = x.shape.rank, .conf = x.cw, .head4 = x.head4 };
     }
 
     pub fn pass(x: *Drafter) iface.Pass {

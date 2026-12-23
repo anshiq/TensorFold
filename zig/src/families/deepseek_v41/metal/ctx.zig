@@ -77,14 +77,38 @@ pub const Ctx = struct {
         try pipelines.exl3.proj(p, e, m, in, out, x.rows, f32_out, x.s.x3);
     }
 
+    /// `x3Proj` inside a wave the caller closes with a barrier: EXL3 launches overlap, FP8 projections keep their path.
+    pub fn x3ProjWave(x: *const Ctx, e: mtl.ComputeEncoder, m: weights.X3Matrix, in: Ref, out: Ref, f32_out: bool) !void {
+        const p = if (x.p.x3) |*q| q else return error.Exl3PipelinesMissing;
+        try pipelines.exl3.projWave(p, e, m, in, out, x.rows, f32_out, x.s.x3);
+    }
+
+    /// `lin` for a wave the caller closes with a barrier.
+    pub fn linWave(x: *const Ctx, e: mtl.ComputeEncoder, in: Ref, w: *const weights.Layer, comptime f: Lin, out: Ref) !void {
+        if (w.x3) |*m| return x.x3ProjWave(e, exl3Of(m, f) orelse return error.MissingProjection, in, out, false);
+        return x.proj(e, in, fp8Of(w, f) orelse return error.MissingProjection, out, false);
+    }
+
+    /// One projection of a wave the caller closes: its matrix, its input and the output it lands in.
+    pub const Wave = pipelines.exl3.Wave;
+
+    /// A wave of one to eight EXL3 projections: every sums launch back to back, one barrier, every rotate_out.
+    pub fn x3ProjWaveBatch(x: *const Ctx, e: mtl.ComputeEncoder, items: []const Wave, trail_barrier: bool) !void {
+        const p = if (x.p.x3) |*q| q else return error.Exl3PipelinesMissing;
+        try pipelines.exl3.projWaveBatch(p, e, items, x.rows, x.s.x3, trail_barrier);
+    }
+
     /// `proj` over a batch of same-shape launches in one dispatch; the kernel by row count, a row's bits the same.
     pub fn projBatch(x: *const Ctx, e: mtl.ComputeEncoder, in: Ref, w: weights.Fp8, out: Ref, f32_out: bool, b: fp8.Batch) !void {
         // an EXL3 layer's FP8 fields are empty: a launch that reaches one is refused, never run on them
         if (w.n == 0 or w.k == 0) return error.UnwiredExl3Projection;
+        const call: fp8.Call = .{ .k = w.k, .n = w.n, .rows = x.rows, .split = fp8.splitOf(w.k), .out = if (f32_out) .f32 else .bf16 };
+        if (x.p.fp8_dec) |*dp| {
+            if (pipelines.fp8_nax_dec.fits(call, b.n)) return pipelines.fp8_nax_dec.encode(dp, e, cv(fp8.Ref, in), cv(fp8.Ref, w.w), cv(fp8.Ref, w.s), cv(fp8.Ref, out), call, b);
+        }
         const t = pipelines.fp8_tile;
         const tc: t.Call = .{ .k = w.k, .n = w.n, .rows = x.rows, .out = if (f32_out) .f32 else .bf16 };
         if (t.takes(tc, b.n)) return t.encode(&x.p.tile, e, cv(t.Ref, in), cv(t.Ref, w.w), cv(t.Ref, w.s), cv(t.Ref, out), tc, .{ .n = b.n, .xs = b.xs, .ws = b.ws, .ss = b.ss, .ys = b.ys });
-        const call: fp8.Call = .{ .k = w.k, .n = w.n, .rows = x.rows, .split = fp8.splitOf(w.k), .out = if (f32_out) .f32 else .bf16 };
         try fp8.encodeWhole(&x.p.fp8, e, cv(fp8.Ref, in), cv(fp8.Ref, w.w), cv(fp8.Ref, w.s), cv(fp8.Ref, out), call, b);
     }
 

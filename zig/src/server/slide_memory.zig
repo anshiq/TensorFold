@@ -101,6 +101,7 @@ fn learnCore(
 
     const is_standing = opts.standing or std.mem.eql(u8, source, "policy") or std.mem.eql(u8, source, "standing");
     const id = srv.slide.add(trimmed, source, began);
+    if (id == 0) return error.NoFactId;
     if (sse_out) |out| {
         out.event("fact", .{ .id = id, .text = trimmed });
         out.event("learning", .{ .id = id });
@@ -304,6 +305,7 @@ fn learnCore(
 
 /// Fast Folded Memory Weights v5 learn path for `POST /v1/slide/learn`.
 pub fn learn(srv: *Server, conn: *Conn, a: Allocator, text: []const u8, source: []const u8, opts: LearnOpts) void {
+    if (!@import("keyless_local.zig").authorizeAdmin(srv, conn, a, "teach new facts into model weights", false)) return;
     srv.teacher.learning.lockUncancelable(srv.io);
     defer srv.teacher.learning.unlock(srv.io);
 
@@ -341,6 +343,7 @@ pub fn learnBackground(srv: *Server, text: []const u8, source: []const u8, opts:
 
 /// Sleep-time consolidation endpoint (`POST /v1/slide/consolidate`).
 pub fn consolidate(srv: *Server, conn: *Conn, a: Allocator) void {
+    if (!@import("keyless_local.zig").authorizeAdmin(srv, conn, a, "consolidate learned memory", true)) return;
     if (!srv.info.folded_memory) {
         // refused before the body: a small one is taken to keep the connection in step, a larger one closes it unread
         _ = http_body.read(conn, a, http_body.unread_limit) catch {
@@ -385,7 +388,7 @@ pub fn consolidate(srv: *Server, conn: *Conn, a: Allocator) void {
                 if (ensureInit(srv, a)) |min_next| {
                     srv.slide.ensureNextAtLeast(min_next);
                     const new_id = srv.slide.add(merged_txt.items, "consolidated", began);
-                    const entry = std.fmt.allocPrint(a, "\n---\n[Consolidated User Facts]\n{s}---\n", .{merged_txt.items}) catch null;
+                    const entry = if (new_id == 0) null else std.fmt.allocPrint(a, "\n---\n[Consolidated User Facts]\n{s}---\n", .{merged_txt.items}) catch null;
                     if (entry) |en| {
                         if (srv.text.encode(a, en, false)) |b_ids| {
                             if (srv.text.encode(a, merged_txt.items, false)) |g_ids| {
@@ -459,6 +462,7 @@ pub fn inflightStatus(srv: *Server, conn: *Conn, a: Allocator) void {
 
 /// Exact atomic deletion of one fact (standing policy, or all chunks+digest of a whole document) by parent ID.
 pub fn forgetOne(srv: *Server, conn: *Conn, a: Allocator, id: u32, reason: []const u8) void {
+    if (!@import("keyless_local.zig").authorizeAdmin(srv, conn, a, "forget a learned fact", false)) return;
     if (!srv.teacher.learning.tryLock()) return slide.refuse(conn, a, 503, "a learn or delete request is running: send yours when it ends");
     defer srv.teacher.learning.unlock(srv.io);
 
@@ -499,6 +503,7 @@ pub fn forgetOne(srv: *Server, conn: *Conn, a: Allocator, id: u32, reason: []con
 
 /// Exact atomic deletion of multiple fact IDs.
 pub fn forgetMany(srv: *Server, conn: *Conn, a: Allocator, ids: []const u32, reason: []const u8) void {
+    if (!@import("keyless_local.zig").authorizeAdmin(srv, conn, a, "forget learned facts", false)) return;
     if (!srv.teacher.learning.tryLock()) return slide.refuse(conn, a, 503, "a learn or delete request is running: send yours when it ends");
     defer srv.teacher.learning.unlock(srv.io);
 

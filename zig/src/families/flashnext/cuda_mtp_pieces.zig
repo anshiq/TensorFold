@@ -35,6 +35,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     const t = r.o.tri;
                     const hh = r.o.h;
                     const m = r.m;
+                    pp.rows = m;
                     pp.pending = null;
                     // the embedding branch: the token's row (stream 0 of the four copies), normed, fc_embedding
                     if (ee.table.dense) {
@@ -80,12 +81,17 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             };
         }
 
+        /// Scored non-media pieces capture as graphs; prompt-only prefill pieces stay eager without update churn.
+        pub fn graphedPiece(kv_only: bool, score: bool, has_media: bool, graphs_on: bool) bool {
+            return !kv_only and score and graphs_on and !has_media;
+        }
+
         /// A piece as its graph, keyed by what its kernels read.
         pub fn runPiece(one: anytype, score_rows: u64) !void {
             const e = one.o.e;
             const d = one.d;
             const s = one.p.s;
-            if (one.kv_only or !window_graph.enabled() or d.media != null) return one.run();
+            if (!graphedPiece(one.kv_only, one.score, d.media != null, window_graph.enabled())) return one.run();
             const key: window_graph.HeadKey = .init(d, one.m, one.last, one.score, one.input, s, score_rows);
             try e.graphs.head.run(e.gpa, e.stream.*, key, one);
         }
@@ -158,7 +164,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             const e = run.o.e;
             const s = run.p.s;
             if (!window_graph.enabled()) return run.run();
-            const key: window_graph.HeadManyKey = .init(run.group.ds, run.group.nexts, run.group.rows, run.total, run.group.scores, s, score_rows);
+            const attn = if (@hasField(@TypeOf(run.p.*), "lanes_attn")) run.p.lanes_attn else false;
+            const key: window_graph.HeadManyKey = .initWithAttn(run.group.ds, run.group.nexts, run.group.rows, run.total, run.group.scores, s, score_rows, attn);
             try e.graphs.head_many.run(e.gpa, e.stream.*, key, run);
         }
     };

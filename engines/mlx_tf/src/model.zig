@@ -57,6 +57,7 @@ pub const GdnFusedStepParams = @import("model_params.zig").GdnFusedStepParams;
 pub const GdnHistCommitParams = @import("model_params.zig").GdnHistCommitParams;
 
 pub const GdnScanParams = @import("model_params.zig").GdnScanParams;
+pub const GdnChunkNaxParams = @import("model_params.zig").GdnChunkNaxParams;
 
 pub const AttnPrepParams = @import("model_params.zig").AttnPrepParams;
 
@@ -91,6 +92,7 @@ pub const MambaConvParams = @import("model_params.zig").MambaConvParams;
 pub const MambaSsmParams = @import("model_params.zig").MambaSsmParams;
 
 pub const MambaNormParams = @import("model_params.zig").MambaNormParams;
+pub const MambaDec1FusedParams = @import("model_params.zig").MambaDec1FusedParams;
 
 pub const GateParams = @import("model_params.zig").GateParams;
 
@@ -187,6 +189,7 @@ pub const Model = struct {
     p: Pipelines,
     fence: mtl.Fence,
     max_rows: u32,
+    verify_rows: u32,
     max_context: u32,
     sums_stride: u32,
     gu_parts: u32,
@@ -203,6 +206,7 @@ pub const Model = struct {
     delta_buf: Buffer,
     act_buf: Buffer,
     gdn_scan_out_buf: Buffer,
+    gdn_chunk_scr_buf: ?Buffer = null,
     conv_windows_buf: Buffer,
     scan_steps_buf: Buffer,
     keep_rows_buf: Buffer,
@@ -226,6 +230,9 @@ pub const Model = struct {
     // Per-linear-layer verify cache (holds q, k, v, decay, mix, raw qkv for fast commitKeep)
     gdn_verify_buf: Buffer,
     gdn_vl: GdnVerifyLayout,
+    // Single-layer prefill GDN scratch sized for full max_rows (512/1024) without bloating verify cache
+    gdn_prefill_buf: Buffer,
+    gdn_pf_vl: GdnVerifyLayout,
 
     // Optional 5-layer hidden taps for DFlash2 drafter ([5][max_rows][hidden] bf16)
     taps_buf: ?Buffer = null,
@@ -281,12 +288,15 @@ pub const Model = struct {
     ergo_local_kv_stride: usize = 0,
     ergo_tap_layers: [5]u32 = .{ 1, 16, 31, 46, 61 },
     ergo_tap_count: usize = 5,
+    ergo_inv_freq: [256]f32 = @splat(0),
     // Multimodal VLM embedding splice state (active only during prefillWithEmbeddings)
     splice_idx_buf: Buffer,
     splice_embs_ref: ?BufferRef = null,
+    retained_splice_buf: ?Buffer = null,
     mamba_state_stride: usize,
     mamba_hist_stride: usize,
     pos: u32 = 0,
+    reset_owed: bool = false,
     tape_capture: bool = false,
     auto_api: bool = true,
     last_timing: PassTiming = .{},
@@ -295,20 +305,22 @@ pub const Model = struct {
     pub var use_qmv_1: bool = true;
     pub var use_fused_1: bool = true;
     pub var use_split_k: bool = true;
+    pub var use_nosplit: bool = false;
+    pub var use_batched_moe: bool = false;
 
     pub const init = @import("model_init.zig").Methods.init;
 
     pub fn deinit(self: *Model) void {
-        self.freeScratch();
-        self.fence.deinit();
-        self.p.deinit();
-        self.w.deinit();
+        _ = @import("owner_lifecycle.zig").deinitModel(self, 30_000);
     }
 
     pub fn allocScratch(self: *Model, len: usize) !Buffer {
-        const b = try self.ctx.allocBuffer(len);
-        try self.scratch_bufs.append(self.a, b);
-        return b;
+        return allocTrackedScratch(self.a, self.ctx, &self.scratch_bufs, len);
+    }
+
+    pub fn allocScratchPrivate(self: *Model, len: usize) !Buffer {
+        const force_shared = (std.c.getenv("MLX_TF_SHARED_SCRATCH") != null);
+        return allocTrackedScratchPrivate(self.a, self.ctx, &self.scratch_bufs, len, force_shared);
     }
 
     pub fn freeScratch(self: *Model) void {
@@ -316,7 +328,12 @@ pub const Model = struct {
         self.scratch_bufs.deinit(self.a);
     }
 
+    pub fn prefillChunkSize(self: *const Model) u32 {
+        return self.max_rows;
+    }
+
     pub const reset = @import("model_io.zig").Methods.reset;
+    pub const resetChecked = @import("model_io.zig").Methods.resetChecked;
 
     /// Prefill prompt tokens in chunks up to `chunk_size` (<= max_rows).
     /// Returns the greedy next token ID predicted from the final prompt position (and populates `logits_buf`).
@@ -336,7 +353,7 @@ pub const Model = struct {
     /// Returns the slice of target greedy picks `picks[0..rows]` (in shared memory, valid until next call).
     pub const verifyChain = @import("model_verify.zig").Methods.verifyChain;
 
-    /// Speculatively verify an arbitrary tree (`parents[0] == -1`, `parents[r] < r`) without committing GDN state or `pos`.
+    /// Speculatively verify a draft tree (`parents[0] == -1`, `parents[r] < r`) without committing GDN state or `pos`.
     /// Returns greedy picks `picks[0..rows]`. Call `commitKeep` afterwards with the accepted row indices!
     pub const verifyTree = @import("model_verify.zig").Methods.verifyTree;
 
@@ -415,7 +432,146 @@ pub const Model = struct {
 /// GDN scan schedule (`steps[i] = row | (restore_slot << 16) | (save_slot << 24)`).
 /// Returns the maximum number of concurrent threadgroup state slots needed (1..8).
 pub const compileTreeSteps = @import("tree_steps.zig").compileTreeSteps;
+pub const checkTreeParents = @import("tree_steps.zig").checkParents;
+
+pub fn gdnChunkNaxLayout(nk: u32, nv: u32, rows: u32) struct { params: GdnChunkNaxParams, bytes: usize } {
+    const nc: u64 = (rows + 63) / 64;
+    const h: u64 = nv;
+    const r_pad: u64 = nc * 64;
+    var off: u64 = 0;
+    const off_qd = off;
+    off = align256(off + h * r_pad * 128 * 2);
+    const off_w = off;
+    off = align256(off + h * r_pad * 128 * 2);
+    const off_u = off;
+    off = align256(off + h * r_pad * 128 * 2);
+    const off_kdt = off;
+    off = align256(off + h * nc * 128 * 64 * 2);
+    const off_m = off;
+    off = align256(off + h * nc * 64 * 64 * 2);
+    const off_gend = off;
+    off = align256(off + h * nc * 4);
+    return .{
+        .params = .{
+            .nk = nk,
+            .nv = nv,
+            .rows = rows,
+            .nc = @intCast(nc),
+            .off_qd = off_qd,
+            .off_w = off_w,
+            .off_u = off_u,
+            .off_kdt = off_kdt,
+            .off_m = off_m,
+            .off_gend = off_gend,
+        },
+        .bytes = @intCast(off),
+    };
+}
 
 pub fn align256(n: usize) usize {
     return (n + 255) & ~@as(usize, 255);
+}
+
+fn allocTrackedScratch(a: std.mem.Allocator, ctx: anytype, bufs: *std.ArrayList(Buffer), len: usize) !Buffer {
+    const b = try ctx.allocBuffer(len);
+    errdefer ctx.freeBuffer(b);
+    try bufs.append(a, b);
+    return b;
+}
+
+fn allocTrackedScratchPrivate(
+    a: std.mem.Allocator,
+    ctx: anytype,
+    bufs: *std.ArrayList(Buffer),
+    len: usize,
+    force_shared: bool,
+) !Buffer {
+    const b = if (!force_shared)
+        (ctx.allocBufferPrivate(len) catch try ctx.allocBuffer(len))
+    else
+        try ctx.allocBuffer(len);
+    errdefer ctx.freeBuffer(b);
+    try bufs.append(a, b);
+    return b;
+}
+
+test "scratch registration owns or releases each buffer" {
+    const t = std.testing;
+    const Fake = struct {
+        bytes: [16]u8 = @splat(0x5a),
+        live: usize = 0,
+        freed: usize = 0,
+        pub fn allocBuffer(ctx: *@This(), len: usize) !Buffer {
+            ctx.live += 1;
+            return .{ .id = @ptrCast(&ctx.bytes), .gpu_addr = 1, .ptr = &ctx.bytes, .len = len };
+        }
+        pub fn freeBuffer(ctx: *@This(), _: Buffer) void {
+            std.debug.assert(ctx.live > 0);
+            ctx.live -= 1;
+            ctx.freed += 1;
+        }
+    };
+    var ctx: Fake = .{};
+    var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+    var refused: std.ArrayList(Buffer) = .empty;
+    defer refused.deinit(failing.allocator());
+    try t.expectError(error.OutOfMemory, allocTrackedScratch(failing.allocator(), &ctx, &refused, 16));
+    try t.expect(failing.has_induced_failure);
+    try t.expectEqual(@as(usize, 0), refused.items.len);
+    try t.expectEqual(@as(usize, 0), ctx.live);
+    try t.expectEqual(@as(usize, 1), ctx.freed);
+    var kept: std.ArrayList(Buffer) = .empty;
+    defer kept.deinit(t.allocator);
+    const b = try allocTrackedScratch(t.allocator, &ctx, &kept, 16);
+    try t.expectEqual(@as(usize, 1), kept.items.len);
+    try t.expectEqual(@as(usize, 1), ctx.live);
+    try t.expectEqual(@as(u8, 0x5a), b.ptr[0]);
+    ctx.freeBuffer(b);
+    try t.expectEqual(@as(usize, 0), ctx.live);
+}
+
+test "private scratch registration releases GPU buffer on append failure or fallback" {
+    const t = std.testing;
+    const Fake = struct {
+        bytes: [16]u8 = @splat(0x3c),
+        fail_private: bool = false,
+        live: usize = 0,
+        freed: usize = 0,
+        pub fn allocBufferPrivate(ctx: *@This(), len: usize) !Buffer {
+            if (ctx.fail_private) return error.BufferAllocFailed;
+            ctx.live += 1;
+            return .{ .id = @ptrCast(&ctx.bytes), .gpu_addr = 2, .ptr = @ptrFromInt(16), .len = len, .is_private = true };
+        }
+        pub fn allocBuffer(ctx: *@This(), len: usize) !Buffer {
+            ctx.live += 1;
+            return .{ .id = @ptrCast(&ctx.bytes), .gpu_addr = 1, .ptr = &ctx.bytes, .len = len };
+        }
+        pub fn freeBuffer(ctx: *@This(), _: Buffer) void {
+            std.debug.assert(ctx.live > 0);
+            ctx.live -= 1;
+            ctx.freed += 1;
+        }
+    };
+    var ctx: Fake = .{};
+    var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+    var refused: std.ArrayList(Buffer) = .empty;
+    defer refused.deinit(failing.allocator());
+    try t.expectError(error.OutOfMemory, allocTrackedScratchPrivate(failing.allocator(), &ctx, &refused, 16, false));
+    try t.expectEqual(@as(usize, 0), ctx.live);
+    try t.expectEqual(@as(usize, 1), ctx.freed);
+
+    ctx.fail_private = true;
+    var failing_fb = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+    try t.expectError(error.OutOfMemory, allocTrackedScratchPrivate(failing_fb.allocator(), &ctx, &refused, 16, false));
+    try t.expectEqual(@as(usize, 0), ctx.live);
+    try t.expectEqual(@as(usize, 2), ctx.freed);
+
+    ctx.fail_private = false;
+    var kept: std.ArrayList(Buffer) = .empty;
+    defer kept.deinit(t.allocator);
+    const bp = try allocTrackedScratchPrivate(t.allocator, &ctx, &kept, 16, false);
+    try t.expect(bp.is_private);
+    try t.expectEqual(@as(usize, 1), ctx.live);
+    ctx.freeBuffer(bp);
+    try t.expectEqual(@as(usize, 0), ctx.live);
 }

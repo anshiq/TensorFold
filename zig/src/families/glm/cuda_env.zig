@@ -13,12 +13,13 @@ pub fn requestStarts() bool {
     return if (@import("core").profile.get(.TF_GLM_REQUEST_STARTS)) |v| std.mem.eql(u8, v, "1") else false;
 }
 
-/// TF_GLM_REQUEST_STARTS=1 cuts off the rows TF_KV_SHARE and --learn-conversations keep on: refused with either.
+/// Request starts with --learn-conversations need the whole-state tier; the paged tier seals no cuts digest yet.
 pub fn requestStartsAlone(learn_conversations: bool) !void {
-    const on = requestStarts();
-    if (on and learn_conversations) return error.GlmRequestStartsWithLearnConversations;
-    if (on and try kp.sharing() > 0) return error.GlmRequestStartsWithSharedKv;
+    if (requestStarts() and learn_conversations and try kp.sharing() > 0) return error.GlmRequestStartsWithPageDisk;
 }
+
+/// TF_GLM_KEPT_SLOT=1 retains a finished sequence's latent rows; 0 restores copy-on-finish.
+pub const keptSlot = @import("cuda_ranks.zig").keptSlot;
 
 /// TF_GLM_CONTEXT_CEILING: --context past config.json's window, as the attention has no rotary positions to stretch.
 pub const ceiling_switch = "TF_GLM_CONTEXT_CEILING";

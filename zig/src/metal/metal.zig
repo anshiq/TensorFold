@@ -14,6 +14,7 @@ pub const MappedFile = @import("device.zig").MappedFile;
 pub const Library = @import("library.zig").Library;
 pub const CompileOptions = @import("library.zig").CompileOptions;
 pub const Pipeline = @import("library.zig").Pipeline;
+pub const PipelineTable = @import("library.zig").PipelineTable;
 /// The libraries a load builds, for an execution witness that watches it.
 pub const built = @import("built.zig");
 pub const Queue = @import("command.zig").Queue;
@@ -22,12 +23,14 @@ pub const ComputeEncoder = @import("command.zig").ComputeEncoder;
 pub const BlitEncoder = @import("command.zig").BlitEncoder;
 pub const SharedEvent = @import("sync.zig").SharedEvent;
 pub const Event = @import("sync.zig").Event;
+pub const Fence = @import("sync.zig").Fence;
 pub const IndirectCommandBuffer = @import("icb.zig").IndirectCommandBuffer;
 pub const IndirectCommand = @import("icb.zig").Command;
 pub const ResidencySet = @import("residency.zig").ResidencySet;
 pub const resident = @import("resident.zig");
 pub const residency_policy = @import("residency_policy.zig");
 pub const keepalive = @import("keepalive.zig");
+pub const latency_guard = @import("latency_guard.zig");
 pub const clock = @import("clock.zig");
 pub const phase_trace = @import("phase_trace.zig");
 pub const pass_metrics = @import("pass_metrics.zig");
@@ -35,6 +38,9 @@ pub const counters = @import("counters.zig");
 pub const ane = @import("ane.zig");
 pub const ane_share = @import("ane_share.zig");
 pub const metal4 = @import("metal4.zig");
+pub const lbf11 = @import("lbf11.zig");
+pub const turbo_arena = @import("turbo_arena.zig");
+pub const lfm = @import("lfm.zig");
 
 test {
     std.testing.refAllDecls(@This());

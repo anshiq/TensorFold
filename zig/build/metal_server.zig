@@ -17,7 +17,9 @@ pub fn nativeServer(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
         .link_libc = true,
         .imports = &.{ .{ .name = "core", .module = engine }, .{ .name = "engine_api", .module = api }, .{ .name = "tokenizer", .module = tokenizer }, .{ .name = "template", .module = template }, .{ .name = "native_engines", .module = engines }, .{ .name = "living", .module = living }, .{ .name = "checkpoint_cli", .module = checkpoint_cli } },
     }) });
-    exe.root_module.addOptions("build_options", build_options);
+    const bom = build_options.createModule();
+    exe.root_module.addImport("build_options", bom);
+    engines.addImport("build_options", bom); // the served families read the engine version (the pair's identity fingerprint)
     _ = server_build.addTo(b, exe.root_module, target, .ReleaseSafe);
     if (test_step == null) {
         exe.root_module.strip = true;
@@ -27,6 +29,8 @@ pub fn nativeServer(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
     const native = b.step("native", "tensorfold-native with the Metal engines into zig-out/native/bin (bundles: -Dcpu=apple_m1)");
     native.dependOn(&install.step);
     if (no_compiler) |fail| native.dependOn(fail);
+    const native_runtime = b.step("native-runtime", "tensorfold-native with runtime-compiled Metal engines (Day-0 / Myelin / MSL-from-source) without precompiled metallibs");
+    native_runtime.dependOn(&install.step);
     // Link libSystem's memcpy to avoid compiler-rt's weak replacement.
     const libc_mem = b.addSystemCommand(&.{ "sh", "-c", "nm -m \"$0\" | grep -q 'external _memcpy (from libSystem)' || { echo 'tensorfold-native links its own memcpy: find the typed std.json int parse or 128-bit float conversion that pulled in compiler-rt'; exit 1; }" });
     libc_mem.addArtifactArg(exe);

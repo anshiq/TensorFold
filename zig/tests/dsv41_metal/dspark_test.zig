@@ -182,6 +182,24 @@ test "dsv41 metal dspark: planted faults turn their checks red (a context key, a
     try testing.expectEqual(@as(usize, 3), caught);
 }
 
+test "dsv41 metal dspark: an EXL3 target's release-format drafter runs the FP8 and MXFP4 stages within their float64 bounds" {
+    const a = testing.allocator;
+    var c = fixture.dsparkConfig();
+    c.format = .exl3;
+    const ds = try Ds.initWith(a, testing.io, c, limit, 63, 3, .{ .drafter = .release_fp8 });
+    defer ds.deinit();
+    // the target's layers and head are trellis groups; the drafter's stages and main_proj stay the release's
+    for (ds.r.layers) |*w| try testing.expect(w.x3 != null);
+    try testing.expect(ds.r.top.?.head_x3 != null);
+    for (ds.w.stages) |*w| try testing.expect(w.x3 == null and w.wq_a.k == c.hidden);
+    try testing.expect(ds.w.main_proj_x3 == null and ds.w.head == null);
+    try testing.expectEqual(@as(u32, @intCast(c.dspark_targets.len)) * c.hidden, ds.w.mainProjK());
+    var bad = try history(a, ds, 7);
+    const asks = [_]pkg.dspark.Ask{ Ds.ask(0, 17, 200, null), Ds.ask(1, 90, 40, null), Ds.ask(2, 33, 520, null) };
+    bad += try stagewise(a, ds, &asks, .{ .first = &.{ 72, 0, 500 }, .count = &.{ 128, 40, 20 } }, false);
+    try testing.expectEqual(@as(usize, 0), bad);
+}
+
 fn ringBytes(ds: *const Ds, slot: u32, stage: usize) []const u8 {
     const c = &ds.r.c;
     const row = c.head_dim * 2;
@@ -479,11 +497,35 @@ test "dsv41 metal dspark: refusals (rows past the taps, a position past the tabl
     try testing.expectError(error.NotAPrefix, ds.pass.ingest(0, 0, .{ .buf = buf, .rows = 4 }, &.{ 0, 2 }));
     try testing.expectError(error.NotAPrefix, ds.pass.ingest(0, 0, .{ .buf = buf, .rows = 4 }, &.{ 3, 4 }));
     try testing.expectError(error.Slots, ds.pass.ingest(5, 0, .{ .buf = buf, .rows = 4 }, &.{0}));
-    try testing.expectError(error.PastLimit, ds.pass.prepare(&.{Ds.ask(0, 1, limit - 2, null)}));
+    try testing.expectError(error.PastLimit, ds.pass.prepare(&.{Ds.ask(0, 1, ds.r.tables.positions - 2, null)}));
     var c = fixture.dsparkConfig();
     try pkg.pipelines.check(&c);
     c.dspark_experts = 12;
     try testing.expectError(error.UnsupportedDspark, pkg.pipelines.check(&c));
+}
+
+test "dsv41 metal dspark: decode-ahead headroom at limit - 2 and limit matches float64" {
+    const a = testing.allocator;
+    const ds = try Ds.init(a, testing.io, limit, 73, 1);
+    defer ds.deinit();
+    try ds.ingest(0, limit - 40, 38, 74);
+    const ask_near = [_]pkg.dspark.Ask{Ds.ask(0, 19, limit - 2, null)};
+    const got_near = ds.pass.context(0, limit - 2);
+    try testing.expectEqual(@as(u64, limit - 40), got_near.first);
+    try testing.expectEqual(@as(u32, 38), got_near.count);
+    try testing.expectEqual(
+        @as(usize, 0),
+        try stagewise(a, ds, &ask_near, .{ .first = &.{got_near.first}, .count = &.{got_near.count} }, false),
+    );
+    try ds.ingest(0, limit - 2, 2, 75);
+    const ask_at = [_]pkg.dspark.Ask{Ds.ask(0, 23, limit, null)};
+    const got_at = ds.pass.context(0, limit);
+    try testing.expectEqual(@as(u64, limit - 40), got_at.first);
+    try testing.expectEqual(@as(u32, 40), got_at.count);
+    try testing.expectEqual(
+        @as(usize, 0),
+        try stagewise(a, ds, &ask_at, .{ .first = &.{got_at.first}, .count = &.{got_at.count} }, false),
+    );
 }
 
 test "dsv41 metal dspark: a block of 7 with a narrow 5: the narrow pass equals a block of 5's, a wide one makes 7 drafts" {

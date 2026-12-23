@@ -4,6 +4,7 @@ const api = @import("engine_api");
 const lanes = @import("lanes");
 const fam = @import("qwen35_vulkan"); // the family's thin vulkan root: backend and engine
 const sh = @import("qwen35_shaders"); // the build's compiled SPIR-V images, one decl per shader
+const vk_api = @import("vulkan");
 const Allocator = std.mem.Allocator;
 
 /// Every fence wait inside the engine is bound by this; the probes serve with the same bound.
@@ -40,6 +41,7 @@ pub fn refused(o: api.Open) ?[]const u8 {
     if (o.slide) return "--slide learns into the served weights on Metal; the Vulkan engine has no learner: serve without --slide";
     if (o.vision != null) return "--vision: the Vulkan engine reads no images; serve it without --vision";
     if (o.loops != null) return "--loops sets a looped model's recurrent passes (Dory's): the Vulkan engine has none; serve without it";
+    if (o.hcCascadeRefusal()) |why| return why;
     if (o.mtp_drafts != null) return "--mtp-drafts: the Vulkan engine drafts with no head; serve without --mtp-drafts";
     if (o.mtp_confidence != null) return "--mtp-confidence tunes a draft head, and the Vulkan engine has none: serve without --mtp-confidence";
     if ((o.prompt_cache_gib orelse 0) > 0) return "--prompt-cache-gib keeps prompt states between requests; the Vulkan engine resets its state for every prompt: serve without it";
@@ -53,7 +55,7 @@ pub fn refused(o: api.Open) ?[]const u8 {
 /// The model's window (config.json's max_position_embeddings), 0 when it names none.
 fn modelContext(a: Allocator, io: std.Io, dir: []const u8) i64 {
     const path = std.fs.path.join(a, &.{ dir, "config.json" }) catch return 0;
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 << 20)) catch return 0;
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20)) catch return 0;
     const doc = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{}) catch return 0;
     if (doc != .object) return 0;
     const text = if (doc.object.get("text_config")) |t| (if (t == .object) t else doc) else doc;
@@ -94,14 +96,18 @@ fn bundle() fam.engine.ShaderBundle {
         },
         .norm = .{
             .norm_bf16 = &sh.norm_bf16,
+            .norm_bf16_sg = &sh.norm_bf16_sg,
             .add_bf16 = &sh.add_bf16,
             .add_preserve_bf16 = &sh.add_preserve_bf16,
             .add_fix_bf16 = &sh.add_fix_bf16,
             .add_fix_preserve_bf16 = &sh.add_fix_preserve_bf16,
             .swiglu_bf16 = &sh.swiglu_bf16,
             .norm_f32 = &sh.norm_f32,
+            .norm_f32_sg = &sh.norm_f32_sg,
             .norm_f32_in = &sh.norm_f32_in,
+            .norm_f32_in_sg = &sh.norm_f32_in_sg,
             .norm_bf16_in = &sh.norm_bf16_in,
+            .norm_bf16_in_sg = &sh.norm_bf16_in_sg,
             .add_f32 = &sh.add_f32,
             .add_wide_bf16 = &sh.add_wide_bf16,
             .add_bf16_f32 = &sh.add_bf16_f32,
@@ -110,30 +116,44 @@ fn bundle() fam.engine.ShaderBundle {
         .attention = .{
             .rope_bf16 = &sh.rope_bf16,
             .sdpa_rows_bf16 = &sh.sdpa_rows_bf16,
+            .sdpa_rows_bf16_long = &sh.sdpa_rows_bf16_long,
             .gate_bf16 = &sh.gate_bf16,
             .rope_f32 = &sh.rope_f32,
             .rope_f32_kcache = &sh.rope_f32_kcache,
             .sdpa_rows_f32q = &sh.sdpa_rows_f32q,
+            .sdpa_rows_f32q_long = &sh.sdpa_rows_f32q_long,
             .gate_f32 = &sh.gate_f32,
+            .sdpa_scores_tile_bf16 = &sh.sdpa_scores_tile_bf16,
+            .sdpa_scores_tile_f32q = &sh.sdpa_scores_tile_f32q,
+            .sdpa_softmax_rows = &sh.sdpa_softmax_rows,
+            .sdpa_pv_tile_bf16 = &sh.sdpa_pv_tile_bf16,
+            .sdpa_pv_tile_f32 = &sh.sdpa_pv_tile_f32,
         },
         .gdn = .{
             .conv_dw1d_bf16 = &sh.conv_dw1d_bf16,
             .gdn_conv_decode_bf16 = &sh.gdn_conv_decode_bf16,
             .gdn_split_bf16 = &sh.gdn_split_bf16,
+            .gdn_split_bf16_sg = vk_api.gdn.fold.bundleSplit(&sh.gdn_split_bf16_sg, vk_api.gdn.fold.splitOptInProcess()),
             .prefill_recur_bf16 = &sh.prefill_recur_bf16,
             .gated_delta_decode_bf16 = &sh.gated_delta_decode_bf16,
             .fast_norm_gated_bf16 = &sh.fast_norm_gated_bf16,
+            .fast_norm_gated_bf16_sg = &sh.fast_norm_gated_bf16_sg,
+            .fast_norm_gated_f32_sg = &sh.fast_norm_gated_f32_sg,
             .copy_u16 = &sh.copy_u16,
             .conv_dw1d_f32 = &sh.conv_dw1d_f32,
             .gdn_split_f32 = &sh.gdn_split_f32,
+            .gdn_split_f32_sg = vk_api.gdn.fold.bundleSplit(&sh.gdn_split_f32_sg, vk_api.gdn.fold.splitOptInProcess()),
             .prefill_recur_f32 = &sh.prefill_recur_f32,
             .fast_norm_gated_f32 = &sh.fast_norm_gated_f32,
             .copy_u32 = &sh.gdn_copy_u32,
         },
         .greedy = .{
             .finite_logits = &sh.finite_logits,
+            .finite_logits_sg = vk_api.greedy.bundleScan(&sh.finite_logits_sg, vk_api.greedy.scanOptInProcess()),
             .argreduce_chunk = &sh.argreduce_chunk,
+            .argreduce_chunk_sg = vk_api.greedy.bundleScan(&sh.argreduce_chunk_sg, vk_api.greedy.argreduceOptInProcess()),
             .argreduce_combine = &sh.argreduce_combine,
+            .argreduce_combine_sg = vk_api.greedy.bundleScan(&sh.argreduce_combine_sg, vk_api.greedy.argreduceOptInProcess()),
         },
     };
 }
@@ -161,6 +181,10 @@ const Host = struct {
 
 /// The engine for `o.dir`, or null with `problem` set when the checkpoint or the flags are not Vulkan's.
 pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !?api.Opened {
+    if (o.dir.len >= 5 and std.ascii.eqlIgnoreCase(o.dir[o.dir.len - 5 ..], ".gguf")) {
+        problem.* = "single-file GGUF execution on the Vulkan backend is pending device qualification; serve with --backend=cpu on the CPU build or use a checkpoint directory on Vulkan";
+        return null;
+    }
     if (!std.mem.eql(u8, o.model_type, "qwen3_5")) {
         problem.* = try std.fmt.allocPrint(a, "the native Vulkan engine has no backend for {s} checkpoints yet; serve with --engine python", .{o.model_type});
         return null;
@@ -247,6 +271,9 @@ test "flags nothing on this engine serves are refused, not ignored" {
     try std.testing.expectStringStartsWith(refused(.{ .dir = "d", .model_type = "qwen3_5", .keep = 2 }) orelse "", "--checkpoint-slots");
     try std.testing.expectStringStartsWith(refused(.{ .dir = "d", .model_type = "qwen3_5", .device = 1 }) orelse "", "--device");
     try std.testing.expectStringStartsWith(refused(.{ .dir = "d", .model_type = "qwen3_5", .cfg_enabled = true }) orelse "", "--cfg-*");
+    try std.testing.expectStringStartsWith(refused(.{ .dir = "d", .model_type = "qwen3_5", .hc_cascade = "  adapter.safetensors " }) orelse "", "--hc-cascade:");
+    try std.testing.expectStringStartsWith(refused(.{ .dir = "d", .model_type = "qwen3_5", .hc_cascade_phase_gated = false }) orelse "", "--hc-cascade-mode:");
+    try std.testing.expect(refused(.{ .dir = "d", .model_type = "qwen3_5", .hc_cascade = " off " }) == null);
     try std.testing.expect(refused(.{ .dir = "d", .model_type = "qwen3_5", .prompt_cache_gib = 0 }) == null);
 }
 
@@ -268,7 +295,7 @@ test "the pinned checkpoint's wide native window clamps by default, and an expli
     defer arena.deinit();
     const a = arena.allocator();
     var problem: []const u8 = "";
-    // config.json names 262144 (the pinned checkpoint's): a default open serves the arm's 7168.
+    // config.json names 262144 (the pinned checkpoint's): a default open serves the arm's 8192.
     try std.testing.expectEqual(@as(usize, fam.backend.max_capacity), try contextFor(a, .{ .dir = "d", .model_type = "qwen3_5" }, 262144, &problem));
     try std.testing.expectError(error.Refused, contextFor(a, .{ .dir = "d", .model_type = "qwen3_5", .context = 262144 }, 262144, &problem));
 }

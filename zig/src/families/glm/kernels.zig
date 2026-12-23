@@ -8,6 +8,7 @@ const affine_mm = @import("../../core/affine_mm.zig");
 const mm_groups = @import("mm_groups.zig");
 const hc = @import("../../core/hc.zig");
 const wide = @import("wide.zig");
+const pipes32 = @import("pipes32.zig");
 
 /// The route's shape (config.zig refuses other checkpoints).
 pub const route_shape: moe_route.Shape = .{ .hidden = 4096, .experts = 288, .topk = 8 };
@@ -127,6 +128,8 @@ pub const Kernels = struct {
     mm_groups: mm_groups.Pipes, // the routed gathers walked in column groups (mm_groups.zig): mm_bf16's bits
     mm_f32: affine_mm.Pipes, // and with fp32 out: expert parallel by rows' down partials
     wide: ?wide.Pipes = null, // the products at other widths (wide.zig), for a checkpoint that has one
+    mixed_nax: bool = false,
+    f32: ?pipes32.Pipes = null, // opt-in float32 activation pipelines (pipes32.zig), loaded only for f32
     m3_fast: bool, // pre-M5 Metal dispatch geometry (32x64 affine_mm, 4-sg KDA scan, 32x64/64 index NAX)
 
     pub fn deinit(k: *Kernels) void {
@@ -134,14 +137,24 @@ pub const Kernels = struct {
         inline for (info.field_names, info.field_types) |name, T| {
             if (T == mtl.Pipeline) @field(k, name).deinit() else if (T == ?wide.Pipes) {
                 if (k.wide) |*w| w.deinit();
+            } else if (T == ?pipes32.Pipes) {
+                if (k.f32) |*p| p.deinit();
             } else if (T != u64 and T != bool) for (&@field(k, name)) |*p| p.deinit();
         }
+    }
+
+    /// Opt-in float32 activation pipelines, once: their sources and layout salt join f32's `source_hash` only.
+    pub fn enableF32(k: *Kernels, device: mtl.Device) !void {
+        if (k.f32 != null) return;
+        k.f32 = try pipes32.Pipes.load(device);
+        k.source_hash ^= k.f32.?.hash;
     }
 
     /// The other widths' pipelines, once: their sources join the hash a learned state's identity reads.
     pub fn widen(k: *Kernels, gpa: std.mem.Allocator, device: mtl.Device) !void {
         if (k.wide != null) return;
         k.wide = try wide.load(gpa, device);
+        k.mixed_nax = try @import("sys").environment.read(bool, "TF_GLM_MIXED_NAX", false);
         k.source_hash ^= k.wide.?.hash;
     }
 
@@ -257,8 +270,11 @@ const Job = struct {
 
 /// Generated kernel `key`'s template at other parameters, under `name`.
 pub fn instance(comptime key: []const u8, comptime params: []const u8, comptime name: []const u8) []const u8 {
-    const f = comptime kernelOf(key).functions[0];
-    return "\ntemplate [[host_name(\"" ++ name ++ "\")]] [[kernel]] decltype(" ++ f ++ "<" ++ params ++ ">) " ++ f ++ "<" ++ params ++ ">;\n";
+    return templateInstance(comptime kernelOf(key).functions[0], params, name);
+}
+
+fn templateInstance(comptime fn_name: []const u8, comptime params: []const u8, comptime name: []const u8) []const u8 {
+    return "\ntemplate [[host_name(\"" ++ name ++ "\")]] [[kernel]] decltype(" ++ fn_name ++ "<" ++ params ++ ">) " ++ fn_name ++ "<" ++ params ++ ">;\n";
 }
 
 /// Generated kernel `key`'s source.
@@ -355,6 +371,8 @@ pub fn visitSources(gpa: std.mem.Allocator, device: mtl.Device, visitor: anytype
 
 fn assemble(gpa: std.mem.Allocator, device: mtl.Device, k: *Kernels, visitor: anytype) !void {
     k.wide = null;
+    k.mixed_nax = false;
+    k.f32 = null;
     const m3_fast = !device.tensorUnits();
     k.m3_fast = m3_fast;
     var jobs: [generated.len + 29]Job = undefined;
@@ -433,21 +451,21 @@ fn assemble(gpa: std.mem.Allocator, device: mtl.Device, k: *Kernels, visitor: an
     defer gpa.free(index_src);
     var index_out: [2]mtl.Pipeline = undefined;
     jobs[generated.len + 15] = .{ .device = device, .source = index_src, .names = &.{ "glm_index_scores_nax", "glm_index_decode" }, .out = &index_out };
-    const shared_gu_src = comptime kernelOf("moe_gateup_1").source ++ instance("moe_gateup_1", "4096, 2048, 1, 8, 16, 128, 1, 4, 16, 8", "glm_shared_gateup");
-    const shared_down_src = comptime kernelOf("moe_down_1").source ++ instance("moe_down_1", "2048, 4096, 1, 8, 16, 128, 1, 4, 16, 8", "glm_shared_down");
+    const shared_gu_src = comptime kernelOf("moe_gateup_1").source ++ templateInstance("tf_glm5_fused_moe_gateup", "4096, 2048, 1, 8, 16, 128, 1, 4, 16, 8", "glm_shared_gateup");
+    const shared_down_src = comptime kernelOf("moe_down_1").source ++ templateInstance("tf_glm5_fused_moe_down", "2048, 4096, 1, 8, 16, 128, 1, 4, 16, 8, bfloat16_t", "glm_shared_down");
     jobs[generated.len + 16] = .{ .device = device, .source = shared_gu_src, .names = &.{"glm_shared_gateup"}, .out = @as(*[1]mtl.Pipeline, &k.shared_gateup) };
     jobs[generated.len + 17] = .{ .device = device, .source = shared_down_src, .names = &.{"glm_shared_down"}, .out = @as(*[1]mtl.Pipeline, &k.shared_down) };
     const pick_slot = "const int u = PART == 1 ? MAXU : int(threadgroup_position_in_grid.z);"; // the shared expert: grid z rows * topk, past the routed ids
-    const gu0_src = try std.mem.replaceOwned(u8, gpa, comptime kernelOf("moe_gateup_2").source ++ instance("moe_gateup_2", "4096, 2048, 4, 8, 16, 128, 0, 4, 16, 8", "glm_moe_gateup_0"), pick_slot, "const int u = PART == 1 ? MAXU : (int(threadgroup_position_in_grid.z) == int(X_shape[0]) * TOPK ? MAXU : int(threadgroup_position_in_grid.z));");
+    const gu0_src = try std.mem.replaceOwned(u8, gpa, comptime kernelOf("moe_gateup_2").source ++ templateInstance("tf_glm5_fused_moe_gateup", "4096, 2048, 4, 8, 16, 128, 0, 4, 16, 8", "glm_moe_gateup_0"), pick_slot, "const int u = PART == 1 ? MAXU : (int(threadgroup_position_in_grid.z) == int(X_shape[0]) * TOPK ? MAXU : int(threadgroup_position_in_grid.z));");
     defer gpa.free(gu0_src);
-    const down0_src = try std.mem.replaceOwned(u8, gpa, comptime kernelOf("moe_down_2").source ++ instance("moe_down_2", "2048, 4096, 4, 8, 16, 128, 0, 4, 16, 8", "glm_moe_down_0"), pick_slot, "const int u = PART == 1 ? MAXU : (int(threadgroup_position_in_grid.z) == int(ACT_shape[0]) * TOPK ? MAXU : int(threadgroup_position_in_grid.z));");
+    const down0_src = try std.mem.replaceOwned(u8, gpa, comptime kernelOf("moe_down_2").source ++ templateInstance("tf_glm5_fused_moe_down", "2048, 4096, 4, 8, 16, 128, 0, 4, 16, 8, bfloat16_t", "glm_moe_down_0"), pick_slot, "const int u = PART == 1 ? MAXU : (int(threadgroup_position_in_grid.z) == int(ACT_shape[0]) * TOPK ? MAXU : int(threadgroup_position_in_grid.z));");
     defer gpa.free(down0_src);
     if (std.mem.indexOf(u8, gu0_src, pick_slot) != null or std.mem.indexOf(u8, down0_src, pick_slot) != null) return error.KernelCompile;
     jobs[generated.len + 18] = .{ .device = device, .source = gu0_src, .names = &.{"glm_moe_gateup_0"}, .out = @as(*[1]mtl.Pipeline, &k.moe_gateup_0) };
     jobs[generated.len + 19] = .{ .device = device, .source = down0_src, .names = &.{"glm_moe_down_0"}, .out = @as(*[1]mtl.Pipeline, &k.moe_down_0) };
     const gu0_one = try std.mem.replaceOwned(u8, gpa, gu0_src, "<4096, 2048, 4, 8, 16, 128, 0, 4, 16, 8>", "<4096, 2048, 2, 8, 16, 128, 0, 4, 16, 8>");
     defer gpa.free(gu0_one);
-    const down0_one = try std.mem.replaceOwned(u8, gpa, down0_src, "<2048, 4096, 4, 8, 16, 128, 0, 4, 16, 8>", "<2048, 4096, 2, 8, 16, 128, 0, 4, 16, 8>");
+    const down0_one = try std.mem.replaceOwned(u8, gpa, down0_src, "<2048, 4096, 4, 8, 16, 128, 0, 4, 16, 8, bfloat16_t>", "<2048, 4096, 2, 8, 16, 128, 0, 4, 16, 8, bfloat16_t>");
     defer gpa.free(down0_one);
     if (std.mem.eql(u8, gu0_one, gu0_src) or std.mem.eql(u8, down0_one, down0_src)) return error.KernelCompile;
     jobs[generated.len + 20] = .{ .device = device, .source = gu0_one, .names = &.{"glm_moe_gateup_0"}, .out = @as(*[1]mtl.Pipeline, &k.moe_gateup_0_one) };
@@ -501,6 +519,7 @@ fn assemble(gpa: std.mem.Allocator, device: mtl.Device, k: *Kernels, visitor: an
             };
             try visitor.rawFrom("glm", j.names[0], origins, j.source);
         }
+        try pipes32.visitSources(visitor);
         return;
     }
     var sources_seen = std.hash.Wyhash.init(0x6b);
@@ -561,4 +580,11 @@ fn assemble(gpa: std.mem.Allocator, device: mtl.Device, k: *Kernels, visitor: an
 test "glm_tap_mean_ring unique source anchor in glm_glue.metal" {
     try std.testing.expect(std.mem.indexOf(u8, sources.glm_glue, "kernel void glm_tap_mean_ring(") != null);
     try std.testing.expect(std.mem.indexOf(u8, sources.glm_glue, "GlmTapRingArgs") != null);
+}
+
+test "glm_rms_row shares the ops file's tf_rms_row (#2251)" {
+    try std.testing.expect(std.mem.indexOf(u8, sources.glm_glue, "inline void tf_rms_row(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sources.ops_embed_norm, "inline void tf_rms_row(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sources.glm_glue, "#include \"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, sources.ops_embed_norm, "#include \"") == null);
 }

@@ -49,9 +49,9 @@ test "contract image: all Qwen4 launches select their own embedded images" {
         try names.put(std.testing.allocator, r.launch.image, {});
         count += 1;
     }
-    // 52 existing launches plus 105 fast controls and six argmax entries share four images.
-    try std.testing.expectEqual(@as(usize, 163), count);
-    try std.testing.expectEqual(@as(usize, 4), names.count());
+    // 53 prior, 105 fast, 22 HCN, 6 argmax and 23 prefill entries share 4 images; the paged twin has a fifth.
+    try std.testing.expectEqual(@as(usize, 210), count);
+    try std.testing.expectEqual(@as(usize, 5), names.count());
 }
 
 test "contract image: every registered CUDA launch and control selects its own image" {
@@ -67,4 +67,14 @@ test "contract image: EXLR8 projection and dense launches select distinct matchi
         try std.testing.expectEqualStrings(name, try resolve(name));
     for ([_][]const u8{ "exlr8_dens", "EXLR8", "exlr8_controls" }) |name|
         try std.testing.expectError(error.UnknownContractImage, resolve(name));
+}
+
+test "contract image: Thor sparse union selects its own embedded image" {
+    try std.testing.expectEqualStrings("thor_union", try resolve("thor_union"));
+}
+
+test "contract image: Gemma MoE selects its embedded image for every new symbol" {
+    try std.testing.expectEqualStrings("gemma4_moe", try resolve("gemma4_moe"));
+    const cat = @import("core").contract.gemma_moe;
+    for (cat.records) |r| try std.testing.expectEqualStrings(r.launch.image, try resolve(r.launch.image));
 }

@@ -84,45 +84,80 @@ pub const Loader = struct {
     gpa: std.mem.Allocator,
     r: *rt.Runtime,
     map: std.StringHashMapUnmanaged(Info) = .empty,
-    stage: []u8,
+    /// Host staging for uploads, allocated on first use; releaseStage frees it once the model is loaded.
+    stage: []u8 = &.{},
     /// Device bytes allocated through this loader.
     total: u64 = 0,
     /// Tensors come from a GGUF file (qwen_gguf.readHeader filled `map`).
     gguf: bool = false,
 
-    /// A loader with a staging buffer and no tensors yet (GGUF headers are added by qwen_gguf).
+    /// A loader with no tensors yet (GGUF headers are added by qwen_gguf).
     pub fn initBare(gpa: std.mem.Allocator, r: *rt.Runtime) !Loader {
-        return .{ .gpa = gpa, .r = r, .stage = try gpa.alloc(u8, chunk_bytes) };
+        return .{ .gpa = gpa, .r = r };
     }
 
     pub fn init(gpa: std.mem.Allocator, r: *rt.Runtime, dir: []const u8) !Loader {
-        var l: Loader = .{ .gpa = gpa, .r = r, .stage = try gpa.alloc(u8, chunk_bytes) };
+        var l: Loader = .{ .gpa = gpa, .r = r };
+        errdefer l.cleanupInit();
         const index = try readFile(gpa, dir, "model.safetensors.index.json");
         defer gpa.free(index);
         const parsed = try std.json.parseFromSlice(std.json.Value, gpa, index, .{});
         defer parsed.deinit();
+        const map = try st.index.weightMap(parsed.value);
         var shards: std.StringArrayHashMapUnmanaged(void) = .empty;
         defer shards.deinit(gpa);
-        var it = parsed.value.object.get("weight_map").?.object.iterator();
-        while (it.next()) |e| try shards.put(gpa, e.value_ptr.string, {});
+        for (map.values()) |e| try shards.put(gpa, e.string, {});
         for (shards.keys()) |shard| try l.addShard(dir, shard);
         return l;
+    }
+
+    fn cleanupInit(l: *Loader) void {
+        var closed: [256]c_int = undefined;
+        var n_closed: usize = 0;
+        var it = l.map.iterator();
+        while (it.next()) |e| {
+            const fd = e.value_ptr.fd;
+            if (std.mem.indexOfScalar(c_int, closed[0..n_closed], fd) == null) {
+                _ = close(fd);
+                if (n_closed < closed.len) {
+                    closed[n_closed] = fd;
+                    n_closed += 1;
+                }
+            }
+            l.gpa.free(e.key_ptr.*);
+        }
+        l.map.deinit(l.gpa);
+        l.releaseStage();
     }
 
     /// The shard's tensors by name; its fd stays open for `load` once the header is read.
     pub fn addShard(l: *Loader, dir: []const u8, shard: []const u8) !void {
         const fd = try openPath(l.gpa, dir, shard);
+        var inserted = false;
+        errdefer if (!inserted) {
+            _ = close(fd);
+        };
         var arena = std.heap.ArenaAllocator.init(l.gpa);
         defer arena.deinit();
-        const data, const names = shardHeader(arena.allocator(), fd) catch |e| {
-            _ = close(fd);
-            return e;
-        };
+        const data, const names = try shardHeader(arena.allocator(), fd);
         try l.map.ensureUnusedCapacity(l.gpa, @intCast(names.count()));
         for (names.keys(), names.values()) |name, e| {
             const t: Info = .{ .fd = fd, .off = data + e.begin, .len = e.end - e.begin, .dtype = dtypeName(e.dtype) };
             l.map.putAssumeCapacity(try l.gpa.dupe(u8, name), t);
+            inserted = true;
         }
+        if (!inserted) _ = close(fd);
+    }
+
+    fn staging(l: *Loader) ![]u8 {
+        if (l.stage.len == 0) l.stage = try l.gpa.alloc(u8, chunk_bytes);
+        return l.stage;
+    }
+
+    /// Frees the staging buffer (64 MiB of host memory, which an integrated GPU shares); a later upload takes it again.
+    pub fn releaseStage(l: *Loader) void {
+        if (l.stage.len != 0) l.gpa.free(l.stage);
+        l.stage = &.{};
     }
 
     pub fn info(l: *Loader, name: []const u8) !Info {
@@ -145,11 +180,12 @@ pub const Loader = struct {
 
     pub fn zeros(l: *Loader, bytes: usize) !rt.Buffer {
         const b = try l.empty(bytes);
-        @memset(l.stage[0..@min(bytes, chunk_bytes)], 0);
+        const stage = try l.staging();
+        @memset(stage[0..@min(bytes, chunk_bytes)], 0);
         var off: usize = 0;
         while (off < bytes) {
             const n = @min(bytes - off, chunk_bytes);
-            try l.r.upload(.{ .rt = b.rt, .ptr = @ptrFromInt(@intFromPtr(b.ptr.?) + off), .len = n }, l.stage[0..n]);
+            try l.r.upload(.{ .rt = b.rt, .ptr = @ptrFromInt(@intFromPtr(b.ptr.?) + off), .len = n }, stage[0..n]);
             try l.r.sync();
             off += n;
         }
@@ -160,11 +196,12 @@ pub const Loader = struct {
     pub fn load(l: *Loader, name: []const u8) !rt.Buffer {
         const inf = try l.info(name);
         const b = try l.empty(inf.len);
+        const stage = try l.staging();
         var off: u64 = 0;
         while (off < inf.len) {
             const n: usize = @intCast(@min(inf.len - off, chunk_bytes));
-            try readExact(inf.fd, l.stage[0..n], inf.off + off);
-            try l.r.upload(.{ .rt = b.rt, .ptr = @ptrFromInt(@intFromPtr(b.ptr.?) + off), .len = n }, l.stage[0..n]);
+            try readExact(inf.fd, stage[0..n], inf.off + off);
+            try l.r.upload(.{ .rt = b.rt, .ptr = @ptrFromInt(@intFromPtr(b.ptr.?) + off), .len = n }, stage[0..n]);
             try l.r.sync();
             off += n;
         }
@@ -204,7 +241,7 @@ test "a shard header is read as core reads it: malformed entries, a huge length 
     defer tmp.cleanup();
     var path: [std.fs.max_path_bytes]u8 = undefined;
     const dir = path[0..try tmp.dir.realPath(std.testing.io, &path)];
-    var l: Loader = .{ .gpa = arena.allocator(), .r = undefined, .stage = &.{} };
+    var l: Loader = .{ .gpa = arena.allocator(), .r = undefined };
     const offsets = [_][]const u8{ "[]", "[0]", "[-1,2]", "[-0,2]", "[true,2]", "[null,2]", "\"4\"", "[18446744073709551616,2]", "[7,2]" };
     for (offsets) |o| {
         try writeShard(&tmp, null, try std.fmt.allocPrint(arena.allocator(), "{{\"a\":{{\"dtype\":\"U8\",\"shape\":[0],\"data_offsets\":{s}}}}}", .{o}), 2);
@@ -234,4 +271,52 @@ test "a shard header is read as core reads it: malformed entries, a huge length 
     defer _ = close(a.fd);
     try std.testing.expect(a.off == 8 + header.len and a.len == 4 and std.mem.eql(u8, a.dtype, "BF16"));
     try std.testing.expect(l.map.get("q") == null); // a dtype core does not name is left out
+}
+
+test "loader staging: taken on first use, freed by releaseStage, taken again after it" {
+    var l = try Loader.initBare(std.testing.allocator, undefined);
+    try std.testing.expectEqual(@as(usize, 0), l.stage.len);
+    const a = try l.staging();
+    try std.testing.expectEqual(@as(usize, chunk_bytes), a.len);
+    try std.testing.expectEqual(a.ptr, (try l.staging()).ptr);
+    l.releaseStage();
+    try std.testing.expectEqual(@as(usize, 0), l.stage.len);
+    l.releaseStage();
+    _ = try l.staging();
+    l.releaseStage();
+}
+
+test "loader init refuses malformed index JSON, shard path traversal, and cleans up on error" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "model");
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const model = try std.fs.path.join(a, &.{ root, "model" });
+    defer a.free(model);
+    const hdr = "{\"w\":{\"dtype\":\"BF16\",\"shape\":[2],\"data_offsets\":[0,4]}}";
+    var shard: [8 + hdr.len + 4]u8 = @splat(0);
+    std.mem.writeInt(u64, shard[0..8], hdr.len, .little);
+    @memcpy(shard[8..][0..hdr.len], hdr);
+    try tmp.dir.writeFile(io, .{ .sub_path = "victim.safetensors", .data = &shard });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model/ok.safetensors", .data = &shard });
+    const bad = [_][]const u8{
+        "{\"weight_map\":{\"w\":\"../victim.safetensors\"}}",
+        "{\"weight_map\":{\"w\":\"/etc/passwd\"}}",
+        "[]",
+        "{}",
+        "{\"weight_map\":[]}",
+        "{\"weight_map\":{\"w\":7}}",
+    };
+    for (bad) |idx| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "model/model.safetensors.index.json", .data = idx });
+        try std.testing.expectError(error.BadIndex, Loader.init(a, undefined, model));
+    }
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "model/model.safetensors.index.json",
+        .data = "{\"weight_map\":{\"w\":\"ok.safetensors\",\"m\":\"missing.safetensors\"}}",
+    });
+    try std.testing.expectError(error.OpenFailed, Loader.init(a, undefined, model));
 }

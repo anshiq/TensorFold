@@ -15,7 +15,7 @@ pub const markers = [_]Marker{
 /// One admitted group: a trellis int16 [K/16, N/16, 16 * bits], its scales, and the optional bias.
 pub const Group = struct {
     prefix: []const u8,
-    halves: u16, // 2 * bits; odd halves are the mul1 half steps
+    halves: u16, // 2 * bits; odd halves are the mul1/mcg half steps
     codebook: Codebook,
     k: usize,
     n: usize,
@@ -146,7 +146,7 @@ fn admit(a: std.mem.Allocator, ck: *checkpoint.Checkpoint, prefix: []const u8, e
         marker = m;
         codebook = m.codebook;
     };
-    if (halves % 2 == 1 and codebook != .mul1) return error.Refuse; // odd halves are the mul1 half steps
+    if (halves % 2 == 1 and codebook != .mul1 and codebook != .mcg) return error.Refuse; // mul1/mcg half steps
     if (marker) |m| {
         const t = try ck.get(try std.mem.concat(a, u8, &.{ prefix, ".", m.name }));
         if (t.bytes.len != 4 or std.mem.readInt(u32, t.bytes[0..4], .little) != m.value) return error.Refuse;
@@ -168,11 +168,11 @@ fn scale(a: std.mem.Allocator, ck: *checkpoint.Checkpoint, prefix: []const u8, n
         const packed_full = try std.mem.concat(a, u8, &.{ prefix, ".", packed_name });
         if (!ck.has(packed_full)) return error.Refuse;
         const p = try ck.get(packed_full);
-        if (p.dtype != .i16 or p.numel() != packed_len) return error.Refuse;
+        if (!p.is(.i16, &.{packed_len})) return error.Refuse;
         return .words;
     }
     const t = try ck.get(full);
-    if (t.dtype != .f16 or t.numel() != len) return error.Refuse;
+    if (!t.is(.f16, &.{len})) return error.Refuse;
     return .f16;
 }
 
@@ -294,6 +294,44 @@ test "packed sign planes the scan admits load as the parts" {
     try std.testing.expectEqual(@as(usize, 8), p.svh.numel());
 }
 
+test "scan requires vector shapes for EXL3 scales, packed signs and bias" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+
+    // Each malformed group has one matrix with exactly as many elements as the required vector.
+    const header =
+        \\{"ok.trellis":{"dtype":"I16","shape":[8,8,32],"data_offsets":[0,4096]},
+        \\"ok.suh":{"dtype":"F16","shape":[128],"data_offsets":[4096,4352]},
+        \\"ok.svh":{"dtype":"F16","shape":[128],"data_offsets":[4352,4608]},
+        \\"ok.bias":{"dtype":"F16","shape":[128],"data_offsets":[4608,4864]},
+        \\"scale.trellis":{"dtype":"I16","shape":[8,8,32],"data_offsets":[4864,8960]},
+        \\"scale.suh":{"dtype":"F16","shape":[8,16],"data_offsets":[8960,9216]},
+        \\"scale.svh":{"dtype":"F16","shape":[128],"data_offsets":[9216,9472]},
+        \\"sign.trellis":{"dtype":"I16","shape":[8,8,32],"data_offsets":[9472,13568]},
+        \\"sign.su":{"dtype":"I16","shape":[8],"data_offsets":[13568,13584]},
+        \\"sign.sv":{"dtype":"I16","shape":[2,4],"data_offsets":[13584,13600]},
+        \\"bias.trellis":{"dtype":"I16","shape":[8,8,32],"data_offsets":[13600,17696]},
+        \\"bias.suh":{"dtype":"F16","shape":[128],"data_offsets":[17696,17952]},
+        \\"bias.svh":{"dtype":"F16","shape":[128],"data_offsets":[17952,18208]},
+        \\"bias.bias":{"dtype":"F16","shape":[8,16],"data_offsets":[18208,18464]}}
+    ;
+    var file: [8 + header.len + 18464]u8 = @splat(0);
+    std.mem.writeInt(u64, file[0..8], header.len, .little);
+    @memcpy(file[8..][0..header.len], header);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &file });
+
+    var s = try scan(a, io, dir);
+    defer s.deinit();
+    try std.testing.expectEqual(@as(usize, 3), s.bad);
+    try std.testing.expectEqual(@as(usize, 1), s.groups.len);
+    try std.testing.expectEqualStrings("ok", s.groups[0].prefix);
+    try std.testing.expect(s.groups[0].bias);
+}
+
 test "a group holding both codebooks' markers is refused" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -314,6 +352,38 @@ test "a group holding both codebooks' markers is refused" {
     defer s.deinit();
     try std.testing.expectEqual(@as(usize, 0), s.groups.len);
     try std.testing.expectEqual(@as(usize, 1), s.bad);
+}
+
+test "a 2.5-bit scan admits the mcg and mul1 groups and refuses the 3INST one" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // three groups with a 40-word trellis (5 halves): m marked mcg, u marked mul1, i unmarked (3INST)
+    const header = "{\"m.trellis\":{\"dtype\":\"I16\",\"shape\":[8,8,40],\"data_offsets\":[0,5120]},\"m.suh\":{\"dtype\":\"F16\",\"shape\":[128],\"data_offsets\":[5120,5376]},\"m.svh\":{\"dtype\":\"F16\",\"shape\":[128],\"data_offsets\":[5376,5632]}," ++
+        "\"m.mcg\":{\"dtype\":\"I32\",\"shape\":[],\"data_offsets\":[5632,5636]},\"u.trellis\":{\"dtype\":\"I16\",\"shape\":[8,8,40],\"data_offsets\":[5636,10756]},\"u.suh\":{\"dtype\":\"F16\",\"shape\":[128],\"data_offsets\":[10756,11012]}," ++
+        "\"u.svh\":{\"dtype\":\"F16\",\"shape\":[128],\"data_offsets\":[11012,11268]},\"u.mul1\":{\"dtype\":\"I32\",\"shape\":[],\"data_offsets\":[11268,11272]},\"i.trellis\":{\"dtype\":\"I16\",\"shape\":[8,8,40],\"data_offsets\":[11272,16392]}," ++
+        "\"i.suh\":{\"dtype\":\"F16\",\"shape\":[128],\"data_offsets\":[16392,16648]},\"i.svh\":{\"dtype\":\"F16\",\"shape\":[128],\"data_offsets\":[16648,16904]}}";
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(a);
+    try bytes.appendNTimes(a, 0, 8);
+    std.mem.writeInt(u64, bytes.items[0..8], header.len, .little);
+    try bytes.appendSlice(a, header);
+    const base = bytes.items.len;
+    try bytes.appendNTimes(a, 0, 16904);
+    std.mem.writeInt(u32, bytes.items[base + 5632 ..][0..4], 0xCBAC1FED, .little);
+    std.mem.writeInt(u32, bytes.items[base + 11268 ..][0..4], 0x83DCD12D, .little);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = bytes.items });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    var s = try scan(a, io, dir);
+    defer s.deinit();
+    try std.testing.expectEqual(@as(usize, 2), s.groups.len);
+    try std.testing.expectEqual(@as(usize, 1), s.bad);
+    try std.testing.expectEqual(@as(usize, 2), s.summary.bits[5]);
+    try std.testing.expectEqual(@as(usize, 1), s.summary.mcg);
+    try std.testing.expectEqual(@as(usize, 1), s.summary.mul1);
+    try std.testing.expect(s.find("m") != null and s.find("u") != null and s.find("i") == null);
 }
 
 fn scanFault(a: std.mem.Allocator, io: std.Io, dir: []const u8) !void {

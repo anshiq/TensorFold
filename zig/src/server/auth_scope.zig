@@ -74,7 +74,30 @@ fn validLabel(label: []const u8) bool {
 }
 
 const listing = [_][]const u8{ "/models", "/v1/models", "/v1/voices", "/v1/audio/controls", "/v1/audio/decoders", "/api/tags", "/api/ps", "/api/version" };
-const reading = [_][]const u8{ "/memory", "/v1/memory", "/metrics", "/v1/metrics", "/v1/load", "/stats", "/dashboard", "/myelin", "/v1/myelin/status", "/v1/myelin/events", "/v1/myelin/source", "/v1/myelin/receipts", "/v1/myelin/graph", "/v1/myelin/export-pckg", "/v1/benchmark/manifest", "/api/show", "/v1/execution/witness" };
+const reading = [_][]const u8{
+    "/memory",
+    "/v1/memory",
+    "/metrics",
+    "/v1/metrics",
+    "/v1/load",
+    "/stats",
+    "/dashboard",
+    "/myelin",
+    "/v1/myelin/status",
+    "/v1/myelin/events",
+    "/v1/myelin/source",
+    "/v1/myelin/receipts",
+    "/v1/myelin/graph",
+    "/v1/myelin/export-pckg",
+    "/v1/myelin/hive/status",
+    "/v1/myelin/hive/landscape",
+    "/v1/benchmark/manifest",
+    "/api/show",
+    "/v1/execution/witness",
+    "/.well-known/oecp",
+    "/v1/oecp/capabilities",
+    "/v1/oecp/stats",
+};
 const inferring = [_][]const u8{
     "/chat/completions",    "/v1/chat/completions",    "/completions",               "/v1/completions",
     "/messages",            "/v1/messages",            "/messages/count_tokens",     "/v1/messages/count_tokens",
@@ -86,7 +109,7 @@ const inferring = [_][]const u8{
     "/score",               "/v1/score",               "/api/chat",                  "/api/generate",
     "/api/embed",           "/api/embeddings",         "/api/show",                  "/apply-template",
     "/v1/apply-template",   "/responses/input_tokens", "/v1/responses/input_tokens",
-};
+} ++ [_][]const u8{ "/chat/completions/render", "/v1/chat/completions/render" };
 
 /// A gated request a key may make: the route as the dispatcher reads it, matched exactly, never by suffix.
 pub fn allows(scopes: Scopes, method: []const u8, raw_path: []const u8) bool {

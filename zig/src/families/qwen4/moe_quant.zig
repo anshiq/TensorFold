@@ -35,7 +35,7 @@ pub fn matches(a: std.mem.Allocator, io: std.Io, dir: []const u8, tag: []const u
     };
     const path = std.fs.path.join(a, &.{ dir, "config.json" }) catch return false;
     defer a.free(path);
-    const config_text = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20)) catch return false;
+    const config_text = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20)) catch return false;
     defer a.free(config_text);
     var doc = std.json.parseFromSlice(std.json.Value, a, config_text, .{}) catch return false;
     defer doc.deinit();
@@ -51,7 +51,7 @@ pub fn matches(a: std.mem.Allocator, io: std.Io, dir: []const u8, tag: []const u
 pub fn mlxDense(a: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
     const path = std.fs.path.join(a, &.{ dir, "config.json" }) catch return false;
     defer a.free(path);
-    const text = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20)) catch return false;
+    const text = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20)) catch return false;
     defer a.free(text);
     return mlxDenseText(a, text);
 }
@@ -110,4 +110,12 @@ test "Qwen4 TFQ5 packs with MLX-quantised dense layers are told apart from Model
     try std.testing.expect(mlxDenseText(a, "{\"quantization_config\":{\"group_size\":32,\"bits\":4,\"mode\":\"affine\"}}"));
     try std.testing.expect(!mlxDenseText(a, "{\"quantization_config\":{\"quant_method\":\"modelopt\",\"quant_algo\":\"NVFP4\"}}"));
     try std.testing.expect(!mlxDenseText(a, "{\"model_type\":\"qwen4_moe\"}"));
+}
+
+/// Include the grouped prompt workspace only on backends that allocate it.
+pub fn residentBytes(comptime G: type, a: std.mem.Allocator, io: std.Io, dir: []const u8, c: anytype, o: anytype, p: *cfg.Problem) !usize {
+    const packed_bytes = try bytes(a, io, dir, c, p);
+    if (!@hasDecl(G, "tfq5ScratchBytes")) return packed_bytes;
+    const rows = try @import("native_admission.zig").maxBatchRows(o);
+    return std.math.add(usize, packed_bytes, try G.tfq5ScratchBytes(c, rows));
 }

@@ -24,6 +24,7 @@ pub fn addCommitted(e: *Engine, s: *Stream, hook: ?be.Committed) !void {
 
 /// `addCommitted`, with `done` set once the prompt pass completes, before the first token can fail.
 fn addNoted(e: *Engine, s: *Stream, hook: ?be.Committed, done: ?*bool) !void {
+    try e.settle(); // no prompt work beside a pipelined round in flight
     _ = e.arena.reset(.retain_capacity);
     try trail.event(e, &.{ f("ev", str("add")), f("stream", str(s.id)) });
     e.backend.prefill(s) catch |err| {
@@ -37,32 +38,67 @@ fn addNoted(e: *Engine, s: *Stream, hook: ?be.Committed, done: ?*bool) !void {
 /// How a stream's first drafts are sized: the depth rule, or the head's whole reach under node probabilities.
 pub const Reach = enum { rule, head };
 
-/// Streams a backend prefills in one pass at most.
-pub const max_together = 16;
-
-/// `add` for several streams, in one pass when the backend takes them; `errs[i]`: its error; `done[i]`: its prompt ran.
+/// `add` for several streams, in passes `many_streams` wide; `errs[i]`: its error; `done[i]`: its prompt ran.
 pub fn addStreams(e: *Engine, ss: []const *Stream, errs: []?anyerror, done: []bool) void {
+    _ = addStreamsBatched(e, ss, errs, done);
+}
+
+/// `addStreams` plus the number of prompts accepted by the backend's batched forward, before first-token errors.
+pub fn addStreamsBatched(e: *Engine, ss: []const *Stream, errs: []?anyerror, done: []bool) usize {
     for (errs) |*x| x.* = null;
     for (done) |*d| d.* = false;
-    const many = e.backend.vtable.prefill_many orelse return addEach(e, ss, errs, done);
-    if (ss.len < 2 or ss.len > max_together) return addEach(e, ss, errs, done);
+    e.settle() catch |err| {
+        for (errs) |*x| x.* = err;
+        return 0;
+    };
+    const many = e.backend.vtable.prefill_many orelse {
+        addEach(e, ss, errs, done);
+        return 0;
+    };
+    const width: usize = if (e.backend.vtable.many_streams == 0) ss.len else e.backend.vtable.many_streams;
+    var at: usize = 0;
+    var batched: usize = 0;
+    while (at < ss.len) : (at += width) {
+        const n = @min(width, ss.len - at);
+        // the last pass's first tokens may have queued a round
+        if (at > 0) e.settle() catch |err| {
+            for (errs[at..]) |*x| x.* = err;
+            return batched;
+        };
+        if (addPass(e, many, ss[at..][0..n], errs[at..][0..n], done[at..][0..n])) batched += n;
+    }
+    return batched;
+}
+
+/// One batched prompt pass over `ss` (a lone stream, a refusal or an error: each goes alone).
+fn addPass(e: *Engine, many: *const fn (ptr: *anyopaque, ss: []const *Stream) anyerror!bool, ss: []const *Stream, errs: []?anyerror, done: []bool) bool {
+    if (ss.len < 2) {
+        addEach(e, ss, errs, done);
+        return false;
+    }
     _ = e.arena.reset(.retain_capacity);
     for (ss) |s| trail.event(e, &.{ f("ev", str("add")), f("stream", str(s.id)) }) catch {};
     const together = many(e.backend.ptr, ss) catch |err| blk: { // one stream's refusal is its own: each goes alone
         std.log.warn("{d} prompts together: {s}; each goes alone", .{ ss.len, @errorName(err) });
         break :blk false;
     };
-    if (!together) return addEach(e, ss, errs, done);
+    if (!together) {
+        addEach(e, ss, errs, done);
+        return false;
+    }
     for (done) |*d| d.* = true;
     for (ss, errs) |s, *x| opened(e, s) catch |err| { // a stream cancelled in the pass gets no first token
         x.* = err;
     };
+    return true;
 }
 
-/// Whether `s` may join a batched prompt pass beside chunked fills: short, text only, nothing kept to resume from.
+/// Whether `s` may join a batched prompt pass: `many_rows` (512 while decoding), resumed with `many_resumed`.
 pub fn batchable(e: *const Engine, s: *const Stream) bool {
     const n = e.backend.vtable.many_rows;
-    return n > 0 and s.prompt_len <= n and s.images.len == 0 and s.reuse.saved == null;
+    const limit = if (e.live.items.len > 0) @min(n, 512) else n;
+    const rows = if (s.reuse.saved != null) s.prompt_len -| s.reuse.at else s.prompt_len;
+    return limit > 0 and rows <= limit and s.images.len == 0 and (s.reuse.saved == null or e.backend.vtable.many_resumed);
 }
 
 fn addEach(e: *Engine, ss: []const *Stream, errs: []?anyerror, done: []bool) void {
@@ -82,6 +118,7 @@ pub fn openedWith(e: *Engine, s: *Stream, reach: Reach) !void {
 }
 
 fn openedCommitted(e: *Engine, s: *Stream, reach: Reach, hook: ?be.Committed) !void {
+    try e.settle(); // no prompt work beside a pipelined round in flight
     if (s.promptOnly()) {
         if (s.isCancelled()) {
             e.backend.release(s);
@@ -102,8 +139,13 @@ fn openedCommitted(e: *Engine, s: *Stream, reach: Reach, hook: ?be.Committed) !v
     s.cache_len = s.prompt_len;
     const position: u64 = s.prompt_len;
     const drawn = try e.drawFirst(s, position);
+    var owner: @import("first_draw.zig").Draw = .{ .handle = drawn };
+    defer owner.discard(e.backend);
     var feed: Feed = .{ .handle = drawn };
-    if (try e.forcedNext(s)) |t| feed = .{ .value = t };
+    if (try e.forcedNext(s)) |t| {
+        _ = try owner.read(e.backend);
+        feed = .{ .value = t };
+    }
     var asked: ?u32 = null;
     if (e.cfg.family_mtp and s.drafts) {
         // the head reads the prompt's last row and the first token, and drafts the one after it
@@ -118,13 +160,13 @@ fn openedCommitted(e: *Engine, s: *Stream, reach: Reach, hook: ?be.Committed) !v
         if (d > 0) if (e.backend.vtable.tree) |tree| if (try tree(e.backend.ptr, s, e.gpa)) |held| {
             s.next = held; // a tree head's first drafts as host tokens, as every later round's
         };
-    } else if (e.cfg.pipelined and s.logprobs == null and s.grammar == null) {
+    } else if (e.cfg.pipelined and s.logprobs == null and s.grammar == null and !(s.drafts and s.draft_hint != null)) {
         try e.queueNext(s, feed);
     }
-    const value = try e.readFeed(feed);
+    const value = if (feed == .handle) try owner.read(e.backend) else feed.value;
     if (asked) |d| try trail.event(e, &.{ f("ev", str("draft")), f("stream", str(s.id)), f("depth", int(d)), f("position", int(position + 1)), f("follow", .{ .u32s = &.{value} }), f("rows", .null) });
     if (e.log != null) {
-        const first = if (feed == .handle) value else try e.backend.read(drawn);
+        const first = if (feed == .handle) value else try owner.read(e.backend);
         try trail.event(e, &.{ f("ev", str("first")), f("stream", str(s.id)), f("position", int(position)), f("drawn", int(first)), f("token", int(value)) });
     }
     var first_row: [1]LogRow = undefined;
@@ -145,6 +187,9 @@ fn openedCommitted(e: *Engine, s: *Stream, reach: Reach, hook: ?be.Committed) !v
 /// The first drafts' depth for `reach`.
 pub fn firstDepth(e: *Engine, s: *Stream, reach: Reach) !u32 {
     var who = win.who(s);
+    if ((!e.cfg.family_streams or e.live.items.len == 0) and who.ctx_bucket == 0 and
+        e.cfg.k.fixed_draft_block and !e.cfg.node_probabilities and !e.cfg.opening_costs.empty())
+        who.first_costs = &e.cfg.opening_costs;
     who.draft_room -= 1; // the first token, committed right after this depth is read, takes one of the room
     const d = if (reach == .head and e.cfg.node_probabilities) try e.rule.headDepth(&who, null, win.probe(e)) else try e.rule.depth(who);
     return @intCast(if (e.cfg.shared_mtp_cap > 0 and e.live.items.len > 0) @min(d, e.cfg.shared_mtp_cap) else d); // joins a shared round
@@ -162,6 +207,7 @@ pub fn fillStream(e: *Engine, s: *Stream, first: bool) !bool {
 
 /// One chunk of a stream's prompt pass, at most `max_rows` rows (0: the engine's own cut); true once opened.
 pub fn fillStreamCommitted(e: *Engine, s: *Stream, first: bool, hook: ?be.Committed, max_rows: u32) !bool {
+    try e.settle(); // no prompt work beside a pipelined round in flight
     _ = e.arena.reset(.retain_capacity);
     if (first) try trail.event(e, &.{ f("ev", str("add")), f("stream", str(s.id)) });
     const chunk = e.backend.vtable.prefill_step orelse return error.NoPrefillSteps;

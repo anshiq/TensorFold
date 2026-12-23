@@ -1,4 +1,5 @@
-//! model: dispatchQk, dispatchAffine, dispatchBf16, dispatchTfq3FwhtX, dispatchTfq3Rotated, dispatchTfq3, dispatchTfq5 in their own module.
+//! model: qk, affine, BF16, TFQ3 (FWHT X, rotated, direct) and TFQ5 linear dispatch in their own module.
+const std = @import("std");
 const owner_mod = @import("model.zig");
 const AffineMatrix = owner_mod.AffineMatrix;
 const AffineParams = owner_mod.AffineParams;
@@ -13,6 +14,21 @@ const Tfq5Params = owner_mod.Tfq5Params;
 const mtl = owner_mod.mtl;
 const dispatchQkOpt = owner_mod.Model.dispatchQkOpt;
 const prefill = owner_mod.Model.prefill;
+
+fn turboGemvEnabled() bool {
+    const State = struct {
+        var init_done: bool = false;
+        var enabled: bool = false;
+    };
+    if (!State.init_done) {
+        if (std.c.getenv("MLX_TF_TURBO_GEMV")) |v| {
+            const sl = std.mem.span(v);
+            State.enabled = sl.len > 0 and !std.mem.eql(u8, sl, "0") and !std.mem.eql(u8, sl, "false");
+        }
+        State.init_done = true;
+    }
+    return State.enabled;
+}
 
 pub const Methods = struct {
     pub fn dispatchQk(self: *const Model, enc: *mtl.Encoder, x: BufferRef, w: LinearWeight, sums: BufferRef, y: BufferRef, rows: u32, parts: u32) void {
@@ -31,8 +47,13 @@ pub const Methods = struct {
             .sb_dtype = @backingInt(m.sb_dtype),
             .add_res = if (add_residual) 1 else 0,
         };
-        if (rows == 1) {
-            enc.setPipeline(self.p.qmv_affine_any);
+        // Opt-in Metal 4 TGSM-xsum Q4G64 / Q6G64 GEMV (default off to preserve bit-exact affine order).
+        if (turboGemvEnabled() and rows <= 4 and m.gs == 64 and m.k % 64 == 0 and (m.bits == 4 or m.bits == 6)) {
+            const pso = if (m.bits == 4)
+                (if (rows == 1) self.p.qmv_turbo_u4_g64_r1 else if (rows == 2) self.p.qmv_turbo_u4_g64_r2 else self.p.qmv_turbo_u4_g64_r4)
+            else
+                (if (rows == 1) self.p.qmv_turbo_u6_g64_r1 else if (rows == 2) self.p.qmv_turbo_u6_g64_r2 else self.p.qmv_turbo_u6_g64_r4);
+            enc.setPipeline(pso);
             enc.setRef(x, 0);
             enc.setRef(m.codes, 1);
             enc.setRef(m.scales, 2);
@@ -40,6 +61,47 @@ pub const Methods = struct {
             enc.setRef(y, 4);
             enc.setValue(params, 5);
             enc.dispatchGroups(.{ .width = (m.n + 3) / 4, .height = 1, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+        } else if (rows == 1) {
+            const valid_gs = (m.gs == 32 or m.gs == 64 or m.gs == 128);
+            if (valid_gs and m.k % 64 == 0 and (m.bits == 6 or m.bits == 8)) {
+                enc.setPipeline(if (m.bits == 6) self.p.qmv_1_u6 else self.p.qmv_1_u8);
+                enc.setRef(x, 0);
+                enc.setRef(m.codes, 1);
+                enc.setRef(m.scales, 2);
+                enc.setRef(m.biases, 3);
+                enc.setRef(y, 4);
+                enc.setValue(params, 5);
+                enc.dispatchGroups(.{ .width = (m.n + 7) / 8, .height = 1, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+            } else {
+                enc.setPipeline(self.p.qmv_affine_any);
+                enc.setRef(x, 0);
+                enc.setRef(m.codes, 1);
+                enc.setRef(m.scales, 2);
+                enc.setRef(m.biases, 3);
+                enc.setRef(y, 4);
+                enc.setValue(params, 5);
+                enc.dispatchGroups(.{ .width = (m.n + 3) / 4, .height = 1, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+            }
+        } else if (self.p.has_tensor_ops and m.k % 64 == 0 and m.n % 32 == 0 and m.bits == 8 and (m.gs == 64 or m.gs == 128) and self.p.qmm_nax_u8_16 != null and self.p.qmm_nax_u8_32 != null) {
+            const use32 = rows > 16;
+            enc.setPipeline(if (use32) self.p.qmm_nax_u8_32.? else self.p.qmm_nax_u8_16.?);
+            enc.setRef(x, 0);
+            enc.setRef(m.codes, 1);
+            enc.setRef(m.scales, 2);
+            enc.setRef(m.biases, 3);
+            enc.setRef(y, 4);
+            enc.setValue(params, 5);
+            const tile_rows: u32 = if (use32) 32 else 16;
+            enc.dispatchGroups(.{ .width = (rows + tile_rows - 1) / tile_rows, .height = m.n / 32, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+        } else if (self.p.has_tensor_ops and m.k % 64 == 0 and m.n % 32 == 0 and m.bits == 6 and m.gs == 64 and self.p.qmm_nax_u6_16 != null) {
+            enc.setPipeline(self.p.qmm_nax_u6_16.?);
+            enc.setRef(x, 0);
+            enc.setRef(m.codes, 1);
+            enc.setRef(m.scales, 2);
+            enc.setRef(m.biases, 3);
+            enc.setRef(y, 4);
+            enc.setValue(params, 5);
+            enc.dispatchGroups(.{ .width = (rows + 15) / 16, .height = m.n / 32, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
         } else {
             enc.setPipeline(self.p.qmm_affine_any);
             enc.setRef(x, 0);
@@ -53,6 +115,10 @@ pub const Methods = struct {
     }
 
     pub fn dispatchBf16(self: *const Model, enc: *mtl.Encoder, x: BufferRef, m: Bf16Matrix, y: BufferRef, ldx: u32, ldo: u32, rows: u32, add_residual: bool) void {
+        if (rows <= 16) if (m.lbf11) |lb| if (self.p.lbf11) |*lp| {
+            lp.encode(enc, x, lb, y, rows, ldx, ldo, add_residual);
+            return;
+        };
         const params = AffineParams{
             .rows = rows,
             .N = m.n,
@@ -71,6 +137,15 @@ pub const Methods = struct {
             enc.setRef(y, 2);
             enc.setValue(params, 3);
             enc.dispatchGroups(.{ .width = (m.n + 3) / 4, .height = 1, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+        } else if (self.c.arch != .ergo and self.p.has_tensor_ops and m.k % 64 == 0 and m.n % 32 == 0 and self.p.bf16_linear_nax_16 != null and self.p.bf16_linear_nax_32 != null) {
+            const use32 = rows > 16;
+            enc.setPipeline(if (use32) self.p.bf16_linear_nax_32.? else self.p.bf16_linear_nax_16.?);
+            enc.setRef(x, 0);
+            enc.setRef(m.ref, 1);
+            enc.setRef(y, 2);
+            enc.setValue(params, 3);
+            const tile_rows: u32 = if (use32) 32 else 16;
+            enc.dispatchGroups(.{ .width = (rows + tile_rows - 1) / tile_rows, .height = m.n / 32, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
         } else {
             // Ergo sums each row in the one-row kernel's order (verify equals step); other families keep main's kernel.
             enc.setPipeline(if (self.c.arch == .ergo) self.p.bf16_linear_mm_fma else self.p.bf16_linear_mm);

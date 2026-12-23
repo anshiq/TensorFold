@@ -43,9 +43,29 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             return @import("sys").environment.read(bool, "TF_FLASHNEXT_ROUTED_PLAN", false) catch false;
         }
 
+        /// Opt-in parallel-V bit-exact GDN prefill chain (`fn_gdn_chain_v8`, Qwen4-35B-A3B).
+        pub const GdnVsplit = struct {
+            mod: cuda.Module,
+            chain_v8: cuda.Function,
+
+            pub fn load(d: *const cuda.Driver) !GdnVsplit {
+                const vs = @import("cuda_gdn_vsplit.zig");
+                var mod = try cuda.Module.load(d, cuda.kernels.flashnext_gdn_vsplit);
+                errdefer mod.unload();
+                const chain_v8 = try mod.function(vs.symbol);
+                try chain_v8.allowDynamicShared(vs.smem_bytes);
+                return .{ .mod = mod, .chain_v8 = chain_v8 };
+            }
+
+            pub fn deinit(v: *GdnVsplit) void {
+                v.mod.unload();
+            }
+        };
+
         /// The prompt pass's kernel forms, each switch read once at load: the pass and the disk key read these.
         pub const Forms = struct {
             gdn_fused: bool = true, // TF_FLASHNEXT_GDN_FUSED
+            gdn_vsplit: bool = false, // TF_FLASHNEXT_GDN_VSPLIT
             routed_plan: bool = false, // TF_FLASHNEXT_ROUTED_PLAN
             gdn_chain_tpr: bool = false, // TF_FLASHNEXT_GDN_CHAIN_TPR
             hc_fuse: bool = true, // TF_FLASHNEXT_HC_FUSE
@@ -59,6 +79,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             pub fn resolve() Forms {
                 return .{
                     .gdn_fused = @import("cuda_gdn_fused.zig").NS(S).on(),
+                    .gdn_vsplit = @import("sys").environment.read(bool, "TF_FLASHNEXT_GDN_VSPLIT", false) catch false,
                     .routed_plan = routedPlan(),
                     .gdn_chain_tpr = @import("cuda_gdn.zig").NS(S).chainTpr(),
                     .hc_fuse = @import("cuda_batch_hc.zig").NS(S).on(),
@@ -116,11 +137,15 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             tfq3_mma: ?cuda.tfq3.moe_mma.Kernels = null,
             /// TFQ5 routed experts (1.5..5.0 bpw Gaussian Trellis) when serving a TFQ5 checkpoint.
             tfq5: ?cuda.tfq5.Kernels = null,
+            /// GPTQ int4 routed experts when serving a GPTQ int4 checkpoint (cuda_int4_moe.zig).
+            int4: ?cuda.int4.Kernels = null,
             /// EXL3 routed experts (1..8 bpw trellis) when serving an EXL3 checkpoint.
             exl3: ?cuda.exl3_experts.Experts = null,
             /// TFQ5 routed experts grouped by expert for passes over cuda.tfq5_prompt.max_pair_rows rows.
             tfq5_grouped: ?cuda.tfq5_prompt.Grouped = null,
             expert_tile: ?cuda.experts_tile.Tile = null,
+            /// Opt-in parallel-V bit-exact GDN prefill chain (TF_FLASHNEXT_GDN_VSPLIT=1, Qwen4-35B-A3B).
+            gdn_vsplit: ?GdnVsplit = null,
             /// The DeltaNet kernels for the whole layer's heads and for a rank's half under the head split (gdnSet).
             gdn: Gdn,
             gdn_h8: Gdn,
@@ -132,6 +157,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             lanes_front: cuda.Function,
             lanes_chain: cuda.Function,
             lanes_shift: cuda.Function,
+            ple_shift_lanes: cuda.Function,
+            copy_taps_lanes: cuda.Function,
             /// A rolled-back lane's conv windows and n-gram tail in one launch (pending rows).
             late_roll: cuda.Function,
             sum: cuda.Function,
@@ -154,10 +181,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 k.tfq3 = null;
                 k.tfq3_mma = null;
                 k.tfq5 = null;
+                k.int4 = null;
                 k.exl3 = null;
                 k.pdl = try @import("cuda_pdl.zig").read(d);
                 k.tfq5_grouped = null;
                 k.expert_tile = null;
+                k.gdn_vsplit = null;
                 k.qmm = try cuda.Module.load(d, cuda.kernels.qmm);
                 errdefer k.qmm.unload();
                 k.experts = try cuda.Module.load(d, cuda.kernels.experts);
@@ -168,7 +197,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 errdefer k.batch.unload();
                 k.lane = try k.qmm.function(cubin_qmm);
                 try k.lane.allowDynamicShared(qmm_smem);
-                k.tiles = try tk.TileKernels.load(d);
+                k.tiles = try tk.TileKernels.load(d, flashnext_geom.isQwen4Moe(S));
                 errdefer k.tiles.unload();
                 k.router = try cuda.grouped.Router.resolve(k.experts);
                 k.moe = try cuda.experts.RowsExperts.resolve(k.rows);
@@ -195,6 +224,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 errdefer if (k.bf16) |*b| b.unload();
                 if (tile_mode != .off) k.expert_tile = try cuda.experts_tile.Tile.load(d, @intCast(sms), tile_mode);
                 errdefer if (k.expert_tile) |*tile| tile.unload();
+                if (k.forms.gdn_vsplit and flashnext_geom.isQwen4Moe(S)) k.gdn_vsplit = try GdnVsplit.load(d);
+                errdefer if (k.gdn_vsplit) |*v| v.deinit();
                 k.sum = try k.batch.function("fn_sum_slices");
                 k.moe_sum = try k.batch.function("fn_moe_sum");
                 k.copy_cols = try k.batch.function("fn_copy_cols");
@@ -211,6 +242,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 k.lanes_front = try k.batch.function("fn_gdn_lanes_front");
                 k.lanes_chain = try k.batch.function("fn_gdn_lanes_chain");
                 k.lanes_shift = try k.batch.function("fn_gdn_lanes_shift");
+                k.ple_shift_lanes = try k.batch.function("fn_ple_shift_lanes");
+                k.copy_taps_lanes = try k.batch.function("fn_copy_taps_lanes");
                 k.late_roll = try k.batch.function("fn_late_roll");
                 return k;
             }
@@ -249,6 +282,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 if (k.tfq3 == null) {
                     var tk_mod = try cuda.tfq3.Kernels.load(d);
                     errdefer tk_mod.unload();
+                    if (try @import("sys").environment.read(bool, "TF_GLM_TFQ3_GROUPED_MOE", false)) try tk_mod.loadOpt(k.pdl);
                     const xrot_rows: usize = if (k.forms.tfq3_mma) blk: {
                         const chunks = @import("cuda_chunk.zig").NS(S);
                         const busy = chunks.chunkRows() catch state.default_chunk;
@@ -268,6 +302,17 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 }
             }
 
+            /// The int4 routed experts' kernels, loaded for a GPTQ int4 checkpoint; one boot line says what they took.
+            pub fn loadInt4(k: *Kernels, d: *const cuda.Driver, world: usize) !void {
+                if (k.int4 != null) return;
+                var ik = try cuda.int4.Kernels.load(d);
+                errdefer ik.deinit();
+                std.log.info("flashnext: int4 routed experts: decode forms; tensor parallel: {s}", .{
+                    if (world == 1) "not in use" else "refused (--tp 1 only)",
+                });
+                k.int4 = ik;
+            }
+
             pub fn loadExl3(k: *Kernels, d: *const cuda.Driver) !void {
                 if (k.exl3 == null) {
                     k.exl3 = try cuda.exl3_experts.Experts.load(d);
@@ -275,9 +320,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             }
 
             pub fn deinit(k: *Kernels) void {
+                if (k.int4) |*t| t.deinit();
                 if (k.exl3) |*e| e.unload();
                 if (k.tfq5) |*t| t.unload();
                 if (k.tfq3) |*t| t.unload();
+                if (k.gdn_vsplit) |*v| v.deinit();
                 if (k.expert_tile) |*tile| tile.unload();
                 if (k.bf16) |*b| b.unload();
                 k.fp8.unload();
@@ -355,6 +402,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             try std.testing.expectEqual(@as(c_int, 73), sms);
             try std.testing.expectEqual(@as(cuda.abi.Device, 7), caps_attribute_device.?);
             try std.testing.expectEqual(@as(usize, 0), caps_ordinal_zero_queries);
+        }
+
+        test {
+            _ = @import("cuda_int4_experts.zig").NS(S);
         }
     };
 }

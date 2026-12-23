@@ -102,7 +102,7 @@ test "GLM disk image: the lease bytes the image counts are the snapshot plan's, 
         defer st.deinit();
         for ([_]bool{ false, true }) |head| {
             const sh = try image.Shape.of(&st, &m.w.config, capacity, head);
-            for ([_]u32{ 2048, 4096, 6144 }) |at| {
+            for ([_]u32{ 2048, 2049, 2051, 4096, 4099, 6141, 6144 }) |at| {
                 for ([_]u64{ at - 1, at, sh.headRows(at) }) |mtp| {
                     const plan = try Plan.init(&st, &m.w.config, at, if (head) mtp else null, 0);
                     try expectEqual(@as(u64, plan.len), image.leaseBytes(sh, at, if (head) mtp else 0));
@@ -138,7 +138,7 @@ test "GLM disk image: full GLM-5.3's lease bytes are the plan's too: 576-wide ro
     try expectEqual(@as(u64, 78 + 21), rows); // every layer's latent rows, the 21 indexed layers' pooled keys
 }
 
-test "GLM disk image: the longest state is a position the store's parts take, so the staging floor prices it" {
+test "GLM disk image: the longest state is the capacity, so the staging floor prices it" {
     var m: Model = undefined;
     try m.init();
     var d = H.driver();
@@ -149,12 +149,12 @@ test "GLM disk image: the longest state is a position the store's parts take, so
         defer st.deinit();
         const sh = try image.Shape.of(&st, &m.w.config, cap, true);
         const at = image.longest(sh);
-        try expect(at <= cap and cap - at < 4 and at % 4 == 0);
+        try expectEqual(cap, @as(usize, at));
         var parts: std.ArrayList(image.Part) = .empty;
         defer parts.deinit(a);
         try image.storeParts(sh, &.{ sh.prefix, sh.prefix }, at, &parts, a);
         try expect(parts.items.len > 0);
-        try expectError(error.SnapshotShape, image.storeParts(sh, &.{ sh.prefix, sh.prefix }, at + 4, &parts, a));
+        try expectError(error.SnapshotShape, image.storeParts(sh, &.{ sh.prefix, sh.prefix }, at + 1, &parts, a));
     }
 }
 
@@ -170,26 +170,37 @@ test "GLM disk image: the store's rows are by position from 0 in whole blocks; r
     defer list.deinit(a);
     var segs: std.ArrayList(image.Seg) = .empty;
     defer segs.deinit(a);
-    const at: u32 = 6144;
-    try image.parts(sh, at, &list, a);
-    try image.segments(sh, at, at, &segs, a);
-    var total: u64 = 0;
-    var rows: usize = 0;
-    for (list.items) |p| {
-        total += p.bytes;
-        if (p.row == 0) continue;
-        rows += 1;
-        try expect(256 % p.per == 0);
-        try expectEqual(@as(u64, at / p.per) * p.row, p.bytes); // a pooled part counts the whole pools alone
+    for ([_]u32{ 6144, 6143, 6141 }) |at| { // on a pool's edge, and inside the last pool
+        list.clearRetainingCapacity();
+        segs.clearRetainingCapacity();
+        try image.parts(sh, at, &list, a);
+        try image.segments(sh, at, at, &segs, a);
+        var total: u64 = 0;
+        var rows: usize = 0;
+        for (list.items) |p| {
+            total += p.bytes;
+            if (p.row == 0) continue;
+            rows += 1;
+            try expect(256 % p.per == 0);
+            try expectEqual(@as(u64, at / p.per) * p.row, p.bytes); // a pooled part counts the whole pools alone
+        }
+        try expectEqual(@as(usize, 3 * 2), rows); // each DSA layer's latent rows, scales and whole pools
+        const last = segs.items[segs.items.len - 1];
+        try expectEqual(total, last.img + last.len);
+        try expectEqual(@as(u64, 2 * 256), list.items[7].bytes); // layer 0's pools past `at`: the spare rows
+        try expectError(error.SnapshotShape, image.segments(sh, at, sh.headRows(at) + 1, &segs, a));
     }
-    try expectEqual(@as(usize, 3 * 2), rows); // each DSA layer's latent rows, scales and whole pools
-    const last = segs.items[segs.items.len - 1];
-    try expectEqual(total, last.img + last.len);
-    try expectEqual(@as(u64, 2 * 256), list.items[7].bytes); // layer 0's pools past `at`: the spare rows
-    try expectError(error.SnapshotShape, image.segments(sh, at, sh.headRows(at) + 1, &segs, a));
 }
 
 test "GLM disk image: a kept state's image read out of its lease restores every planned byte into another sequence" {
+    try roundTrip(2048);
+}
+
+test "GLM disk image: the same inside a pool, where the unfinished pool's keys stay the state's own" {
+    try roundTrip(2051);
+}
+
+fn roundTrip(at: u32) !void {
     var m: Model = undefined;
     try m.init();
     var d = H.driver();
@@ -201,7 +212,6 @@ test "GLM disk image: a kept state's image read out of its lease restores every 
     var pool = try pages.Pool.init(a, &d, 64 << 20, false);
     defer pool.deinit();
     const stream: cuda.Stream = .{ .d = &d, .handle = null };
-    const at: u32 = 2048;
     const mtp: u64 = at - 1; // a head one row behind: its last image row is not in the lease
     const sh = try image.Shape.of(&st, c, capacity, true);
     const plan = try Plan.init(&st, c, at, mtp, 0);
@@ -286,12 +296,25 @@ const Fake = struct {
     d: *const cuda.Driver,
     stream: cuda.Stream,
     c: @import("config.zig").Config,
-    cur: struct { st: State, in_head: usize = 0 },
+    cur: *@import("cuda_engine_types.zig").Seq,
+    share: shard.Share,
+    pages: ?*@import("cuda_pages.zig").Pages = null,
+    announce: u64 = 0,
+    dropped: std.ArrayList(u32) = .empty,
     capacity: usize = capacity,
     mtp: bool = true,
     snaps: std.AutoHashMapUnmanaged(u64, @import("cuda_engine_types.zig").Snap) = .empty,
     snap_pages: ?pages.Pool = null,
     share_pages: bool = false,
+    slot: u32 = 0,
+    seqs: std.ArrayList(?*@import("cuda_engine_types.zig").Seq) = .empty,
+    snap_store: ?*@import("engine_api").prompt_cache.Store = null,
+
+    pub const dropState = @import("cuda_snapshots.zig").drop;
+
+    pub fn shared(_: *Fake, _: f64) !f64 {
+        return error.UnexpectedRankExchange;
+    }
 };
 
 test "GLM disk image: a disk read's blank state is refused until sealed, and its seal checks the words" {
@@ -300,7 +323,10 @@ test "GLM disk image: a disk read's blank state is refused until sealed, and its
     try m.init();
     var d = H.driver();
     const a = std.testing.allocator;
-    var e: Fake = .{ .gpa = a, .d = &d, .stream = .{ .d = &d, .handle = null }, .c = m.w.config, .cur = .{ .st = try State.initFormat(a, &d, &m.w, capacity, false) } };
+    var seq: @import("cuda_engine_types.zig").Seq = .{ .st = try State.initFormat(a, &d, &m.w, capacity, false) };
+    var e: Fake = .{ .gpa = a, .d = &d, .stream = .{ .d = &d, .handle = null }, .c = m.w.config, .cur = &seq, .share = m.w.share };
+    defer e.dropped.deinit(a);
+    defer e.seqs.deinit(a);
     defer e.cur.st.deinit();
     e.snap_pages = try pages.Pool.init(a, &d, 256 << 20, false);
     defer e.snap_pages.?.deinit();
@@ -314,18 +340,19 @@ test "GLM disk image: a disk read's blank state is refused until sealed, and its
     }
     try expectError(error.StateKept, snaps.blankAs(&e, 7, at));
     try expectError(error.UnsealedState, snaps.restore(&e, 7));
-    try expectError(error.DiskWords, snaps.seal(&e, 7, at + @import("cuda_state.zig").window_rows + 1, .{ 0, 0 }, 0)); // a head past its verify window
-    try expectError(error.DiskWords, snaps.seal(&e, 7, at, .{ 0, 0 }, @as(u64, 1) << @intCast(e.cur.st.cur.len))); // a copy bit no layer has
-    try expectError(error.DiskWords, snaps.seal(&e, 7, at - 1, .{ at + 1, 0 }, 0)); // a main ring based past the state
-    try expectError(error.DiskWords, snaps.seal(&e, 7, at - 1, .{ 0, at }, 0)); // a head ring based past its rows
-    try snaps.seal(&e, 7, at - 1, .{ 3, 5 }, 0b01);
+    try expectError(error.DiskWords, snaps.seal(&e, 7, at + @import("cuda_state.zig").window_rows + 1, .{ 0, 0 }, 0, 0)); // a head past its verify window
+    try expectError(error.DiskWords, snaps.seal(&e, 7, at, .{ 0, 0 }, @as(u64, 1) << @intCast(e.cur.st.cur.len), 0)); // a copy bit no layer has
+    try expectError(error.DiskWords, snaps.seal(&e, 7, at - 1, .{ at + 1, 0 }, 0, 0)); // a main ring based past the state
+    try expectError(error.DiskWords, snaps.seal(&e, 7, at - 1, .{ 0, at }, 0, 0)); // a head ring based past its rows
+    try snaps.seal(&e, 7, at - 1, .{ 3, 5 }, 0b01, 0x51ed);
     const s = e.snaps.get(7).?;
     const sh = try image.Shape.of(&e.cur.st, &e.c, capacity, true);
     try expectEqual(image.leaseBytes(sh, at, at - 1), @as(u64, s.len));
     try expectEqual(@as(usize, at - 1), s.mtp_len);
     try expectEqual([2]usize{ 3, 5 }, s.bases);
+    try expectEqual(@as(u64, 0x51ed), s.below);
     try std.testing.expectEqualSlices(u1, &.{ 1, 0 }, s.cur);
-    try expectError(error.StateKept, snaps.seal(&e, 7, at, .{ 0, 0 }, 0));
+    try expectError(error.StateKept, snaps.seal(&e, 7, at, .{ 0, 0 }, 0, 0));
     const far: u32 = capacity - 1024; // a state past the rings' rows
     const back: u32 = far - @as(u32, @intCast(e.cur.st.ring_rows)); // the least base whose ring still holds its rows
     try snaps.blankAs(&e, 8, far);
@@ -333,25 +360,25 @@ test "GLM disk image: a disk read's blank state is refused until sealed, and its
         var held = e.snaps.get(8).?;
         snaps.free(&e, &held);
     }
-    try expectError(error.DiskWords, snaps.seal(&e, 8, far, .{ back - 1, back }, 0)); // a main ring too far back
-    try expectError(error.DiskWords, snaps.seal(&e, 8, far, .{ back, back - 1 }, 0)); // a head ring too far back
-    try snaps.seal(&e, 8, far, .{ back, back }, 0);
+    try expectError(error.DiskWords, snaps.seal(&e, 8, far, .{ back - 1, back }, 0, 0)); // a main ring too far back
+    try expectError(error.DiskWords, snaps.seal(&e, 8, far, .{ back, back - 1 }, 0, 0)); // a head ring too far back
+    try snaps.seal(&e, 8, far, .{ back, back }, 0, 0);
     try snaps.blankAs(&e, 9, far);
     defer {
         var held = e.snaps.get(9).?;
         snaps.free(&e, &held);
     }
-    try snaps.seal(&e, 9, 0, .{ back, 0 }, 0); // no head rows yet (as without drafts): the main ring holds the state's rows
+    try snaps.seal(&e, 9, 0, .{ back, 0 }, 0, 0); // no head rows yet (as without drafts): the main ring holds the state's rows
 }
 
 test "GLM disk image: the words record the world, the layout and the owner, and a read refuses another by name" {
     const at: u32 = 4096;
     const w: image.Words = .{ .at = at, .mtp_len = 7, .base = 1, .mtp_base = 2, .cur = 0b1, .world = 3 };
     const x = w.encode();
-    try expectEqual(@as(u64, 72), image.Words.bytes);
+    try expectEqual(@as(u64, 80), image.Words.bytes);
     try expectEqual(@as(usize, image.Words.bytes), @sizeOf(@TypeOf(x)));
     // an unsplit state: every rank holds every row, so no rank owns it
-    try std.testing.expectEqualSlices(u64, &.{ 3, 0, image.Words.no_owner }, x[6..]);
+    try std.testing.expectEqualSlices(u64, &.{ 3, 0, image.Words.no_owner }, x[6..9]);
     try expectEqual(w, try image.Words.decode(x, at, 3, .unsplit));
     try expectError(error.DiskWorld, image.Words.decode(x, at, 2, .unsplit)); // written by three ranks, read by two
     try expectError(error.DiskWorld, image.Words.decode(x, at, 4, .unsplit));
@@ -360,16 +387,33 @@ test "GLM disk image: the words record the world, the layout and the owner, and 
     var y = x;
     y[7] = 1; // an image of a split layout read unsplit
     try expectError(error.DiskLayout, image.Words.decode(y, at, 3, .unsplit));
-    const owned = try image.Words.decode(y[0..8].* ++ [1]u64{2}, at, 3, split);
+    const owned = try image.Words.decode(y[0..8].* ++ [2]u64{ 2, 0 }, at, 3, split);
     try expectEqual(@as(u64, 2), owned.owner);
     try expectError(error.DiskLayout, image.Words.decode(y, at, 3, split)); // a split image names an owner rank
-    try expectError(error.DiskLayout, image.Words.decode(y[0..8].* ++ [1]u64{3}, at, 3, split));
+    try expectError(error.DiskLayout, image.Words.decode(y[0..8].* ++ [2]u64{ 3, 0 }, at, 3, split));
     y = x;
     y[8] = 0; // an unsplit image that names an owner
     try expectError(error.DiskLayout, image.Words.decode(y, at, 3, .unsplit));
     y = x;
     y[0] = 3; // the format comes first: a format this server does not read is DiskWords, whatever its layout
     try expectError(error.DiskWords, image.Words.decode(y, at, 2, .unsplit));
+}
+
+test "GLM disk image: the words' digest round-trips as their tenth word, and a grid state carries zero" {
+    const at: u32 = 4096;
+    const below: u64 = 0x9e3779b97f4a7c15 | 1; // what cuda_prompt_cuts.below gives off the plain grid: never 0
+    const w: image.Words = .{ .at = at, .mtp_len = 7, .base = 1, .mtp_base = 2, .cur = 0b1, .world = 3, .below = below };
+    const x = w.encode();
+    try expectEqual(@as(u64, 10), image.Words.count);
+    try expectEqual(below, x[image.Words.count - 1]);
+    try expectEqual(w, try image.Words.decode(x, at, 3, .unsplit));
+    try expectEqual(below, (try image.Words.decodeForm(x, at, 3, .unsplit, .whole)).below);
+    var live = w; // a live-half image carries it alike: the form stays the first word
+    live.form = .live_half;
+    try expectEqual(below, (try image.Words.decodeForm(live.encode(), at, 3, .unsplit, .live_half)).below);
+    // a state kept on the plain grid carries a zero digest, as every image did
+    const plain: image.Words = .{ .at = at, .mtp_len = 7, .base = 1, .mtp_base = 2, .cur = 0b1, .world = 3 };
+    try expectEqual(@as(u64, 0), (try image.Words.decode(plain.encode(), at, 3, .unsplit)).below);
 }
 
 /// A state's store image at `at` for two ranks, rank 1's prefix a copy of rank 0's: what the load's probe gathers.
@@ -392,6 +436,14 @@ fn storeImage(a: std.mem.Allocator, d: *const cuda.Driver, pool: *pages.Pool, st
 }
 
 test "GLM disk image: the probe's hash leaves out what a prompt pass does not write, whatever the slot ran before" {
+    try probeHash(2048);
+}
+
+test "GLM disk image: the same inside a pool, where the unfinished pool's keys are not written either" {
+    try probeHash(2051);
+}
+
+fn probeHash(at: u32) !void {
     var m: Model = undefined;
     try m.init();
     var d = H.driver();
@@ -402,7 +454,6 @@ test "GLM disk image: the probe's hash leaves out what a prompt pass does not wr
     for (H.bytes(st.arena.buf.ptr, st.arena.buf.len), 0..) |*b, i| b.* = @truncate(i *% 31 +% 7);
     var pool = try pages.Pool.init(a, &d, 64 << 20, false);
     defer pool.deinit();
-    const at: u32 = 2048;
     const mtp: u64 = at - 1; // the head a row behind: its last pool unfinished
     const sh = try image.Shape.of(&st, c, capacity, true);
     const prefixes = [_]u64{ sh.prefix, sh.prefix };
@@ -434,4 +485,66 @@ test "GLM disk image: the probe's hash leaves out what a prompt pass does not wr
         image.clear(loose.items, 0, changed);
         try expect(!std.mem.eql(u8, before, changed));
     }
+}
+
+test "GLM disk image: resident snapshot segments equal materialized image bytes and refuse writes to live memory" {
+    var m: Model = undefined;
+    try m.init();
+    var d = H.driver();
+    const a = std.testing.allocator;
+    const c = &m.w.config;
+    var pool = try pages.Pool.init(a, &d, 128 << 20, false);
+    defer pool.deinit();
+    for ([_]bool{ false, true }) |kv8| {
+        for ([_]bool{ false, true }) |head| {
+            var st = try State.initFormat(a, &d, &m.w, capacity, kv8);
+            defer st.deinit();
+            for (H.bytes(st.arena.buf.ptr, st.arena.buf.len), 0..) |*b, i| b.* = @truncate(i *% 53 +% 11);
+            const at: u32 = 2048;
+            const mtp: u64 = if (head) at - 1 else 0;
+            const sh = try image.Shape.of(&st, c, capacity, head);
+            const full_plan = try Plan.init(&st, c, at, if (head) mtp else null, 0);
+            const split = try Plan.resident(&st, c, at, if (head) mtp else null, 0);
+            var full_lease = try pool.take(full_plan.len);
+            defer pool.give(&full_lease);
+            var small_lease = try pool.take(split.small.len);
+            defer pool.give(&small_lease);
+            try pool.move(.{ .d = &d, .handle = null }, &full_lease, &full_plan, true);
+            try pool.move(.{ .d = &d, .handle = null }, &small_lease, &split.small, true);
+            var full_segs: std.ArrayList(image.Seg) = .empty;
+            defer full_segs.deinit(a);
+            try image.segments(sh, at, mtp, &full_segs, a);
+            var res_segs: std.ArrayList(image.Seg) = .empty;
+            defer res_segs.deinit(a);
+            try image.segmentsResident(sh, &st, at, mtp, &res_segs, a);
+            const total: usize = @intCast(image.imageBytes(sh, at));
+            const full_img = try a.alloc(u8, total);
+            defer a.free(full_img);
+            const res_img = try a.alloc(u8, total);
+            defer a.free(res_img);
+            var w1 = (image.Words{ .form = image.formNow(), .at = at, .mtp_len = mtp, .base = 0, .mtp_base = 0, .cur = 0, .world = 2 }).encode();
+            var w2 = w1;
+            const full_copy: image.Copy = .{ .d = &d, .pool = &pool, .lease = &full_lease, .segs = full_segs.items, .words = &w1 };
+            const res_copy: image.Copy = .{ .d = &d, .pool = &pool, .lease = &small_lease, .segs = res_segs.items, .words = &w2 };
+            try full_copy.run(0, full_img, true);
+            try res_copy.run(0, res_img, true);
+            try std.testing.expectEqualSlices(u8, full_img, res_img);
+            // Writing back into a resident image must refuse to mutate live sequence caches.
+            try expectError(error.SnapshotShape, res_copy.run(image.Words.bytes + sh.prefix, res_img[0..64], false));
+            try expectError(error.SnapshotShape, res_copy.fromDevice(image.Words.bytes + sh.prefix, st.arena.buf.ptr, 64, null));
+        }
+    }
+}
+
+test "GLM disk image: FP8 state without MTP head preserves scales and latent row width" {
+    var m: Model = undefined;
+    try m.init();
+    var d = H.driver();
+    var st = try State.make(std.testing.allocator, &d, &m.w, capacity, true, null, false);
+    defer st.deinit();
+    const sh = try image.Shape.of(&st, &m.w.config, capacity, false);
+    try expect(sh.scales);
+    try expectEqual(@as(u32, m.w.config.latentRow()), sh.latent);
+    const plan = try Plan.init(&st, &m.w.config, 2048, null, 0);
+    try expectEqual(@as(u64, plan.len), image.leaseBytes(sh, 2048, 0));
 }

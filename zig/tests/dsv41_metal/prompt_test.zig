@@ -166,6 +166,36 @@ test "dsv41 metal prompt: a prompt then 8 decode steps equal the same tokens dec
     try testing.expectEqual(@as(usize, 3), skipped);
 }
 
+test "dsv41 metal prompt: final slot taps equal single-token decode with or without tap history" {
+    const a = testing.allocator;
+    var cfg = fixture.promptConfig();
+    cfg.dspark_targets = @TypeOf(cfg.dspark_targets).of(&.{ 6, 4, 5 });
+    const f = try ff.Fwd.initWith(a, testing.io, cfg, limit, 73);
+    defer f.deinit();
+    const c = &f.r.c;
+    const hist = try ff.ids(a, c, 19, 74);
+    defer a.free(hist);
+    var ref = try pkg.kv.Slot.init(a, f.r.device, c, limit);
+    defer ref.deinit();
+    try decode(f, &ref, hist, 0, hist.len, null);
+    const width = c.dspark_targets.len * c.hidden;
+    const expected = ref.taps.?.slice(u16, width);
+
+    for ([_]u32{ 0, 1, 8, 128 }) |taps| {
+        var run = try Run.init(a, f, .{ .chunk = 7, .taps_rows = taps }, 0);
+        defer run.deinit();
+        const storage = run.slot.taps.?.slice(u16, run.slot.taps.?.length() / @sizeOf(u16));
+        @memset(storage, 0x55aa);
+        try run.p.run(env(f), &run.slot, &run.tail, hist);
+        try testing.expectEqualSlices(u16, expected, storage[0..width]);
+        for (storage[width..]) |v| try testing.expectEqual(@as(u16, 0x55aa), v);
+
+        const captured = run.p.tapRows(c);
+        try testing.expectEqual(@min(@as(usize, taps), hist.len) * width, captured.len);
+        if (taps > 0) try testing.expectEqualSlices(u16, expected, captured[captured.len - width ..]);
+    }
+}
+
 test "dsv41 metal prompt: chunk sizes 1, 7, 64 and whole, and a cold chunk in two runs, give the same logits, taps, slot and tail" {
     const a = testing.allocator;
     const f = try ff.Fwd.initWith(a, testing.io, fixture.promptConfig(), limit, 63);
@@ -324,5 +354,73 @@ test "dsv41 metal prompt: timing of a 2048-row chunk, row kernels vs grouped exp
         }
         std.mem.sort(f64, &us, {}, std.sort.asc(f64));
         std.debug.print("TIME dsv41 metal prompt: 2048 rows, experts on {s}: {d:.0} us\n", .{ if (loop) "row kernels" else "grouped kernels", us[1] });
+    }
+}
+
+test "dsv41 metal prompt: replay refuses short prompts, matches kept-length prompts, resumes cleanly, and isolates cache" {
+    const a = testing.allocator;
+    const f = try ff.Fwd.initWith(a, testing.io, fixture.promptConfig(), limit, 73);
+    defer f.deinit();
+    const c = &f.r.c;
+    const hist = try ff.ids(a, c, n_prompt + steps, 74);
+    defer a.free(hist);
+    var rep_o = head_opts;
+    rep_o.replay = true;
+    rep_o.head_rows = 1;
+    // 1. short prompts (< kept suffix = 128) are refused
+    {
+        var rep = try Run.init(a, f, rep_o, 0);
+        defer rep.deinit();
+        try testing.expectError(error.ReplayPromptTooShort, rep.p.run(env(f), &rep.slot, &rep.tail, hist[0..100]));
+        try testing.expectError(error.ReplayPromptTooShort, rep.p.run(env(f), &rep.slot, &rep.tail, hist[0..127]));
+    }
+    // 2. prompt equal to kept suffix (128) matches full bit-for-bit
+    {
+        const n_kept: usize = 128;
+        var full_o = rep_o;
+        full_o.replay = false;
+        full_o.full = true;
+        var full = try Run.init(a, f, full_o, n_kept);
+        defer full.deinit();
+        try full.p.run(env(f), &full.slot, &full.tail, hist[0..n_kept]);
+        var rep = try Run.init(a, f, rep_o, 0);
+        defer rep.deinit();
+        try rep.p.run(env(f), &rep.slot, &rep.tail, hist[0..n_kept]);
+        const d = runDiff(c, &rep, &full);
+        say(d[0] + d[1] + d[2] == 0, "(g) replay kept-len ({d} == 128) vs full: {d} logits, {d} taps, {d} state bytes differ", .{ n_kept, d[0], d[1], d[2] });
+        try testing.expectEqual(@as(usize, 0), d[0] + d[1] + d[2]);
+    }
+    // 3. long prompt (900): decoder layers run 128 rows, tail cap 128, and 600+300 resume matches fresh
+    var fresh = try Run.init(a, f, rep_o, 0);
+    defer fresh.deinit();
+    try fresh.p.run(env(f), &fresh.slot, &fresh.tail, hist[0..n_prompt]);
+    try testing.expectEqual(@as(u32, 128), fresh.tail.cap);
+    var rows_ok: usize = 0;
+    for (4..7) |L| rows_ok += @intFromBool(fresh.p.outs[L] == 128 and fresh.p.keys[L] == 128);
+    try testing.expectEqual(@as(usize, 3), rows_ok);
+    var two = try Run.init(a, f, rep_o, 0);
+    defer two.deinit();
+    try two.p.run(env(f), &two.slot, &two.tail, hist[0..600]);
+    try two.p.run(env(f), &two.slot, &two.tail, hist[0..n_prompt]);
+    const df = try Out.init(a, c, steps);
+    defer df.deinit(a);
+    const dt = try Out.init(a, c, steps);
+    defer dt.deinit(a);
+    try decode(f, &fresh.slot, hist, n_prompt, n_prompt + steps, df);
+    try decode(f, &two.slot, hist, n_prompt, n_prompt + steps, dt);
+    const pd = bitsDiff(two.p.logits(c), fresh.p.logits(c)) + halfDiff(two.p.tapRows(c), fresh.p.tapRows(c));
+    const dd = bitsDiff(dt.logits, df.logits) + halfDiff(dt.taps, df.taps);
+    say(pd + dd == 0, "(g) replay resumed 600+300 vs fresh 900 + {d} decode steps: {d} prompt, {d} decode diffs", .{ steps, pd, dd });
+    try testing.expectEqual(@as(usize, 0), pd + dd);
+    // 4. snapshots cache isolates replay vs full entries
+    {
+        var store: pkg.snapshots.Store = .{ .a = a, .cap = 1 << 28 };
+        defer store.deinit();
+        const ring = try a.alloc(u16, c.window * c.dspark_targets.len * c.hidden);
+        defer a.free(ring);
+        @memset(ring, 0);
+        try store.save(c, &fresh.slot, hist[0..600], ring, null, true);
+        try testing.expect(store.best(hist[0..n_prompt], false) == null);
+        try testing.expect(store.best(hist[0..n_prompt], true) != null);
     }
 }

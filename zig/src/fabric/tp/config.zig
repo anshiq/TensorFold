@@ -25,7 +25,7 @@ pub const Inbox = enum { host, device, auto };
 /// RoCE's per-write cap (roce_guard.max_write): on the roce backend a slot past it fails boot, never clamped.
 pub const max_rdma_write: usize = @import("roce_guard.zig").max_write;
 
-/// TF_TP_PLAN_PIN: the CPU the plan threads pin to at their first plan (auto: the highest cpu_capacity).
+/// CPU pin policy (TF_TP_PLAN_PIN, TF_TP_ROCE_CPU): `auto` picks the highest cpu_capacity, else an explicit CPU.
 pub const PlanPin = union(enum) { auto, cpu: u32 };
 
 pub const Config = struct {
@@ -74,8 +74,8 @@ pub const Config = struct {
     roce_fast: u32 = 0,
     /// TF_TP_ROCE_BLOCKS: the largest RoCE grid, a power of two 1..16; launch shape only, the bytes are the same.
     roce_blocks: u32 = 16,
-    /// Pin the proxy thread (it busy-spins one core between exchanges).
-    roce_cpu: ?u32 = null,
+    /// TF_TP_ROCE_CPU: pin the proxy thread (it busy-spins one core between exchanges; auto: highest cpu_capacity).
+    roce_cpu: ?PlanPin = null,
     /// `shm` runs the RoCE protocol on one host without RDMA (tests); `verbs` is the real wire.
     roce_wire: enum { verbs, shm } = .verbs,
     roce_fallback: Fallback = .nccl,
@@ -90,8 +90,12 @@ pub const Config = struct {
     graph_cache: ?graph_cache.Settings = null,
     /// TF_GRAPH_CACHE as read (`Cache.init` applies the same value); only its effect on `graph_cache` is compared.
     graph_cache_env: ?[]const u8 = null,
+    /// A family's own rank-shared settings as bytes to compare at the bootstrap (empty: the family has none set).
+    family_settings: []const u8 = "",
     /// TF_RANK_SECRET_FILE's key, proven on every bootstrap connection; none meets ranks on this host only.
     secret: auth.Secret = .none,
+    /// Set by the settings reader when no key file is named: the links prove the account's own key, not `secret`.
+    own_key: bool = false,
 
     /// Reads every setting from `get` (the environment in `fromEnv`); unset names keep the defaults.
     pub fn parse(get: *const fn ([]const u8) ?[]const u8) Error!Config {
@@ -161,7 +165,7 @@ pub const Config = struct {
             log.warn("TF_TP_ROCE_BLOCKS={d}: expected a power of two", .{c.roce_blocks});
             return error.BadSetting;
         }
-        if (get("TF_TP_ROCE_CPU")) |_| c.roce_cpu = try int(u32, get, "TF_TP_ROCE_CPU", 0, 0, 4095);
+        c.roce_cpu = try parsePin(get("TF_TP_ROCE_CPU"), "TF_TP_ROCE_CPU");
         if (get("TF_TP_ROCE_WIRE")) |w| c.roce_wire = std.meta.stringToEnum(@TypeOf(c.roce_wire), w) orelse {
             log.warn("TF_TP_ROCE_WIRE={s}: expected verbs or shm", .{w});
             return error.BadSetting;
@@ -180,23 +184,18 @@ pub const Config = struct {
                 return error.BadSetting;
             }
         }
-        if (get("TF_TP_PLAN_PIN")) |raw| {
-            const v = std.mem.trim(u8, raw, " ");
-            if (std.mem.eql(u8, v, "auto")) {
-                c.plan_pin = .auto;
-            } else if (!std.mem.eql(u8, v, "-1") and !std.mem.eql(u8, v, "off")) {
-                c.plan_pin = .{ .cpu = try int(u32, get, "TF_TP_PLAN_PIN", 0, 0, 4095) };
-            }
-        }
+        c.plan_pin = try parsePin(get("TF_TP_PLAN_PIN"), "TF_TP_PLAN_PIN");
         c.graph_cache_env = get("TF_GRAPH_CACHE");
         const secret_path = @import("sys").environment.path("TF_RANK_SECRET_FILE", get("TF_RANK_SECRET_FILE")) catch {
             log.warn("{s}: expected a key-file path without control characters", .{auth.env_name});
             return error.BadSetting;
         };
-        if (secret_path) |path| c.secret = keyFile(path) catch |e| {
-            log.warn("{s}: {s}", .{ auth.env_name, auth.explain(e) orelse @errorName(e) });
-            return error.BadSetting;
-        };
+        if (secret_path) |path| {
+            c.secret = keyFile(path) catch |e| {
+                log.warn("{s}: {s}", .{ auth.env_name, auth.explain(e) orelse @errorName(e) });
+                return error.BadSetting;
+            };
+        } else c.own_key = true;
         return c;
     }
 
@@ -232,10 +231,35 @@ pub const Config = struct {
             h.update("four-rank-relay");
             h.update(std.mem.asBytes(&c.roce_relay_max_bytes));
         }
+        if (c.family_settings.len != 0) {
+            h.update("family-settings");
+            h.update(std.mem.asBytes(&c.family_settings.len));
+            h.update(c.family_settings);
+        }
         if (c.graph_cache) |g| h.update(&g.effective(c.graph_cache_env).digest());
         var out: [32]u8 = undefined;
         h.final(&out);
         return out;
+    }
+
+    /// Resolves `roce_cpu` to an explicit CPU or `auto`'s highest cpu_capacity (avoiding explicit `plan_pin`).
+    pub fn resolvedRoceCpu(c: Config) ?u32 {
+        const want = c.roce_cpu orelse return null;
+        return switch (want) {
+            .cpu => |cpu| cpu,
+            .auto => blk: {
+                if (comptime @import("builtin").os.tag != .linux) break :blk null;
+                const avoid: ?u32 = if (c.plan_pin) |pp| switch (pp) {
+                    .cpu => |cpu| cpu,
+                    .auto => null,
+                } else null;
+                const picked = @import("planlink.zig").bestCpu(avoid);
+                if (picked == null) {
+                    log.info("[tensorfold] tp: TF_TP_ROCE_CPU=auto: no cpu_capacity differs among the allowed CPUs; the RoCE proxy stays unpinned", .{});
+                }
+                break :blk picked;
+            },
+        };
     }
 
     /// TF_TP_LINK with quotes, backslashes and control bytes replaced, so a RESULT line stays JSON.
@@ -263,6 +287,22 @@ fn envGet(name: []const u8) ?[]const u8 {
     buf[name.len] = 0;
     const v = (@import("sys").environment.Process{}).get(buf[0..name.len :0]) orelse return null;
     return if (v.len == 0) null else v;
+}
+
+fn parsePin(raw: ?[]const u8, name: []const u8) Error!?PlanPin {
+    const s = raw orelse return null;
+    const v = std.mem.trim(u8, s, " ");
+    if (std.mem.eql(u8, v, "auto")) return .auto;
+    if (std.mem.eql(u8, v, "-1") or std.mem.eql(u8, v, "off")) return null;
+    const cpu = std.fmt.parseInt(u32, v, 10) catch {
+        log.warn("{s}={s}: expected an integer", .{ name, s });
+        return error.BadSetting;
+    };
+    if (cpu > 4095) {
+        log.warn("{s}={d}: expected 0..4095", .{ name, cpu });
+        return error.BadSetting;
+    }
+    return .{ .cpu = cpu };
 }
 
 fn int(comptime T: type, get: *const fn ([]const u8) ?[]const u8, name: []const u8, default: T, lo: T, hi: T) Error!T {
@@ -297,6 +337,18 @@ const Fake = struct {
         return null;
     }
 };
+
+test "family settings join the agreement digest: equal ones agree, a different or missing one does not" {
+    const t = std.testing;
+    const a: Config = .{ .family_settings = "TF_DSV41_PREFILL=cone" };
+    const b: Config = .{ .family_settings = "TF_DSV41_PREFILL=cone" };
+    const c: Config = .{ .family_settings = "TF_DSV41_PREFILL=full" };
+    try t.expectEqualSlices(u8, &a.digest(), &b.digest());
+    try t.expect(!std.mem.eql(u8, &a.digest(), &c.digest()));
+    try t.expect(!std.mem.eql(u8, &a.digest(), &(Config{}).digest()));
+    // a family without settings keeps the digest it had
+    try t.expectEqualSlices(u8, &(Config{}).digest(), &(Config{ .family_settings = "" }).digest());
+}
 
 test "defaults: the plan link 7 ports past the rendezvous, NCCL, fail-fast on" {
     Fake.pairs = &.{ .{ "TF_TP_RANK", "1" }, .{ "TF_TP_PORT", "29600" } };
@@ -369,7 +421,41 @@ test "the plan link's spin and pin, the RoCE grid cap" {
     try std.testing.expectEqual(@as(u32, 4), (try Config.parse(&Fake.get)).roce_blocks);
     Fake.pairs = &.{.{ "TF_TP_ROCE_BLOCKS", "12" }};
     try std.testing.expectError(error.BadSetting, Config.parse(&Fake.get));
+    Fake.pairs = &.{.{ "TF_TP_ROCE_CPU", "auto" }};
+    try std.testing.expectEqual(PlanPin.auto, (try Config.parse(&Fake.get)).roce_cpu.?);
+    Fake.pairs = &.{.{ "TF_TP_ROCE_CPU", "18" }};
+    try std.testing.expectEqual(PlanPin{ .cpu = 18 }, (try Config.parse(&Fake.get)).roce_cpu.?);
+    Fake.pairs = &.{.{ "TF_TP_ROCE_CPU", "off" }};
+    try std.testing.expect((try Config.parse(&Fake.get)).roce_cpu == null);
+    Fake.pairs = &.{.{ "TF_TP_ROCE_CPU", "-1" }};
+    try std.testing.expect((try Config.parse(&Fake.get)).roce_cpu == null);
+    Fake.pairs = &.{.{ "TF_TP_ROCE_CPU", "bad" }};
+    try std.testing.expectError(error.BadSetting, Config.parse(&Fake.get));
     Fake.pairs = &.{};
+}
+
+test "resolvedRoceCpu honors explicit CPU, disables on null, and avoids collision with plan_pin on auto" {
+    const explicit: Config = .{ .roce_cpu = .{ .cpu = 7 } };
+    try std.testing.expectEqual(@as(?u32, 7), explicit.resolvedRoceCpu());
+    const unpinned: Config = .{};
+    try std.testing.expectEqual(@as(?u32, null), unpinned.resolvedRoceCpu());
+    const both_auto: Config = .{ .roce_cpu = .auto, .plan_pin = .auto };
+    const picked = both_auto.resolvedRoceCpu();
+    if (@import("builtin").os.tag == .linux) {
+        if (picked) |roce_cpu| {
+            // Hybrid host (e.g. GB10): RoCE proxy and PlanLink resolve to distinct high-capacity CPUs.
+            if (@import("planlink.zig").bestCpu(roce_cpu)) |plan_cpu| {
+                try std.testing.expect(plan_cpu != roce_cpu);
+            }
+            // Explicit plan_pin on that CPU makes auto RoCE pick a different CPU when available.
+            const avoid_plan: Config = .{ .roce_cpu = .auto, .plan_pin = .{ .cpu = roce_cpu } };
+            if (avoid_plan.resolvedRoceCpu()) |alt_cpu| {
+                try std.testing.expect(alt_cpu != roce_cpu);
+            }
+        }
+    } else {
+        try std.testing.expectEqual(@as(?u32, null), picked);
+    }
 }
 
 test "the digest holds the graph cache's effective settings: 0, off and OFF agree, on and off differ" {
@@ -467,7 +553,8 @@ test "rank secret settings: unset and blank select no secret" {
     defer Fake.pairs = &.{};
     for ([_][]const [2][]const u8{ &.{}, &.{.{ "TF_RANK_SECRET_FILE", "" }}, &.{.{ "TF_RANK_SECRET_FILE", " \t" }} }) |pairs| {
         Fake.pairs = pairs;
-        try std.testing.expect(!(try Config.parse(&Fake.get)).secret.keyed);
+        const c = try Config.parse(&Fake.get);
+        try std.testing.expect(!c.secret.keyed and c.own_key);
     }
 }
 

@@ -10,6 +10,8 @@ const keep = @import("cuda_keep.zig");
 const attribution = @import("cuda_prefill_stages.zig");
 const cuda_solo = @import("cuda_solo.zig");
 const merge = @import("cuda_prefill_merge.zig");
+const ring = @import("cuda_ring.zig");
+const inline_anchor = @import("cuda_inline_anchor.zig");
 
 /// Where a prompt pass from `at` cuts its chunk: grid_rows rows on, or the request's next chunk start before that.
 fn nextCut(len: usize, chunks: []const u32, at: usize, max_rows: u32) usize {
@@ -346,6 +348,18 @@ pub const Fill = struct {
     }
 };
 
+/// Whether `TF_QWEN_KV_SHARE` may serve `stream`: images require content-keyed words so identities never alias.
+pub fn canShare(has_prefix: bool, stream: *const lanes.Stream) bool {
+    return has_prefix and stream.chunks.len == 0 and (stream.images.len == 0 or stream.key.len == stream.prompt_len);
+}
+
+fn PrefixType(comptime T: type) type {
+    return switch (@typeInfo(T)) {
+        .pointer => |ptr| ptr.child,
+        else => T,
+    };
+}
+
 /// A prompt pass begins: its images encoded, a cache, a kept state restored where a cold pass cuts.
 fn opening(comptime traced: bool, self: anytype, stream: *lanes.Stream, stepped: bool) !Fill {
     const ids = stream.prompt();
@@ -358,13 +372,20 @@ fn opening(comptime traced: bool, self: anytype, stream: *lanes.Stream, stepped:
         return err;
     };
     errdefer if (self.seen.fetchRemove(stream)) |kv| self.gpa.free(kv.value);
-    // TF_QWEN_KV_SHARE: snapshots use the request's effective key, not raw prompt ids
+    // TF_QWEN_KV_SHARE: snapshots use the request's effective key and exact image identities
     const cache_key = if (stream.key.len != 0) stream.key else ids;
-    const share = self.prefix != null and stream.images.len == 0 and stream.chunks.len == 0;
+    const share = canShare(self.prefix != null, stream);
     var allocation: attribution.Ticket = if (traced) attribution.begin(.cache_allocate, true) else null;
     defer if (traced) attribution.end(allocation);
     errdefer if (traced) attribution.failed(allocation);
-    const shared = if (share) try self.prefix.?.open(cache_key, stream.max_new, stream.history_len, stream.shared_prefixes, stream.cache_salt) else null;
+    const shared = if (share) blk: {
+        const p = self.prefix.?;
+        const s = stream;
+        if (comptime @hasDecl(PrefixType(@TypeOf(p)), "openImages"))
+            break :blk try p.openImages(cache_key, s.max_new, s.history_len, s.shared_prefixes, s.cache_salt, s.images)
+        else
+            break :blk try p.open(cache_key, s.max_new, s.history_len, s.shared_prefixes, s.cache_salt);
+    } else null;
     errdefer if (shared) |x| self.gpa.free(x.plan.marks);
     const cache = if (shared) |x| x.cache else try self.take(ids.len, stream.max_new);
     errdefer self.give(cache);
@@ -412,10 +433,15 @@ fn opening(comptime traced: bool, self: anytype, stream: *lanes.Stream, stepped:
         restoration = null;
     }
     cache.untaught = stream.untaught;
+    const has_record = comptime @hasField(@TypeOf(self.*), "record");
+    const recording = if (has_record) self.record.active() else false;
+    // --record's prompt rows start before the media: nothing after the media can fail, so it is never leaked
+    if (has_record) if (recording) try self.record.beginPrompt(self.gpa, stream, at);
+    errdefer if (has_record) if (recording) self.record.release(self.gpa, stream);
     // the images a kept state holds skip the tower (their rows are never spliced); positions still come from all
     const media: ?vision_prompt.Media = if (stream.images.len > 0) try vision_prompt.Media.init(self.gpa, self.vision.?, ids, stream.images, at) else null;
     stream.fill_at.store(@intCast(at), .monotonic);
-    const mtp_prompt_taps = self.mtp != null;
+    const mtp_prompt_taps = self.mtp != null and !recording;
     // MTP reuses normalized rows only before the next target forward overwrites the shared buffer.
     const direct_mtp_norm = if (comptime @TypeOf(self.e) == *E.Engine)
         stepped and mtp_prompt_taps and stream.drafts and !self.e.g.bf16 and self.e.learning == null and
@@ -424,7 +450,7 @@ fn opening(comptime traced: bool, self: anytype, stream: *lanes.Stream, stepped:
             stream.reuse.hook == null and self.prefix == null
     else
         false;
-    const optimize_mtp_prefix = mtp_prompt_taps and at == 0 and media == null and
+    const optimize_mtp_prefix = !recording and mtp_prompt_taps and at == 0 and media == null and
         stream.chunks.len == 0 and stream.reuse.saved == null and stream.reuse.marks.len == 0 and stream.reuse.hook == null and self.prefix == null;
     const configured_mtp_rows = if (comptime @TypeOf(self.e) == *E.Engine) blk: {
         const configured = if (self.mtp) |mtp| mtp.initial_prompt_rows else tap_window;
@@ -436,6 +462,12 @@ fn opening(comptime traced: bool, self: anytype, stream: *lanes.Stream, stepped:
     else
         null;
     return .{ .at = at, .stepped = stepped, .media = media, .mtp_tap_from = mtp_tap_from, .mtp_prompt_taps = mtp_prompt_taps, .direct_mtp_norm = direct_mtp_norm, .kept = if (shared) |x| .{ .gpa = self.gpa, .marks = x.plan.marks } else null };
+}
+
+/// One chunk's forward: through a served ring's rank 0 when the lanes have one (cuda_ring.zig), else as before.
+fn forwardChunk(self: anytype, cache: anytype, rows: usize, images: ?*const E.Images, ids: []const u32, kept: E.Keep) !void {
+    if (comptime @hasField(@TypeOf(self.*), "ring")) return ring.forward(self, cache, rows, images, true, ids, kept);
+    return self.e.forward(&.{.{ .cache = cache, .rows = rows, .images = images }}, ids, kept);
 }
 
 /// The pass's next cut; true once the prompt is in. A cap cuts inside the cold chunk (on cap_grid): cold cuts all land.
@@ -472,7 +504,19 @@ fn chunkMode(comptime traced: bool, self: anytype, stream: *lanes.Stream, f: *Fi
     const end = if (merged)
         merge.end(ids.len, stream.chunks, f, max_rows, merge.rows(rows, solo, max_rows), marks)
     else if (solo) soloEnd(ids.len, stream.chunks, f, rows, marks) else capped(ids.len, stream.chunks, f, max_rows);
-    const forward_end = targetForwardEnd(f.at, end, f.mtp_tap_from, f.stepped, f.direct_mtp_norm);
+    const ordinary = targetForwardEnd(f.at, end, f.mtp_tap_from, f.stepped, f.direct_mtp_norm);
+    const supports_anchor = comptime @TypeOf(self.e) == *E.Engine and @hasField(@TypeOf(self.*), "target") and @hasField(@TypeOf(self.*), "ring");
+    var capture: ?inline_anchor.Capture = if (supports_anchor and !merged)
+        inline_anchor.prepare(self, cache, stream, f, ordinary, ids.len, max_rows)
+    else
+        null;
+    if (supports_anchor) {
+        if (capture) |*c| self.e.checkpoint = c;
+    }
+    defer if (supports_anchor) {
+        if (capture) |*c| c.finish(self.e);
+    };
+    const forward_end = if (capture != null) ids.len else ordinary;
     if (merged) merge.note(f, merge.rows(rows, solo, max_rows));
     // an int8 projection that falls back in a merged forward does so chunk by chunk (cuda_projection.projectPieces)
     const real = comptime @TypeOf(self.e) == *E.Engine;
@@ -488,13 +532,16 @@ fn chunkMode(comptime traced: bool, self: anytype, stream: *lanes.Stream, f: *Fi
         const ticket = if (traced) attribution.chunk(self.e, f.at, forward_end - f.at, unread) else null;
         defer if (traced) attribution.end(ticket);
         errdefer if (traced) attribution.failed(ticket);
-        try self.e.forward(&.{.{ .cache = cache, .rows = forward_end - f.at, .images = if (images) |*im| im else null }}, ids[f.at..forward_end], if (unread) .none else .last);
+        try forwardChunk(self, cache, forward_end - f.at, if (images) |*im| im else null, ids[f.at..forward_end], if (unread) .none else .last);
     } else {
         const unread = forward_end < ids.len and prompt_tail.unread(self.e, images != null);
         const ticket = if (traced) attribution.chunk(self.e, f.at, forward_end - f.at, unread) else null;
         defer if (traced) attribution.end(ticket);
         errdefer if (traced) attribution.failed(ticket);
-        try self.e.forward(&.{.{ .cache = cache, .rows = forward_end - f.at, .images = if (images) |*im| im else null }}, ids[f.at..forward_end], if (unread) .none else .last);
+        try forwardChunk(self, cache, forward_end - f.at, if (images) |*im| im else null, ids[f.at..forward_end], if (unread) .none else .last);
+    }
+    if (comptime @TypeOf(self.e) == *E.Engine and @hasField(@TypeOf(self.*), "record")) {
+        if (self.record.active()) try self.record.capturePromptChunk(self.gpa, self.e, stream, cache, f.at, forward_end - f.at);
     }
     if (comptime @TypeOf(self.e) == *E.Engine and @hasField(@TypeOf(self.*), "last_mtp_normed")) {
         if (f.direct_mtp_norm) {
@@ -503,6 +550,13 @@ fn chunkMode(comptime traced: bool, self: anytype, stream: *lanes.Stream, f: *Fi
             if (comptime @hasField(@TypeOf(self.*), "last_mtp_direct_expected")) {
                 self.last_mtp_direct_expected = .{ .stream = stream, .chunk_start = f.at, .end = forward_end, .valid_from = valid_from, .epoch = self.e.mtp_prompt.epoch };
             }
+        }
+    }
+    if (supports_anchor) {
+        if (capture) |*c| {
+            if (c.layers != self.e.g.deltas() or cache.len != c.end) return error.IncompleteCheckpoint;
+            const hook = stream.reuse.hook.?;
+            hook.at(hook.ptr, stream, @intCast(c.at));
         }
     }
     const ready = if (traced) attribution.begin(.cache_publish, false) else null;
@@ -517,7 +571,13 @@ fn chunkMode(comptime traced: bool, self: anytype, stream: *lanes.Stream, f: *Fi
             const publication = if (traced) attribution.begin(.cache_publish, true) else null;
             defer if (traced) attribution.end(publication);
             errdefer if (traced) attribution.failed(publication);
-            self.prefix.?.keep(cache, if (stream.key.len != 0) stream.key else ids, stream.cache_salt, forward_end) catch |err| {
+            const key = if (stream.key.len != 0) stream.key else ids;
+            const p = self.prefix.?;
+            const keep_res = if (comptime @hasDecl(PrefixType(@TypeOf(p)), "keepImages"))
+                p.keepImages(cache, key, stream.cache_salt, stream.images, forward_end)
+            else
+                p.keep(cache, key, stream.cache_salt, forward_end);
+            keep_res catch |err| {
                 if (err == error.QwenLaneTable) return err; // its table maps pages it may not hold
                 std.log.warn("qwen3_5: prompt pages not kept: {s}", .{@errorName(err)});
             };

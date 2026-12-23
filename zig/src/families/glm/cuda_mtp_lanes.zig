@@ -14,16 +14,21 @@ pub const DraftPart = struct {
     chances: ?[]f64 = null,
 };
 
+fn wantChances(self: anytype, s: *const lanes.Stream) bool {
+    return self.mtp_confidence != null and !(self.copy_confidence and s.sampling != null);
+}
+
 /// Lanes MTP dispatch: one-stream rounds keep `Leader.draft`; shared rounds batch into one `Leader.draftShared` step.
 pub fn draftLanes(self: anytype, requests: []const lanes.backend.DraftRequest) !void {
-    if (!self.x.e.mtp) return error.NoDraftHead;
+    const head = if (@hasField(@TypeOf(self.x.e.*), "has_drafter")) self.x.e.mtpHead() else self.x.e.mtp;
+    if (!head) return error.NoDraftHead;
     if (requests.len <= 1 or self.alone) {
         for (requests) |r| {
             const l = try self.bind(r.stream, if (r.rows) |rows| rows.len else null);
             if (r.position != self.x.e.pos() + 1) return error.PositionMismatch;
             if (r.lanes != null) return error.TreesNotBuilt;
             const depth = @min(r.depth, engine.max_drafts);
-            const chances: ?[]f64 = if (self.mtp_confidence != null) l.chances[0..depth] else null;
+            const chances: ?[]f64 = if (wantChances(self, r.stream)) l.chances[0..depth] else null;
             if (r.rows) |rows| {
                 for (rows, 0..) |row, i| if (row != i) return error.TreesNotBuilt;
                 try self.x.draft(false, r.follow[0..rows.len], depth, &l.held, chances);
@@ -76,7 +81,7 @@ pub fn draftLanes(self: anytype, requests: []const lanes.backend.DraftRequest) !
             .follow = follow_ids,
             .depth = depth,
             .out = l.held[0..depth],
-            .chances = if (self.mtp_confidence != null) l.chances[0..depth] else null,
+            .chances = if (wantChances(self, r.stream)) l.chances[0..depth] else null,
         };
         held[k] = l;
     }

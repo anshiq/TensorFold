@@ -7,6 +7,166 @@ pub const gram = 32;
 pub const min_period = 9;
 /// The repeat that fires: a whole period, and at least this many tokens, each equal to the one a period before.
 pub const min_repeat = 1024;
+pub const loop_max_period: usize = 8;
+pub const loop_min_run: usize = 256;
+pub const loop_warm_in: usize = 64;
+/// Answer-phase loop thresholds: avoid normal code boilerplate while terminating runaway repetition cycles cleanly.
+pub const answer_short_min_run: usize = 512;
+pub const answer_warm_in: usize = 64;
+pub const answer_long_min_repeat: usize = 1024;
+
+fn strictThinkLoop() bool {
+    return @import("sys").environment.read(bool, "TF_LOOP_GUARD_STRICT", false) catch false;
+}
+/// Return the shortest exact cycle at the end of a combined token prefix with configurable run/warm-in thresholds.
+fn shortCycleWith(head: []const u32, tail: []const u32, n: usize, min_run: usize, warm_in: usize) ?u32 {
+    if (n < min_run + 1) return null;
+    for (1..loop_max_period + 1) |period| {
+        if (n < min_run + period) break;
+        if (n - min_run - period < warm_in) break;
+        var matches = true;
+        for (1..min_run + 1) |k| {
+            const right = n - k;
+            const left = right - period;
+            const right_token = if (right < head.len) head[right] else tail[right - head.len];
+            const left_token = if (left < head.len) head[left] else tail[left - head.len];
+            if (right_token != left_token) {
+                matches = false;
+                break;
+            }
+        }
+        if (matches) return @intCast(period);
+    }
+    return null;
+}
+
+/// Strict thinking-phase cycle detector (TF_LOOP_GUARD_STRICT=1) for periods 1..32.
+pub fn strictThinkShortCycle(head: []const u32, tail: []const u32, n: usize) ?u32 {
+    const min_warm: usize = 32;
+    if (n < min_warm + 25) return null;
+    for (1..33) |period| {
+        const need: usize = if (period <= 12) @max(@as(usize, 24), 3 * period) else @max(@as(usize, 36), 2 * period);
+        if (n < need + period) continue;
+        if (n - need - period < min_warm) continue;
+        var matches = true;
+        for (1..need + 1) |k| {
+            const right = n - k;
+            const left = right - period;
+            const right_token = if (right < head.len) head[right] else tail[right - head.len];
+            const left_token = if (left < head.len) head[left] else tail[left - head.len];
+            if (right_token != left_token) {
+                matches = false;
+                break;
+            }
+        }
+        if (matches) return @intCast(period);
+    }
+    return null;
+}
+
+/// Strict answer-phase short-cycle detector (TF_LOOP_GUARD_STRICT=1) for periods 1..16.
+pub fn strictAnswerShortCycle(head: []const u32, tail: []const u32, n: usize) ?u32 {
+    const min_warm: usize = 32;
+    if (n < min_warm + 65) return null;
+    for (1..17) |period| {
+        const need: usize = @max(@as(usize, 64), 6 * period);
+        if (n < need + period) continue;
+        if (n - need - period < min_warm) continue;
+        var matches = true;
+        for (1..need + 1) |k| {
+            const right = n - k;
+            const left = right - period;
+            const right_token = if (right < head.len) head[right] else tail[right - head.len];
+            const left_token = if (left < head.len) head[left] else tail[left - head.len];
+            if (right_token != left_token) {
+                matches = false;
+                break;
+            }
+        }
+        if (matches) return @intCast(period);
+    }
+    return null;
+}
+
+/// Return the shortest exact cycle at the end of a combined token prefix (thinking phase).
+pub fn shortCycleAt(head: []const u32, tail: []const u32, n: usize) ?u32 {
+    if (strictThinkLoop()) return strictThinkShortCycle(head, tail, n);
+    return shortCycleWith(head, tail, n, loop_min_run, loop_warm_in);
+}
+
+/// Return the shortest exact cycle at the end of an answer-phase token prefix.
+pub fn answerShortCycleAt(head: []const u32, tail: []const u32, n: usize) ?u32 {
+    if (strictThinkLoop()) return strictAnswerShortCycle(head, tail, n);
+    return shortCycleWith(head, tail, n, answer_short_min_run, answer_warm_in);
+}
+
+/// Return the first token index in a candidate batch that would fire the thinking or answer loop guard.
+pub fn loopCut(s: anytype, tokens: []const u32) ?usize {
+    if (!s.loop_guard) return null;
+    const emitted = s.emitted();
+    var think_open = s.think_open;
+    var answer_from = s.answer_from;
+    for (tokens, 0..) |token, i| {
+        const em_len = emitted.len + i + 1;
+        if (@as(i64, token) == s.think_end) {
+            think_open = false;
+            if (answer_from == null) answer_from = em_len;
+            continue;
+        }
+        if (think_open) {
+            if (s.think_end >= 0 and s.loop_period == null) {
+                if (shortCycleAt(emitted, tokens, em_len) != null or s.long_loop.cycleAt(emitted, tokens, em_len) != null) return i;
+            }
+        } else if (s.answer_loop_period == null and s.force.items.len == 0) {
+            const ans_start: usize = answer_from orelse 0;
+            if (em_len > ans_start) {
+                const ans_n = em_len - ans_start;
+                const ans_head = if (emitted.len >= ans_start) emitted[ans_start..] else &.{};
+                const tail_off = if (ans_start > emitted.len) ans_start - emitted.len else 0;
+                const ans_tail = tokens[tail_off..];
+                const long_hit = if (ans_start <= emitted.len) s.answer_long_loop.cycleAtMin(ans_head, ans_tail, ans_n, answer_long_min_repeat) else null;
+                if (answerShortCycleAt(ans_head, ans_tail, ans_n) != null or long_hit != null) return i;
+            }
+        }
+    }
+    return null;
+}
+
+/// Reserve force and loop indices for `tokens` before publishing, preserving commit atomicity.
+pub fn reserveBatch(s: anytype, gpa: Allocator, tokens: []const u32) !void {
+    if (!s.loop_guard) return;
+    var sim_think = s.think_open;
+    var sim_ans_from = s.answer_from;
+    var max_think_len: usize = 0;
+    var max_ans_len: usize = 0;
+    for (tokens, 0..) |t, i| {
+        const em_len = s.emitted().len + i + 1;
+        if (@as(i64, t) == s.think_end) {
+            sim_think = false;
+            if (sim_ans_from == null) sim_ans_from = em_len;
+            continue;
+        }
+        if (sim_think) {
+            if (s.think_end >= 0 and s.loop_period == null) max_think_len = em_len;
+        } else if (s.answer_loop_period == null and s.force.items.len == 0) {
+            const ans_start = sim_ans_from orelse 0;
+            if (em_len > ans_start) max_ans_len = @max(max_ans_len, em_len - ans_start);
+        }
+    }
+    if (s.think_open) try s.force.ensureTotalCapacity(gpa, s.think_close.len);
+    if (max_think_len > 0) try s.long_loop.reserve(gpa, max_think_len);
+    if (max_ans_len > 0) try s.answer_long_loop.reserve(gpa, max_ans_len);
+}
+
+/// Return the detected period at the end of committed thinking tokens, or null.
+pub fn detectLoop(emitted: []const u32) ?u32 {
+    return shortCycleAt(emitted, &.{}, emitted.len);
+}
+
+/// Return the detected period at the end of committed answer-phase tokens, or null.
+pub fn detectAnswerLoop(answer_emitted: []const u32) ?u32 {
+    return answerShortCycleAt(answer_emitted, &.{}, answer_emitted.len);
+}
 
 /// Each indexed run's end (an emitted() position) chained to the previous end with the same hash.
 pub const Index = struct {
@@ -17,6 +177,12 @@ pub const Index = struct {
     pub fn deinit(x: *Index, gpa: Allocator) void {
         x.last.deinit(gpa);
         x.prev.deinit(gpa);
+    }
+
+    pub fn reset(x: *Index) void {
+        x.last.clearRetainingCapacity();
+        x.prev.clearRetainingCapacity();
+        x.upto = 0;
     }
 
     /// Reserve every possible new run before publishing tokens or changing the index's logical state.
@@ -47,12 +213,17 @@ pub const Index = struct {
 
     /// The period back to the run's latest end `min_period`+ back, if max(period, min_repeat) tokens repeat it.
     pub fn cycleAt(x: *const Index, head: []const u32, tail: []const u32, n: usize) ?u32 {
+        return x.cycleAtMin(head, tail, n, if (strictThinkLoop()) 36 else min_repeat);
+    }
+
+    /// Same as cycleAt with an explicit minimum repeated-token threshold `min_rep`.
+    pub fn cycleAtMin(x: *const Index, head: []const u32, tail: []const u32, n: usize, min_rep: usize) ?u32 {
         if (n < gram + min_period) return null;
         var q: u32 = x.last.get(hash(head, tail, n)) orelse return null;
         while (q > 0 and q + min_period > n) q = x.prev.items[q - 1];
         if (q == 0) return null;
         const p = n - q;
-        const need = @max(p, min_repeat);
+        const need = @max(p, min_rep);
         if (n < need + p) return null;
         for (1..need + 1) |k| if (at(head, tail, n - k) != at(head, tail, n - k - p)) return null;
         return @intCast(p);
@@ -112,4 +283,72 @@ test "no long cycle in text that does not repeat, or that repeats less than the 
     try std.testing.expectEqual(@as(?usize, null), try fireAt(gpa, 20000, 1, 20000, 1));
     // a 3,000-token passage written twice but cut 1 token short of its second copy
     try std.testing.expectEqual(@as(?usize, null), try fireAt(gpa, 100, 3000, 100 + 2 * 3000 - 1, 6));
+}
+
+test "TF_LOOP_GUARD_STRICT env parsing and strict think/answer cycle detectors" {
+    const gpa = std.testing.allocator;
+    const env = @import("sys").environment;
+    try std.testing.expect(try env.value(bool, "TF_LOOP_GUARD_STRICT", "1", false));
+    try std.testing.expect(try env.value(bool, "TF_LOOP_GUARD_STRICT", "true", false));
+    try std.testing.expect(try env.value(bool, "TF_LOOP_GUARD_STRICT", "on", false));
+    try std.testing.expect(!try env.value(bool, "TF_LOOP_GUARD_STRICT", "", false));
+    try std.testing.expect(!try env.value(bool, "TF_LOOP_GUARD_STRICT", "0", false));
+    try std.testing.expect(!try env.value(bool, "TF_LOOP_GUARD_STRICT", "false", false));
+    try std.testing.expect(!try env.value(bool, "TF_LOOP_GUARD_STRICT", "off", false));
+
+    // 1. Strict think short cycle: period=10 needs max(24, 3*10)=30 repeated tokens after 32 warm-in.
+    {
+        var buf: std.ArrayList(u32) = .empty;
+        defer buf.deinit(gpa);
+        for (0..32) |i| try buf.append(gpa, @intCast(5000 + i));
+        for (0..40) |i| try buf.append(gpa, @intCast(100 + (i % 10)));
+        // 32 warm + 10 base + 29 repeated = 71 -> not yet; 72 -> fires period 10.
+        try std.testing.expectEqual(@as(?u32, null), strictThinkShortCycle(buf.items[0..60], buf.items[60..], 71));
+        try std.testing.expectEqual(@as(?u32, 10), strictThinkShortCycle(buf.items[0..60], buf.items[60..], 72));
+    }
+
+    // 2. Strict think short cycle: period=20 (>12) needs max(36, 2*20)=40 repeated tokens after 32 warm-in.
+    {
+        var buf: std.ArrayList(u32) = .empty;
+        defer buf.deinit(gpa);
+        for (0..32) |i| try buf.append(gpa, @intCast(6000 + i));
+        for (0..60) |i| try buf.append(gpa, @intCast(200 + (i % 20)));
+        try std.testing.expectEqual(@as(?u32, null), strictThinkShortCycle(buf.items, &.{}, 32 + 20 + 39));
+        try std.testing.expectEqual(@as(?u32, 20), strictThinkShortCycle(buf.items, &.{}, 32 + 20 + 40));
+    }
+
+    // 3. Strict answer short cycle catches runaway tag loops while sparing short HTML/code.
+    {
+        var buf: std.ArrayList(u32) = .empty;
+        defer buf.deinit(gpa);
+        for (0..32) |i| try buf.append(gpa, @intCast(7000 + i));
+        for (0..80) |i| try buf.append(gpa, @intCast(300 + (i % 3)));
+        // 32 warm + 3 base + 63 repeated = 98 -> spared; 99 (64 repeated) -> caught as period 3.
+        try std.testing.expectEqual(@as(?u32, null), strictAnswerShortCycle(buf.items[0..70], buf.items[70..], 98));
+        try std.testing.expectEqual(@as(?u32, 3), strictAnswerShortCycle(buf.items[0..70], buf.items[70..], 99));
+    }
+
+    // 4. Strict answer short cycle: period=12 needs max(64, 6*12)=72 repeated tokens.
+    {
+        var buf: std.ArrayList(u32) = .empty;
+        defer buf.deinit(gpa);
+        for (0..32) |i| try buf.append(gpa, @intCast(8000 + i));
+        for (0..90) |i| try buf.append(gpa, @intCast(400 + (i % 12)));
+        try std.testing.expectEqual(@as(?u32, null), strictAnswerShortCycle(buf.items, &.{}, 32 + 12 + 71));
+        try std.testing.expectEqual(@as(?u32, 12), strictAnswerShortCycle(buf.items, &.{}, 32 + 12 + 72));
+    }
+
+    // 5. Strict long-cycle min_repeat=36 fires much earlier than default 1024.
+    {
+        var buf: std.ArrayList(u32) = .empty;
+        defer buf.deinit(gpa);
+        for (0..50) |i| try buf.append(gpa, @intCast(9000 + i));
+        for (0..90) |i| try buf.append(gpa, @intCast(1000 + (i % 40)));
+        var idx: Index = .{};
+        defer idx.deinit(gpa);
+        try idx.add(gpa, buf.items[0 .. 50 + 40]);
+        // At 50 + 40 + 40 = 130 (max(p=40, min_rep=36) = 40 repeated tokens): fires!
+        try std.testing.expectEqual(@as(?u32, 40), idx.cycleAtMin(buf.items[0..90], buf.items[90..], 130, 36));
+        try std.testing.expectEqual(@as(?u32, null), idx.cycleAtMin(buf.items[0..90], buf.items[90..], 130, min_repeat));
+    }
 }

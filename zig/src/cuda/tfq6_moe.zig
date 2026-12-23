@@ -32,6 +32,8 @@ pub const MoeLayer = struct {
     total_experts: u32 = 0,
     has_gate: bool = true,
     prefers_a8: bool = false,
+    solo: bool = false, // A16: every row on the one-row kernels, one launch (each row's bytes its own one-row call's)
+    split_gu: bool = false, // solo: gate and up in their own blocks at any row count, to fill the SMs (same sums)
 };
 
 /// Owning GPU allocation for one TFQ routed MoE layer (full or rank-sliced for EP-in-TP).
@@ -314,7 +316,10 @@ pub fn uploadMoePathSlice(
     count: u32,
 ) !OwnedMoeLayer {
     var f = try std.Io.Dir.cwd().openFile(io, path, .{});
-    defer f.close(io);
+    defer {
+        @import("file_cache.zig").drop(f);
+        f.close(io);
+    }
     const len: usize = std.math.cast(usize, (try f.stat(io)).size) orelse return error.InvalidTfq6Shard;
     var map = try std.Io.File.MemoryMap.create(io, f, .{ .len = len, .protection = .{ .read = true, .write = false }, .populate = false });
     defer map.destroy(io);
@@ -352,6 +357,118 @@ pub fn uploadMoePathSlice(
         .su_sv = d_susv,
         .metas = d_metas,
         .bytes = bytes,
+    };
+}
+
+/// Fast full-shard upload for world==1 (validates full shard integrity, skips compaction copy).
+fn uploadPinned(d: *const Driver, pin: []align(16) u8, bytes: []const u8) !DeviceBuffer {
+    if (bytes.len > 0 and pin.len == 0) return error.InvalidTfq6Shard;
+    var b = try DeviceBuffer.alloc(d, bytes.len);
+    errdefer b.free();
+    if (bytes.len == 0) return b;
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const n = @min(bytes.len - off, pin.len);
+        @memcpy(pin[0..n], bytes[off..][0..n]);
+        try d.check(d.api.cuMemcpyHtoDAsync_v2(b.ptr + off, pin.ptr, n, null), "cuMemcpyHtoDAsync");
+        try d.check(d.api.cuStreamSynchronize(null), "cuStreamSynchronize");
+        off += n;
+    }
+    return b;
+}
+
+pub fn uploadMoeBytesFullFast(
+    gpa: std.mem.Allocator,
+    d: *const Driver,
+    pin: []align(16) u8,
+    path: []const u8,
+    bytes: []const u8,
+    total_experts: u32,
+    dims: u32,
+    inter: u32,
+) !OwnedMoeLayer {
+    if (total_experts == 0 or dims == 0 or inter == 0 or (dims % 128) != 0 or (inter % 128) != 0) return error.InvalidTfq6Geometry;
+    const parsed = try tfq6.validateTfp6Shard(bytes);
+    const metas = parsed.metas;
+    const has_gate = try shardHasGate(parsed, total_experts);
+    const a8 = try @import("tfq6_flags.zig").uniformMoe(path, metas);
+    try @import("tfq6_flags.zig").validateMoeBackend(path, metas, a8, has_gate, total_experts);
+
+    const out_metas = try gpa.alloc(tfq6.ExpertMeta, total_experts);
+    defer gpa.free(out_metas);
+    var nbuf: [32]u8 = undefined;
+    const stride: usize = if (has_gate) 3 else 2;
+    const fast_order = metas.len == @as(usize, total_experts) * stride;
+    for (0..total_experts) |ei| {
+        const e: u32 = @intCast(ei);
+        var mg: ?Projection = null;
+        var mu: ?Projection = null;
+        var md: ?Projection = null;
+        if (fast_order and has_gate) {
+            const c0 = &metas[ei * 3 + 0];
+            const c1 = &metas[ei * 3 + 1];
+            const c2 = &metas[ei * 3 + 2];
+            const ng = std.fmt.bufPrint(&nbuf, "e{d:0>3}.gate", .{e}) catch return error.InvalidTfq6Shard;
+            if (std.mem.eql(u8, c0.nameSlice(), ng)) mg = c0;
+            const nu = std.fmt.bufPrint(&nbuf, "e{d:0>3}.up", .{e}) catch return error.InvalidTfq6Shard;
+            if (std.mem.eql(u8, c1.nameSlice(), nu)) mu = c1;
+            const nd = std.fmt.bufPrint(&nbuf, "e{d:0>3}.down", .{e}) catch return error.InvalidTfq6Shard;
+            if (std.mem.eql(u8, c2.nameSlice(), nd)) md = c2;
+        }
+        if (has_gate and mg == null) {
+            mg = parsed.find(std.fmt.bufPrint(&nbuf, "e{d:0>3}.gate", .{e}) catch return error.InvalidTfq6Shard) orelse return error.InvalidTfq6Shard;
+        }
+        if (mu == null) {
+            mu = parsed.find(std.fmt.bufPrint(&nbuf, "e{d:0>3}.up", .{e}) catch return error.InvalidTfq6Shard) orelse return error.InvalidTfq6Shard;
+        }
+        if (md == null) {
+            md = parsed.find(std.fmt.bufPrint(&nbuf, "e{d:0>3}.down", .{e}) catch return error.InvalidTfq6Shard) orelse return error.InvalidTfq6Shard;
+        }
+        const m_u = mu.?;
+        const m_d = md.?;
+        if (m_u.isMixed() or m_d.isMixed() or m_u.r != inter or m_u.c != dims or m_d.r != dims or m_d.c != inter or padded(m_u) or padded(m_d)) {
+            return error.InvalidTfq6Geometry;
+        }
+        if (mg) |m_g| {
+            if (m_g.isMixed() or m_g.r != inter or m_g.c != dims or padded(m_g)) return error.InvalidTfq6Geometry;
+            if (!tfq6.validRateX2(m_g.rate_x2)) return error.InvalidTfq6Shard;
+        }
+        if (!tfq6.validRateX2(m_u.rate_x2) or !tfq6.validRateX2(m_d.rate_x2)) return error.InvalidTfq6Shard;
+        out_metas[ei] = expertMeta(mg, m_u, m_d);
+    }
+
+    const words_raw = std.mem.sliceAsBytes(parsed.weights);
+    const scales_raw = std.mem.sliceAsBytes(parsed.scales);
+    const susv_raw = std.mem.sliceAsBytes(parsed.su_sv);
+
+    var d_w = try uploadPinned(d, pin, words_raw);
+    errdefer d_w.free();
+    var d_sc = try uploadPinned(d, pin, scales_raw);
+    errdefer d_sc.free();
+    var d_susv: ?DeviceBuffer = if (susv_raw.len > 0) try uploadPinned(d, pin, susv_raw) else null;
+    errdefer if (d_susv) |*b| b.free();
+    var d_metas = try uploadPinned(d, pin, std.mem.sliceAsBytes(out_metas));
+    errdefer d_metas.free();
+    const total_b = d_w.len + d_sc.len + (if (d_susv) |b| b.len else 0) + d_metas.len;
+    return .{
+        .layer = .{
+            .words = d_w.ptr,
+            .scales = d_sc.ptr,
+            .su_sv = if (d_susv) |b| b.ptr else 0,
+            .metas = d_metas.ptr,
+            .dims = dims,
+            .inter = inter,
+            .experts = total_experts,
+            .first_expert = 0,
+            .total_experts = total_experts,
+            .has_gate = has_gate,
+            .prefers_a8 = a8,
+        },
+        .words = d_w,
+        .scales = d_sc,
+        .su_sv = d_susv,
+        .metas = d_metas,
+        .bytes = total_b,
     };
 }
 
@@ -402,8 +519,19 @@ pub const launchOwnPicks = @import("tfq6_moe_launch.zig").launchOwnPicks;
 
 pub const launchBucketTokens = @import("tfq6_moe_launch.zig").launchBucketTokens;
 
+pub const launchPrepXA8Pf = @import("tfq6_moe_launch.zig").launchPrepXA8Pf;
+
+pub const launchA8Xq = @import("tfq6_moe_xq.zig").launchA8Xq;
+
+pub const xqRegions = @import("tfq6_moe_xq.zig").xqRegions;
+
+pub const xq_max_width = @import("tfq6_moe_xq.zig").xq_max_width;
+
+pub const planMoeDispatch = @import("tfq6_moe_plan.zig").planMoeDispatch;
+
 /// Launches 3-projection TFQ SwiGLU MoE (`solo M=1`, `mid-M TILE_BM=8`, `prefill TILE_BM=16`, or `A8 mma.sync.s8`).
 pub const launchMoe = @import("tfq6_moe_launch.zig").launchMoe;
+pub const ActivationWorkspace = @import("tfq6_moe_launch.zig").ActivationWorkspace;
 
 /// Launches 2-projection Ergo TFQ MoE (`up_relu2` -> `down` -> per-expert RMSNorm + FP32 weighted top-k sum).
 pub const launchMoeErgo = @import("tfq6_moe_launch.zig").launchMoeErgo;

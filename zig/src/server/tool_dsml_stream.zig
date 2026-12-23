@@ -30,6 +30,7 @@ pub const Dsml = struct {
     output_start: usize = 0, // deltas belonging to earlier blocks stay if this one is invalid
     index_start: i64 = -1,
     streamed_start: bool = false,
+    skipped_orphan: bool = false,
 };
 
 /// The reply's ``text`` so far: the deltas the open DSML block adds, and what the Streamer should do next.
@@ -95,6 +96,7 @@ fn name(s: anytype, text: []const u8, out: *std.ArrayList(Value)) Allocator.Erro
     try s.begin(d.name, out);
     d.sent += 1;
     d.at = at + 2;
+    d.skipped_orphan = false;
     d.stage = .params;
     return .more;
 }
@@ -112,12 +114,22 @@ fn params(s: anytype, text: []const u8, out: *std.ArrayList(Value)) Allocator.Er
         return .more;
     }
     if (close == .whole) {
+        if (d.skipped_orphan and !s.args_open) return .invalid;
         try send(s, out, if (s.args_open) "}" else "{}");
         d.at = i + d.sp.invoke_close.len;
         d.stage = .invokes;
         return .more;
     }
-    return if (param == .part or close == .part) .wait else .rejected;
+    if (param == .part or close == .part) return .wait;
+    switch (tool_dsml.abortedParamEnd(text, i, d.sp)) {
+        .skip => |next| {
+            d.skipped_orphan = true;
+            d.at = next;
+            return .more;
+        },
+        .wait => return .wait,
+        .no => return .rejected,
+    }
 }
 
 /// A parameter's key: the bytes to the first quote, then its ``string`` flag; its JSON key goes out.
@@ -157,7 +169,9 @@ fn value(s: anytype, text: []const u8, out: *std.ArrayList(Value)) Allocator.Err
     // the invoke or the block closing before the parameter does: tool_dsml rejects it
     if (has(text, from, from, before, d.sp.invoke_close) or has(text, from, from, before, d.sp.close)) return .rejected;
     const e = end orelse {
-        try sendValue(s, text, text.len - closerTail(text[@min(d.from, text.len)..], d.sp), out);
+        const raw_end = text.len - closerTail(text[@min(d.from, text.len)..], d.sp);
+        const safe_end = if (d.typed or raw_end <= d.value_sent) raw_end else d.value_sent + @import("tool_stream_utf8.zig").completePrefix(text[d.value_sent..raw_end]);
+        try sendValue(s, text, safe_end, out);
         d.at = text.len;
         return .wait;
     };
@@ -229,4 +243,8 @@ fn closerTail(written: []const u8, sp: *const tool_dsml.Spelling) usize {
     var tail: usize = 0;
     for ([_][]const u8{ sp.param_close, sp.invoke_close, sp.close }) |tag| tail = @max(tail, reply_text.partialTag(written, tag));
     return tail;
+}
+
+test {
+    _ = @import("tool_stream_utf8_test.zig");
 }

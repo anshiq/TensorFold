@@ -10,6 +10,7 @@ pub const Result = struct {
     rewind_len: usize = 0,
     user_end: usize = 0,
     message_starts: []const u32 = &.{},
+    reasoning_open_at: u32 = 0,
 };
 
 /// Retained bytes across every entry; a result larger than a quarter of it is never kept.
@@ -24,6 +25,7 @@ const Entry = struct {
     history_len: usize,
     rewind_len: usize,
     user_end: usize,
+    reasoning_open_at: u32 = 0,
     used: u64,
 
     fn bytes(e: Entry) usize {
@@ -83,7 +85,7 @@ pub const Memo = struct {
         const ids = try gpa.dupe(u32, r.ids);
         errdefer gpa.free(ids);
         const starts = try gpa.dupe(u32, r.message_starts);
-        return .{ .hash = hash, .key = k, .ids = ids, .starts = starts, .history_len = r.history_len, .rewind_len = r.rewind_len, .user_end = r.user_end, .used = 0 };
+        return .{ .hash = hash, .key = k, .ids = ids, .starts = starts, .history_len = r.history_len, .rewind_len = r.rewind_len, .user_end = r.user_end, .reasoning_open_at = r.reasoning_open_at, .used = 0 };
     }
 
     fn free(gpa: Allocator, e: Entry) void {
@@ -105,7 +107,7 @@ pub const Memo = struct {
             const ids = try a.dupe(u32, e.ids);
             errdefer a.free(ids);
             const starts = try a.dupe(u32, e.starts);
-            return .{ .ids = ids, .history_len = e.history_len, .rewind_len = e.rewind_len, .user_end = e.user_end, .message_starts = starts };
+            return .{ .ids = ids, .history_len = e.history_len, .rewind_len = e.rewind_len, .user_end = e.user_end, .message_starts = starts, .reasoning_open_at = e.reasoning_open_at };
         }
         return null;
     }
@@ -140,6 +142,99 @@ pub const Memo = struct {
         m.entries.appendAssumeCapacity(kept);
         m.held += size;
         m.stores += 1;
+    }
+
+    const snap_magic: [4]u8 = .{ 'T', 'F', 'P', 'M' };
+
+    /// Serializes all kept prompt entries into a caller-owned buffer under the memo mutex.
+    pub fn exportSnapshot(m: *Memo, io: std.Io, a: Allocator) Allocator.Error![]u8 {
+        if (!m.enabled) return a.alloc(u8, 0);
+        m.mutex.lockUncancelable(io);
+        defer m.mutex.unlock(io);
+        if (m.entries.items.len == 0) return a.alloc(u8, 0);
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        try out.appendSlice(a, &snap_magic);
+        var n_buf: [4]u8 = undefined;
+        std.mem.writeInt(u32, &n_buf, @intCast(m.entries.items.len), .little);
+        try out.appendSlice(a, &n_buf);
+        for (m.entries.items) |e| {
+            var hdr: [36]u8 = undefined;
+            std.mem.writeInt(u32, hdr[0..4], @intCast(e.key.len), .little);
+            std.mem.writeInt(u32, hdr[4..8], @intCast(e.ids.len), .little);
+            std.mem.writeInt(u32, hdr[8..12], @intCast(e.starts.len), .little);
+            std.mem.writeInt(u64, hdr[12..20], @intCast(e.history_len), .little);
+            std.mem.writeInt(u64, hdr[20..28], @intCast(e.rewind_len), .little);
+            std.mem.writeInt(u64, hdr[28..36], @intCast(e.user_end), .little);
+            try out.appendSlice(a, &hdr);
+            try out.appendSlice(a, e.key);
+            for (e.ids) |tok| {
+                std.mem.writeInt(u32, &n_buf, tok, .little);
+                try out.appendSlice(a, &n_buf);
+            }
+            for (e.starts) |st| {
+                std.mem.writeInt(u32, &n_buf, st, .little);
+                try out.appendSlice(a, &n_buf);
+            }
+        }
+        return out.toOwnedSlice(a);
+    }
+
+    /// Restores entries from a verified snapshot buffer, returning how many entries were imported.
+    pub fn importSnapshot(m: *Memo, io: std.Io, data: []const u8) Allocator.Error!usize {
+        if (!m.enabled or data.len < 8 or !std.mem.eql(u8, data[0..4], &snap_magic)) return 0;
+        const count = std.mem.readInt(u32, data[4..8], .little);
+        var pos: usize = 8;
+        var imported: usize = 0;
+        var ids_buf: std.ArrayList(u32) = .empty;
+        defer ids_buf.deinit(m.gpa);
+        var starts_buf: std.ArrayList(u32) = .empty;
+        defer starts_buf.deinit(m.gpa);
+        for (0..count) |_| {
+            if (pos + 36 > data.len) break;
+            const klen: usize = std.mem.readInt(u32, data[pos..][0..4], .little);
+            const ilen: usize = std.mem.readInt(u32, data[pos + 4 ..][0..4], .little);
+            const slen: usize = std.mem.readInt(u32, data[pos + 8 ..][0..4], .little);
+            const history_len: usize = @intCast(std.mem.readInt(u64, data[pos + 12 ..][0..8], .little));
+            const rewind_len: usize = @intCast(std.mem.readInt(u64, data[pos + 20 ..][0..8], .little));
+            const user_end: usize = @intCast(std.mem.readInt(u64, data[pos + 28 ..][0..8], .little));
+            pos += 36;
+            const payload = std.math.add(usize, klen, std.math.mul(usize, ilen + slen, 4) catch break) catch break;
+            if (pos + payload > data.len) break;
+            const key = data[pos .. pos + klen];
+            pos += klen;
+            ids_buf.clearRetainingCapacity();
+            try ids_buf.ensureTotalCapacity(m.gpa, ilen);
+            for (0..ilen) |_| {
+                ids_buf.appendAssumeCapacity(std.mem.readInt(u32, data[pos..][0..4], .little));
+                pos += 4;
+            }
+            starts_buf.clearRetainingCapacity();
+            try starts_buf.ensureTotalCapacity(m.gpa, slen);
+            for (0..slen) |_| {
+                starts_buf.appendAssumeCapacity(std.mem.readInt(u32, data[pos..][0..4], .little));
+                pos += 4;
+            }
+            m.put(io, key, .{
+                .ids = ids_buf.items,
+                .history_len = history_len,
+                .rewind_len = rewind_len,
+                .user_end = user_end,
+                .message_starts = starts_buf.items,
+            });
+            imported += 1;
+        }
+        return imported;
+    }
+
+    /// Drops all kept prompt entries under the memo mutex to reclaim host RAM while parked.
+    pub fn clear(m: *Memo, io: std.Io) void {
+        if (!m.enabled) return;
+        m.mutex.lockUncancelable(io);
+        defer m.mutex.unlock(io);
+        for (m.entries.items) |e| free(m.gpa, e);
+        m.entries.clearRetainingCapacity();
+        m.held = 0;
     }
 };
 

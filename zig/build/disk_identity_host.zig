@@ -33,6 +33,12 @@ pub fn metal(b: *std.Build, metal_module: *std.Build.Module, engine: *std.Build.
     witnessed.has_side_effects = true;
     if (b.top_level_steps.get("test")) |all| all.step.dependOn(&witnessed.step);
     b.step("test-execution-witness-metal-host", "The witness's Metal path: every weight byte, kernel sources, this Mac's facts, reloads").dependOn(&witnessed.step);
+    qwen27Witness(b, metal_module, engine, api);
+}
+
+/// Host tests for the Qwen3.8-27B-class execution witness on any host OS without devices.
+pub fn qwen27Witness(b: *std.Build, metal_module: *std.Build.Module, engine: *std.Build.Module, api: *std.Build.Module) void {
+    if (b.top_level_steps.get("test-execution-witness-qwen27-host") != null) return;
     const qwen27 = b.createModule(.{ .root_source_file = b.path("zig/src/native/qwen27_witness.zig"), .target = b.graph.host, .link_libc = true, .imports = &.{ .{ .name = "metal", .module = metal_module }, .{ .name = "tensorfold", .module = engine }, .{ .name = "core", .module = engine }, .{ .name = "engine_api", .module = api } } });
     const qwen27_witnessed = b.addRunArtifact(b.addTest(.{ .root_module = qwen27, .filters = &.{"execution witness"} }));
     qwen27_witnessed.has_side_effects = true;
@@ -44,7 +50,7 @@ fn ageHost(b: *std.Build, api: *std.Build.Module, engine: *std.Build.Module, met
     if (b.top_level_steps.get("test-spill-age-metal-host") != null) return;
     const age = b.createModule(.{ .root_source_file = b.path("zig/spill_age_metal_host.zig"), .target = b.graph.host, .link_libc = true, .imports = &.{ .{ .name = "tensorfold", .module = engine }, .{ .name = "engine_api", .module = api } } });
     if (metal_module) |m| age.addImport("metal", m);
-    const run = b.addRunArtifact(b.addTest(.{ .root_module = age, .filters = &.{"spill age Metal:"} }));
+    const run = b.addRunArtifact(b.addTest(.{ .root_module = age, .filters = &.{ "spill age Metal:", "kept disk:" } }));
     b.step("test-spill-age-metal-host", "Actual retention settings through three Metal family adapters without devices").dependOn(&run.step);
     if (b.top_level_steps.get("test")) |all| all.step.dependOn(&run.step);
 }

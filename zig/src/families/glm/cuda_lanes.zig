@@ -6,6 +6,7 @@ const follow = @import("cuda_follow.zig");
 const fw = @import("cuda_forward.zig");
 const dflash = @import("dflash.zig");
 const sampler = @import("cuda_sampler.zig");
+const chance = @import("cuda_mtp_chance.zig");
 const prompt_lp = @import("cuda_prompt_logprobs.zig");
 const share_mod = @import("cuda_share.zig");
 const cuda = @import("cuda");
@@ -18,6 +19,7 @@ pub const max_rows = fw.window_rows;
 const max_held = dflash.BLOCK - 1; // a DFlash2 block's drafts (the MTP head's chains stop at max_drafts)
 const copy_policy = @import("cuda_copy_policy.zig");
 const facts_mod = @import("cuda_lanes_facts.zig");
+const prefill_stop = @import("cuda_prefill_stop.zig");
 /// A refused request's words: the server answers with these rather than failing its pass on a rank.
 pub const over_capacity_why = "this request's prompt, reply and verify window do not fit the engine's context window: lower the prompt or max_tokens";
 pub const over_table_why = "this request's keys and values exceed the engine's KV page table or pool: lower the prompt or max_tokens";
@@ -30,6 +32,7 @@ pub const Lane = struct {
     draft_failed: bool = false, // a partially executed shared draft cannot be retried before release
     held: [@max(max_held, engine.max_drafts)]u32 = undefined,
     chances: [@max(max_held, engine.max_drafts)]f64 = undefined, // each held draft's chance: DFlash2's selector's, or the MTP head's (--mtp-confidence)
+    calibration: chance.Calibration = .{},
     held_n: usize = 0,
     first: ?u64 = null,
     fill: ?usize = null, // a prompt pass going a chunk at a time: where its next chunk starts
@@ -38,6 +41,7 @@ pub const Lane = struct {
 pub const Lanes = struct {
     x: follow.Leader,
     whole: bool = false, // prompt passes run whole (TF_GLM_PROMPT_STEPS=0): no other stream's round between chunks
+    steps: ?*const be.Backend.VTable = null, // PROMPT_MANY / MULTI_FILL: stepped vtable batching prompt passes
     alone: bool = false, // each window in its own forward (TF_GLM_SHARED=0)
     mtp_confidence: ?f64 = null, // --mtp-confidence: the MTP head's chains stop where their chance falls under it
     copy_confidence: bool = false, // copy mode keeps head confidence in probabilities so target copies stay priced
@@ -77,12 +81,13 @@ pub const Lanes = struct {
     }
 
     pub fn backend(self: *Lanes) be.Backend {
-        return .{ .ptr = self, .vtable = if (self.whole) &whole_vt else &steps_vt };
+        return .{ .ptr = self, .vtable = if (self.whole) &whole_vt else self.steps orelse &steps_vt };
     }
 
     const whole_vt: be.Backend.VTable = .{
         .prefill = prefillFn,
         .prefill_many = prefillManyFn,
+        .many_streams = engine.max_together, // its prompt pass holds this many; the core passes more in turns
         .first = firstFn,
         .queue = queueFn,
         .read = readFn,
@@ -96,7 +101,7 @@ pub const Lanes = struct {
         .held = heldFn,
         .prompt_rows = true,
     };
-    const steps_vt: be.Backend.VTable = vt: {
+    pub const steps_vt: be.Backend.VTable = vt: {
         var v = whole_vt;
         v.prefill_step = prefillStepFn;
         v.cancel_prefill = cancelPrefillFn;
@@ -111,16 +116,16 @@ pub const Lanes = struct {
     }
 
     /// Root/context copies use the same verify/keep path and shared cost allocator as every target window.
-    pub fn factsWithCopies(self: *Lanes, enabled: bool) lanes.Model {
-        self.copy_confidence = enabled and self.x.e.mtp;
-        return copy_policy.apply(self.facts(), enabled, (self.x.e.drafter == null or self.x.e.m.priced_windows) and self.costs != null);
+    pub fn factsWithCopies(self: *Lanes, policy: copy_policy.Policy) lanes.Model {
+        self.copy_confidence = policy.copies and self.x.e.mtp;
+        return copy_policy.apply(self.facts(), policy, (self.x.e.drafter == null or self.x.e.m.priced_windows) and self.costs != null);
     }
 
     fn of(ptr: *anyopaque) *Lanes {
         return @ptrCast(@alignCast(ptr));
     }
 
-    fn take(self: *Lanes, token: u32) u64 {
+    pub fn take(self: *Lanes, token: u32) u64 {
         const h = self.next;
         self.drawn[h % ring] = token;
         self.next += 1;
@@ -162,20 +167,42 @@ pub const Lanes = struct {
         self.x.e.gpa.free(kv.value.marks);
     }
 
+    fn slotTaken(self: *const Lanes, slot: u32) bool {
+        var it = self.lanes.valueIterator();
+        while (it.next()) |l| if (l.slot == slot) return true;
+        return false;
+    }
+
     /// The lowest slot no stream holds.
     fn freeSlot(self: *const Lanes) u32 {
         var slot: u32 = 0;
-        while (true) : (slot += 1) {
-            var it = self.lanes.valueIterator();
-            const taken = while (it.next()) |l| {
-                if (l.slot == slot) break true;
-            } else false;
-            if (!taken) return slot;
-        }
+        while (self.slotTaken(slot)) : (slot += 1) {}
+        return slot;
+    }
+
+    /// Resident slot of the stream's matched snapshot when still live and free; null otherwise.
+    pub fn preferredSlot(self: *const Lanes, s: *const lanes.Stream) ?u32 {
+        if (s.prompt_logprobs != null) return null;
+        const saved = s.reuse.saved orelse return null;
+        const k: *const engine.Kept = @ptrCast(@alignCast(saved));
+        const len = s.prompt().len;
+        if (k.at != s.reuse.at or k.at == 0 or k.at >= len or !engine.prompt_cuts.resumes(len, s.chunks, k.at, k.below)) return null;
+        const snap = self.x.e.snaps.get(k.id) orelse return null;
+        if (snap.len == 0) return null;
+        const home = snap.home orelse return null;
+        return if (!self.slotTaken(home)) home else null;
     }
 
     pub fn claim(self: *Lanes, s: *const lanes.Stream) !*Lane {
         return self.claimUsing(s, freeSlot);
+    }
+
+    pub fn claimAt(self: *Lanes, s: *const lanes.Stream, preferred: ?u32) !*Lane {
+        if (self.lanes.getPtr(s)) |existing| return existing;
+        const slot = if (preferred) |want| (if (!self.slotTaken(want)) want else self.freeSlot()) else self.freeSlot();
+        const gop = try self.lanes.getOrPut(self.x.e.gpa, s);
+        gop.value_ptr.* = .{ .slot = slot };
+        return gop.value_ptr;
     }
 
     pub fn claimUsing(self: *Lanes, s: *const lanes.Stream, comptime choose: anytype) !*Lane {
@@ -197,13 +224,13 @@ pub const Lanes = struct {
     }
 
     fn cancelled(ptr: ?*anyopaque) bool {
-        return @import("cuda_prefill_stop.zig").stop(@ptrCast(@alignCast(ptr.?)));
+        return prefill_stop.stop(@ptrCast(@alignCast(ptr.?)));
     }
-
-    // -- the vtable ---------------------------------------------------------------------------------------------
-
     fn prefillFn(ptr: *anyopaque, s: *lanes.Stream) anyerror!void {
-        const self = of(ptr);
+        return prefill(of(ptr), s);
+    }
+    pub fn prefill(self: anytype, s: *lanes.Stream) !void {
+        try prefill_stop.beforeOpen(s);
         const from = try self.opening(s);
         try self.images(s, from);
         var sink: Sink = .{ .gpa = self.x.e.gpa, .s = s };
@@ -212,11 +239,11 @@ pub const Lanes = struct {
         defer self.x.e.prompt_logprobs = null;
         try self.promptProcessor(s);
         var keeps: share_mod.Keeps = undefined;
-        const first = try self.x.prefill(s.prompt(), from, .{ .ptr = s, .check = cancelled }, self.marksOf(s, &keeps));
+        const first = self.x.prefill(s.prompt(), from, .{ .ptr = s, .check = cancelled }, self.marksOf(s, &keeps)) catch |err| return prefill_stop.finishError(s, err);
         self.lanes.getPtr(s).?.first = self.take(first);
     }
 
-    fn prefillManyFn(ptr: *anyopaque, ss: []const *lanes.Stream) anyerror!bool {
+    pub fn prefillManyFn(ptr: *anyopaque, ss: []const *lanes.Stream) anyerror!bool {
         const self = of(ptr);
         if (!self.x.e.m.tiled or ss.len > engine.max_together or share_mod.of(self.x.e) != null) return false; // the store keeps a pass alone
         for (ss) |s| if (!canBatch(s)) return false;
@@ -256,6 +283,7 @@ pub const Lanes = struct {
     }
     pub fn prefillStep(self: anytype, s: *lanes.Stream, cap: u32) !bool {
         const going: ?usize = if (self.lanes.getPtr(s)) |l| l.fill else null;
+        if (going == null) try prefill_stop.beforeOpen(s);
         const from = if (going == null) try self.opening(s) else null;
         if (going == null) try self.images(s, from);
         const l = self.lanes.getPtr(s).?;
@@ -268,7 +296,7 @@ pub const Lanes = struct {
         defer self.x.e.prompt_logprobs = null;
         try self.promptProcessor(s);
         var keeps: share_mod.Keeps = undefined;
-        const step = try self.x.chunkCapped(s.prompt(), at, !@import("cuda_prompt_solo.zig").othersDecode(&self.lanes, s), from, .{ .ptr = s, .check = cancelled }, self.marksOf(s, &keeps), cap); // the lane host's row cap
+        const step = self.x.chunkCapped(s.prompt(), at, !@import("cuda_prompt_solo.zig").othersDecode(&self.lanes, s), from, .{ .ptr = s, .check = cancelled }, self.marksOf(s, &keeps), cap) catch |err| return prefill_stop.finishError(s, err); // the lane host's row cap
         if (step.first) |first| {
             lanes.prefill_widths.completed(self.x.e.gpa, s, step.rows);
             l.first = self.take(first);
@@ -301,14 +329,14 @@ pub const Lanes = struct {
     fn cancelNow(_: ?*anyopaque) bool {
         return true;
     }
-
     /// A prompt pass begins: the stream's slot bound and its sequence fresh; where the pass resumes (a kept state).
-    fn opening(self: *Lanes, s: *lanes.Stream) !?engine.Resume {
+    pub fn opening(self: *Lanes, s: *lanes.Stream) !?engine.Resume {
         const ids = s.prompt();
         if (ids.len + s.max_new + max_rows >= self.x.e.capacity) return error.PromptTooLong;
         const gpa = self.x.e.gpa;
         const share = self.cached(s);
         var owner: share_mod.Owner = .{};
+        defer owner.close(self.x.e);
         var adopt: std.ArrayList(u32) = .empty;
         defer adopt.deinit(gpa);
         // TF_KV_SHARE: the deepest kept state's pages, held for this call until the seat takes them
@@ -316,7 +344,8 @@ pub const Lanes = struct {
         var held = true;
         errdefer if (held) gpa.free(marks);
         if (self.x.e.pages) |p| p.capReply(ids.len, &s.max_new);
-        const pages = try self.seat(s, ids.len, s.max_new, adopt.items);
+        const preferred = if (share) null else self.preferredSlot(s);
+        const pages = try self.seatAt(s, ids.len, s.max_new, adopt.items, preferred);
         errdefer {
             self.x.e.release(self.lanes.get(s).?.slot);
             self.forget(s);
@@ -332,20 +361,24 @@ pub const Lanes = struct {
         held = false;
         if (share) {
             const k = owner.pending orelse return null;
+            self.x.e.cur.resume_pin = owner.pin;
+            owner.pin = null;
             s.cached = k.at;
             return .{ .id = k.id, .at = k.at };
         }
         return if (s.prompt_logprobs != null) null else self.resumeFrom(s, ids.len); // prompt rows need every row
     }
-
     /// Whether the shared prompt store keeps this content-keyed pass, with no prompt logprob rows asked.
     fn cached(self: *const Lanes, s: *const lanes.Stream) bool {
         return share_mod.of(self.x.e) != null and @import("core").kv_prompts.cacheable(s);
     }
-
     /// The stream's slot, its pages (the cache's `adopted` first, given back on a refusal), then its sequence.
     pub fn seat(self: *Lanes, s: *const lanes.Stream, prompt: usize, max_new: usize, adopted: []const u32) ![]const u32 {
-        const l = self.claim(s) catch |err| {
+        return self.seatAt(s, prompt, max_new, adopted, null);
+    }
+
+    fn seatAt(self: *Lanes, s: *const lanes.Stream, prompt: usize, max_new: usize, adopted: []const u32, preferred: ?u32) ![]const u32 {
+        const l = self.claimAt(s, preferred) catch |err| {
             if (self.x.e.pages) |p| p.give(adopted);
             return err;
         };
@@ -407,7 +440,7 @@ pub const Lanes = struct {
     }
     const Sink = @import("cuda_prompt_sink.zig").Sink;
 
-    fn marksOf(self: *Lanes, s: *lanes.Stream, keeps: *share_mod.Keeps) ?engine.Marks {
+    pub fn marksOf(self: *Lanes, s: *lanes.Stream, keeps: *share_mod.Keeps) ?engine.Marks {
         if (self.cached(s)) {
             const l = self.lanes.getPtr(s) orelse return null;
             return share_mod.marks(self.x.e, l.slot, s, l.marks, keeps);
@@ -483,12 +516,17 @@ pub const Lanes = struct {
         if (handle >= self.next or self.next - handle > ring) return error.NoSuchToken;
         return self.drawn[handle % ring];
     }
-
     /// Each window in its own forward on its stream's sequence (the core sends one when no forward is shared).
     fn verifyFn(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
-        return @import("cuda_lane_verify.zig").run(of(ptr), windows, out);
+        const self = of(ptr);
+        try @import("cuda_lane_verify.zig").run(self, windows, out);
+        if (self.mtp_confidence == null or self.copy_confidence or self.x.e.drafter != null) return;
+        for (windows, out) |w, o| {
+            if (w.held == 0 or sampler.check(w.stream.sampling) == null) continue;
+            const l = self.lanes.getPtr(w.stream) orelse return error.UnknownStream;
+            l.calibration.observe(&l.chances, o.drafts[0..w.held], o.sampled, chance.prior(w.stream));
+        }
     }
-
     fn keepFn(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
         const self = of(ptr);
         for (windows, paths) |w, path| {
@@ -497,9 +535,7 @@ pub const Lanes = struct {
             _ = try self.bind(w.stream, path.len);
         }
     }
-
     pub const draftRound = @import("cuda_mtp_lanes.zig").draftLanes;
-
     fn draftFn(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
         const self = of(ptr);
         if (self.x.e.drafter != null) return self.draftBlock(requests);
@@ -533,12 +569,14 @@ pub const Lanes = struct {
     fn chancesFn(ptr: *anyopaque, s: *lanes.Stream, out: []f64) anyerror!bool {
         const self = of(ptr);
         if (self.x.e.drafter == null and self.mtp_confidence == null) return false;
+        const sampled = self.x.e.drafter == null and sampler.check(s.sampling) != null;
+        if (self.x.e.drafter == null and s.sampling != null and self.copy_confidence) return false;
         const l = self.lanes.getPtr(s) orelse return false;
         if (l.held_n == 0) return false;
         const n = @min(out.len, l.held_n);
         var chain: f64 = 1; // a draft lands only if every one before it does: the selector's chances chained
-        for (out[0..n], l.chances[0..n]) |*c, p| {
-            chain *= p;
+        for (out[0..n], l.chances[0..n], 0..) |*c, p, j| {
+            chain *= if (sampled) l.calibration.estimate(j, p, chance.prior(s)) else p;
             c.* = chain;
         }
         if (self.mtp_confidence != null and self.copy_confidence and self.x.e.drafter == null) copy_policy.confidence(self.mtp_confidence, out[0..n]);
@@ -546,7 +584,7 @@ pub const Lanes = struct {
         return true;
     }
     /// The stream left the rounds: its sequence is freed, or its pages given back, on every rank (slot 0 stays).
-    fn releaseFn(ptr: *anyopaque, s: *lanes.Stream) void {
+    pub fn releaseFn(ptr: *anyopaque, s: *lanes.Stream) void {
         const self = of(ptr);
         var kv = self.lanes.fetchRemove(s) orelse return;
         if (kv.value.history) |*h| h.deinit(self.x.e.gpa);
@@ -555,7 +593,4 @@ pub const Lanes = struct {
         if (self.lanes.count() == 0) self.x.idle() catch |err| std.log.err("the other ranks' idle step: {s}", .{@errorName(err)});
     }
 };
-/// Eligibility for the maintained fresh-prompt batching path.
-pub fn canBatch(s: anytype) bool {
-    return s.prompt_logprobs == null and s.images.len == 0 and s.reuse.saved == null and s.prompt_len <= engine.prompt_rows and s.chunks.len == 0; // a batched pass keeps nothing at a request start
-}
+pub const canBatch = @import("cuda_lanes_fill.zig").canBatch;

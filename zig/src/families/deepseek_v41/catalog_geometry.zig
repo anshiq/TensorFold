@@ -48,6 +48,7 @@ pub fn operators(f: dk.ops.Functions) void {
     };
     if (f.pick_merge) |fun| note(fun, 1024, 0, 1);
     if (f.ds_accept_rows) |fun| note(fun, 32, 0, 1);
+    if (f.engram_fuse_dec) |fun| note(fun, 128, 0, 1);
 }
 fn gm(f: dk.exl3.Gm) void {
     note(f.f, f.threads, f.smem, 1);
@@ -123,14 +124,20 @@ pub fn sampling(f: dk.sampling.Functions) void {
         note(split.sum, 256, 0, 1);
         note(split.fin, 32, 0, 1);
     }
+    if (f.gumbel) |gumbel| {
+        note(gumbel.chunk, 256, 0, 1);
+        note(gumbel.fin, 32, 0, 1);
+    }
 }
 /// The release projections at their staged tiles' threads and shared bytes, the warp tiles and the glue.
 pub fn release(f: dk.release.Functions) void {
     const r = dk.release;
-    for ([_]r.Form{ .fp8, .bf16 }, f.staged) |form, row| for (row, [_]r.Size{ .decode, .mid, .prompt }) |fun, size| {
+    for ([_]r.Form{ .fp8, .bf16, .mxfp4 }, f.staged) |form, row| for (row, [_]r.Size{ .decode, .mid, .prompt }) |fun, size| {
         const t = r.tile(form, size);
         note(fun, t.threads, t.smem, 1);
     };
+    note(f.fp8_grp, r.tile(.fp8, .decode).threads, r.tile(.fp8, .decode).smem, 1);
+    note(f.mxfp4_grp, r.tile(.mxfp4, .decode).threads, r.tile(.mxfp4, .decode).smem, 1);
     for (f.warp) |fun| note(fun, r.warp_threads, 0, 1);
     for ([_]cuda.Function{ f.sum, f.actq, f.rms_actq }) |fun| note(fun, r.glue_threads, 0, 1);
 }

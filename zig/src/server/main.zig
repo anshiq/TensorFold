@@ -1,4 +1,4 @@
-//! ``tensorfold-native``: ``capabilities --json`` for the Python switch, and ``serve MODEL [flags]`` with no Python.
+//! `tensorfold-native`: `capabilities --json` for the Python switch, and `serve MODEL [flags]` with no Python.
 const std = @import("std");
 const json = @import("json");
 const cli = @import("cli.zig");
@@ -27,9 +27,10 @@ const device_cli = @import("device_cli.zig");
 const mcp = @import("mcp.zig");
 
 const usage_line = "usage: tensorfold serve [-h] [--config FILE.toml] [--host HOST] [--port PORT] [--unix-socket PATH] [--listen-fd N] [--name NAME] [--chat-template FILE]" ++
-    " [--alias ALIAS] [--allowed-host NAME] [--allowed-origin ORIGIN] [--cors-origin ORIGIN] [--stall-seconds N] [--stall-exit] [--api-key API_KEY] [--api-key-file API_KEY_FILE] [--metrics-open] [--dashboard] [--log-json]" ++
-    " [--max-inflight N] [--max-inflight-per-key N] [--requests-per-second N] [--request-burst N]" ++
+    " [--alias ALIAS] [--allowed-host NAME] [--allowed-origin ORIGIN] [--cors-origin ORIGIN] [--stall-seconds N] [--stall-exit] [--api-key API_KEY] [--api-key-file API_KEY_FILE] [--require-api-key] [--metrics-open] [--dashboard] [--log-json]" ++
+    " [--max-inflight N] [--max-inflight-per-key N] [--requests-per-second N] [--request-burst N] [--auto-fit]" ++
     " [--max-connections N] [--max-connections-per-address N] [--trusted-proxy ADDRESS]" ++
+    " [--vision] [--vision-urls] [--vision-pdf] [--vision-max-images N] [--vision-max-videos N] [--vision-image-tokens N] [--vision-image-share {request,fixed}] [--vision-video-tokens N] [--vision-image-cache-mib N] [--vision-max-side PX] [--vision-max-pixels PX] [--vision-max-image-bytes BYTES]" ++
     " [--context CONTEXT] [--profile stable] [--speed-up SETTINGS] [--prompt-cache-gib PROMPT_CACHE_GIB] [--prompt-cache-disk DIR]" ++
     " [--workspace DIR --workspace-state DIR]" ++
     " [--prompt-cache-over-cap] [--cache-salt-per-key] [--learn] [--learn-dir LEARN_DIR] [--learn-gib LEARN_GIB] [--learn-reclaim-others]" ++
@@ -40,7 +41,7 @@ const usage_line = "usage: tensorfold serve [-h] [--config FILE.toml] [--host HO
     " [--thinking-budget THINKING_BUDGET] [--thinking-reserve THINKING_RESERVE] [--loop-guard] [--loop-guard-stop] [--tool-think-close] [--no-drafts]" ++
     " [--drafter DRAFTER]" ++
     " [--glp FILE] [--glp-alpha ALPHA]" ++
-    " [--drafter-bits {0,4}] [--record RECORD] [--keep-warm SECONDS] [--idle-unload SECONDS] [--allow-switch NAME_OR_DIR]" ++
+    " [--drafter-bits {0,4}] [--record RECORD] [--record-lens FILE] [--keep-warm SECONDS] [--idle-unload SECONDS] [--allow-switch NAME_OR_DIR]" ++
     " [--silence-floor-dbfs DBFS] [--silence-seconds SECONDS]" ++
     " [--silence-onset-s SECONDS] [--silence-onset-voiced-s SECONDS]" ++
     " [--silence-mid-s SECONDS] [--silence-mid-min-voiced-s SECONDS] [--silence-redraws N]" ++
@@ -49,8 +50,8 @@ const usage_line = "usage: tensorfold serve [-h] [--config FILE.toml] [--host HO
     " [--register-redraw-st ST] [--register-redraw-high PERCENT] [--register-high-hz HZ]" ++
     " [--compact-at COMPACT_AT] [--compact-keep COMPACT_KEEP]" ++
     " [--compact-memory COMPACT_MEMORY] [--slide] [--slide-graph SLIDE_GRAPH] [--slide-drift-gate] [--slide-forget] [--parallel PARALLEL]" ++
-    " [--cortheon] [--execution-witness] [--myelin] [--myelin-cache-dir DIR] [--myelin-no-cache] [--myelin-day0]" ++
-    " [--no-update-check] [--backend {auto,mlx,cuda}] [--device DEVICE]" ++
+    " [--cortheon] [--execution-witness] [--usage-spec] [--myelin] [--myelin-cache-dir DIR] [--myelin-no-cache] [--myelin-day0] [--allow-myelin-install]" ++
+    " [--no-pull] [--no-update-check] [--backend {auto,mlx,cuda}] [--device DEVICE]" ++
     " [--segments SEGMENTS] model\n";
 const not_lanes = "--recall drafts from a record in the lane engine's rounds, " ++
     "which this model's engine does not run: serve it without --recall, --recall-dir, " ++
@@ -60,13 +61,17 @@ const not_lanes = "--recall drafts from a record in the lane engine's rounds, " 
 pub const serves = engines.serves;
 
 pub const std_options = engines.std_options;
+pub const mem_governor_budget: u64 = if (@hasDecl(@import("build_options"), "mem_governor_budget")) @import("build_options").mem_governor_budget else 0;
 
 /// Read by the Metal wrapper at compile time: Metal 4 only in a binary whose engines use it.
 pub const tf_metal4 = engines.metal4;
 
 pub fn main(init: std.process.Init) !u8 {
     const entry = std.Io.Clock.awake.now(init.io).toNanoseconds();
-    const gpa = init.gpa;
+    var server_gpa: @import("server_gpa.zig").ServerGpa = .{};
+    server_gpa.init(init.gpa);
+    defer server_gpa.deinit();
+    const gpa = server_gpa.allocator();
     const io = init.io;
     const a = init.arena.allocator();
     const argv = try init.minimal.args.toSlice(a);
@@ -79,7 +84,7 @@ pub fn main(init: std.process.Init) !u8 {
     // help and a bare run lead with what this machine runs: the saved profile, or a quick scan with no driver
     if (argv.len == 2 and (std.mem.eql(u8, argv[1], "--help") or std.mem.eql(u8, argv[1], "-h") or std.mem.eql(u8, argv[1], "help"))) {
         try std.Io.File.stdout().writeStreamingAll(io, device_cli.summary(init));
-        try std.Io.File.stdout().writeStreamingAll(io, "usage: tensorfold-native --version | capabilities --json | device [--json] [--rescan] | models [--json] | info MODEL | pull REPO[@REVISION] | rm REPO[@REVISION] | tfq3 MODEL [flags] | log [list|show ID|follow] [PATH] | slide rollback FOLDER | slide {pin|unpin} ID [flags] | web [ARGS...] | launch <agent> [args...] | slide audit [flags] | serve MODEL [flags] | serve --router [flags] | benchmark MODEL [flags] | chat [MODEL] [flags] | mcp\n" ++ usage_line);
+        try std.Io.File.stdout().writeStreamingAll(io, "usage: tensorfold-native --version | capabilities --json | device [--json] [--rescan] | models [--json] | info MODEL | pull REPO[@REVISION] | rm REPO[@REVISION] | tfq3 MODEL [flags] | log [list|show ID|follow] [PATH] | verify --model MODEL [flags] | bench [--url URL] [flags] | slide rollback FOLDER | slide {pin|unpin} ID [flags] | web [ARGS...] | launch <agent> [args...] | slide audit [flags] | serve MODEL [flags] | serve --router [flags] | fit MODEL [--json] | benchmark MODEL [flags] | chat [MODEL] [flags] | mcp\n" ++ usage_line ++ @import("vision_limits_cli.zig").help_text);
         return 0;
     }
     if (argv.len >= 2 and std.mem.eql(u8, argv[1], "device")) return device_cli.main(init, argv[2..]);
@@ -102,10 +107,12 @@ pub fn main(init: std.process.Init) !u8 {
     }
     if (argv.len >= 3 and std.mem.eql(u8, argv[1], "serve")) {
         for (argv[2..]) |arg| if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            try std.Io.File.stdout().writeStreamingAll(io, usage_line);
+            try std.Io.File.stdout().writeStreamingAll(io, usage_line ++ @import("vision_limits_cli.zig").help_text);
             return 0;
         };
     }
+    // bare invocation on a live TTY opens the hardware-ranked model picker; non-TTY keeps usage and exit 2
+    if (argv.len == 1 and checkpoint_cli.interactive_picker.isInteractiveTty(io)) return checkpoint_cli.runZeroArgInteractive(init);
     // the checkpoint commands need no model, GPU or driver either
     if (argv.len >= 2 and std.mem.eql(u8, argv[1], "start")) return server_start.main(init, argv[2..]);
     if (argv.len >= 2 and checkpoint_cli.wants(@ptrCast(argv[1..]))) return checkpoint_cli.main(init, argv[1..]);
@@ -135,7 +142,7 @@ pub fn main(init: std.process.Init) !u8 {
     // a chat with a running server works on every platform; chat_cli.zig refuses its own serve child on Windows
     if (argv.len >= 2 and std.mem.eql(u8, argv[1], "chat")) return chat_cli.main(init, argv[2..]);
     if (argv.len < 2 or !std.mem.eql(u8, argv[1], "serve")) {
-        std.debug.print("{s}usage: tensorfold-native capabilities --json | device [--json] [--rescan] | models [--json] | info MODEL | pull REPO[@REVISION] | rm REPO[@REVISION] | tfq3 MODEL [flags] | log [list|show ID|follow] [PATH] | slide rollback FOLDER | slide {{pin|unpin}} ID [flags] | launch <agent> [args...] | slide audit [flags] | serve MODEL [flags] | serve --router [flags] | benchmark MODEL [flags] | chat [MODEL] [flags] | mcp\n", .{if (argv.len < 2) device_cli.summary(init) else ""});
+        std.debug.print("{s}usage: tensorfold-native capabilities --json | device [--json] [--rescan] | models [--json] | info MODEL | pull REPO[@REVISION] | rm REPO[@REVISION] | tfq3 MODEL [flags] | log [list|show ID|follow] [PATH] | verify --model MODEL [flags] | bench [--url URL] [flags] | slide rollback FOLDER | slide {{pin|unpin}} ID [flags] | launch <agent> [args...] | slide audit [flags] | serve MODEL [flags] | serve --router [flags] | fit MODEL [--json] | benchmark MODEL [flags] | chat [MODEL] [flags] | mcp\n", .{if (argv.len < 2) device_cli.summary(init) else ""});
         return 2;
     }
     const started = std.Io.Clock.awake.now(io).toNanoseconds();
@@ -173,6 +180,18 @@ pub fn main(init: std.process.Init) !u8 {
         std.debug.print("tensorfold: {s}\n", .{why});
         return 2;
     }
+    const env_keys = init.environ_map.get("TENSORFOLD_API_KEY") orelse "";
+    const early_auth = @import("auth.zig").loopback_policy.evaluateInputs(args.host, args.port, args.api_key, env_keys, args.api_key_file, args.require_api_key, args.listen_fd != null or args.unix_socket != null);
+    if (early_auth == .refuse) {
+        std.debug.print("tensorfold: {s}\n", .{try @import("auth.zig").loopback_policy.formatRefusal(a, args.host, early_auth.refuse)});
+        return 2;
+    }
+    if (!engines.servesFamily("deepseek_v41")) {
+        var handoff_problem: []const u8 = "";
+        if (try hub.resolve(a, io, init.environ_map, args.model, &handoff_problem)) |probe_dir| {
+            if (try maybeHandoffDsv41(a, io, init.environ_map, argv[1..], probe_dir, args.model)) |rc| return rc;
+        }
+    }
     // taken once, before the load: serving keeps the parent recorded now, so an exit during the load stops it
     const inherited = if (args.listen_fd) |fd| @import("listen_fd.zig").open(fd) orelse return 2 else null;
     api.prompt_cache.status.named.store(args.dashboard, .monotonic); // before any store keeps a state
@@ -185,7 +204,25 @@ pub fn main(init: std.process.Init) !u8 {
     };
     if (args.vision and !args.vision_video_tokens_set) videoDefault(a, io, &args);
     var problem: []const u8 = "";
-    const dir = try hub.resolve(a, io, init.environ_map, args.model, &problem) orelse return fail(problem);
+    const dir = try hub.resolve(a, io, init.environ_map, args.model, &problem) orelse blk: {
+        if (!canAutoPull(args)) return fail(problem);
+        log.line("{s} not in local cache — pulling from Hugging Face...", .{args.model});
+        var pull_out_buf: [16 << 10]u8 = undefined;
+        var pull_err_buf: [4 << 10]u8 = undefined;
+        var pull_out = std.Io.File.stdout().writerStreaming(io, &pull_out_buf);
+        var pull_err = std.Io.File.stderr().writerStreaming(io, &pull_err_buf);
+        defer pull_out.interface.flush() catch {};
+        defer pull_err.interface.flush() catch {};
+        const rc = try checkpoint_cli.pull.run(a, io, &pull_out.interface, &pull_err.interface, init.environ_map, null, args.model);
+        try pull_out.interface.flush();
+        try pull_err.interface.flush();
+        if (rc != 0) return rc;
+        problem = "";
+        break :blk try hub.resolve(a, io, init.environ_map, args.model, &problem) orelse return fail(problem);
+    };
+    if (!engines.servesFamily("deepseek_v41")) {
+        if (try maybeHandoffDsv41(a, io, init.environ_map, argv[1..], dir, args.model)) |rc| return rc;
+    }
     if (try drafter.servedAsModel(a, io, args.model, dir)) |line| return fail(line); // before its text: it has none
     if (!try drafter.validateFitqModel(a, io, dir, &problem)) return fail(problem);
     const backend = if (std.mem.eql(u8, args.backend, "auto")) @import("benchmark_server.zig").buildBackend() else args.backend;
@@ -202,17 +239,22 @@ pub fn main(init: std.process.Init) !u8 {
     args.drafter_name = if (explicit_none) "none" else draft.name;
     if (draft.automatic) log.line("drafter {s}, found in the local cache (--drafter none serves without it)", .{draft.name.?});
     if (args.silence.refusal(model_type) orelse args.redraw.refusal(model_type)) |why| return fail(why);
-    // a current device profile's certain facts refuse a model this machine cannot run at all; otherwise nothing changes
-    if (device_cli.serveRefusal(a, io, init.environ_map, model_type)) |why| return fail(why);
-    // the model folder held while this process reads it, so a rollback refuses it: exclusive with --slide, else shared
+    if (try @import("auto_fit_cli.zig").gate(a, io, dir, &args)) |why| return fail(why); // only under --auto-fit
+    // Device profile blocks unrunnable models; on macOS pass "" so family-only refusals reach Day-0.
+    if (device_cli.serveRefusal(a, io, init.environ_map, if (comptime @import("builtin").os.tag == .macos) "" else model_type)) |why| return fail(why);
+    // model folder held while this process reads it, so a rollback refuses it: exclusive with --slide, else shared
+    const is_gguf = @import("gguf_refusal.zig").isGguf(dir);
+    if (is_gguf and args.slide) return fail("--slide learns into a checkpoint directory; single-file GGUF checkpoints are read-only");
     var unheld: []const u8 = "";
-    const held = api.originals.serving(a, dir, args.slide, &unheld) catch |e| switch (e) {
+    const held = if (is_gguf) null else api.originals.serving(a, dir, args.slide, &unheld) catch |e| switch (e) {
         error.OutOfMemory => |x| return x,
         else => return fail(unheld),
     };
     defer if (held) |h| h.release();
-    if (held == null) log.line("{s}", .{unheld});
-    if (args.rank > 0) { // a rank above 0 serves no HTTP and loads no text: it runs rank 0's steps
+    if (!is_gguf and held == null) log.line("{s}", .{unheld});
+    // a stage ring's follower too; a bad TF_STAGE_RANK reads 0 here and rank 0's open refuses it by name
+    const stage_follower = (@import("sys").environment.read(u32, "TF_STAGE_RANK", 0) catch 0) > 0;
+    if (args.rank > 0 or stage_follower) { // a rank above 0 serves no HTTP and loads no text: it runs rank 0's steps
         if (!try engines.follow(a, gpa, io, dir, model_type, args, &problem)) return fail(problem);
         return 0;
     }
@@ -225,16 +267,17 @@ pub fn main(init: std.process.Init) !u8 {
     var text_arena: std.heap.ArenaAllocator = .init(gpa); // the text's problem, written on its own thread
     defer text_arena.deinit();
     var text_problem: []const u8 = "";
-    // --execution-witness: the running binary and the text files' stamps before the load, hashed once serving is ready
+    // --execution-witness: running binary and the text files' stamps before the load, hashed once serving is ready
     const witness_binary = if (args.execution_witness) witness.openBinary(a, io) else null;
     defer if (witness_binary) |b| b.close(io);
     const witness_text = if (args.execution_witness) witness.stampText(gpa, io, dir, args.chat_template) else null;
     defer if (witness_text) |w| w.deinit();
-    // --allow-switch: the backend's own ledger before the model loads: the per-domain baseline a close must return to
+    // --allow-switch: backend's own ledger before the model loads: the per-domain baseline a close must return to
     const owned_baseline: ?api.Owned = if (args.switching()) if (engines.owned) |read| read() else null else null;
     const up = startup.both(io, loadText, .{ gpa, io, dir, args.chat_template, text_arena.allocator(), &text_problem }, openEngine, .{ a, gpa, io, dir, model_type, &args, draft.automatic, &problem }) catch |e| {
         if (text_problem.len > 0) return fail(text_problem);
         if (problem.len > 0) return fail(problem); // an engine that failed after saying why
+        if (args.auto_fit and e == error.OutOfMemory) return fail("--auto-fit: startup ran out of memory after planning; reduce context/cache or stop competing loads");
         return e;
     } orelse return fail(problem);
     defer up.text.deinit();
@@ -255,7 +298,10 @@ pub fn main(init: std.process.Init) !u8 {
         return if (problem.len > 0) fail(problem) else e;
     };
     if (record) |r| if (!up.engine.engine.attachRecall(r)) return fail(not_lanes);
-    const instruct = try instructSampling(a, io, dir, args, model_type, up.engine.engine.info().capability(.penalties), &problem);
+    const penalties = up.engine.engine.info().capability(.penalties);
+    const instruct = try instructSampling(a, io, dir, args, model_type, penalties, &problem);
+    if (problem.len > 0) return fail(problem);
+    const default_sampling = try sampling(a, io, dir, args, model_type, penalties, &problem);
     if (problem.len > 0) return fail(problem);
     return serve.run(gpa, io, args, .{
         .engine = up.engine.engine,
@@ -268,7 +314,7 @@ pub fn main(init: std.process.Init) !u8 {
         .model_type = model_type,
         .workspace_model = workspace_model,
         .reopen = .{ .ctx = &closer, .open = Reopen.open, .close_held = Reopen.closeHeld, .halt_held = Closer.halt, .replace = Reopen.replace },
-        .sampling = try sampling(a, io, dir, args, model_type),
+        .sampling = default_sampling,
         .instruct = instruct,
         .environ = init.environ_map,
         .started = started,
@@ -287,7 +333,7 @@ pub fn main(init: std.process.Init) !u8 {
     });
 }
 
-/// --vision without --vision-video-tokens: with no video library, the floor, so no stream sets rows aside for videos.
+/// --vision without --vision-video-tokens: with no video library, floor, so no stream sets rows aside for videos.
 fn videoDefault(a: std.mem.Allocator, io: std.Io, args: *cli.Args) void {
     const sys = @import("sys");
     const exe = std.process.executableDirPathAlloc(io, a) catch null;
@@ -319,7 +365,7 @@ const Reopen = struct {
     }
 };
 
-/// TF_SLIDE_FORGET_FAIL in a -Dslide-test-hooks build: the fact whose check a delete fails, so its put-back is seen.
+/// TF_SLIDE_FORGET_FAIL in a -Dslide-test-hooks build: fact whose check a delete fails, so its put-back is seen.
 fn forgetFail(env: *const std.process.Environ.Map) !u32 {
     return @intCast((try @import("sys").environment.parse("TF_SLIDE_FORGET_FAIL", env.get("TF_SLIDE_FORGET_FAIL"))) orelse 0);
 }
@@ -334,32 +380,82 @@ fn loadText(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, template: ?[]co
     };
 }
 
+fn canAutoPull(args: cli.Args) bool {
+    if (args.no_pull or args.confidential) return false;
+    const at = std.mem.indexOfScalar(u8, args.model, '@');
+    const bare = if (at) |i| args.model[0..i] else args.model;
+    if (!hub.isRepoId(bare)) return false;
+    if (at) |i| {
+        if (!@import("checkpoint_config").index.revisionOk(args.model[i + 1 ..])) return false;
+    }
+    return true;
+}
+
 fn fail(message: []const u8) u8 {
     std.debug.print("tensorfold: {s}\n", .{message});
     return 1;
 }
 
+fn maybeHandoffDsv41(
+    a: std.mem.Allocator,
+    io: std.Io,
+    environ: *const std.process.Environ.Map,
+    user_args: []const []const u8,
+    probe_dir: []const u8,
+    model_arg: []const u8,
+) !?u8 {
+    const self_exe = std.process.executablePathAlloc(io, a) catch null;
+    const self_dir = if (self_exe) |p| std.fs.path.dirname(p) else (std.process.executableDirPathAlloc(io, a) catch null);
+    switch (try checkpoint_cli.dsv41_handoff.decide(a, io, false, probe_dir, model_arg, self_dir, self_exe, environ.get("PATH"), @import("builtin").os.tag)) {
+        .passthrough => return null,
+        .handoff => |exe_path| {
+            if (environ.get(checkpoint_cli.dsv41_handoff.experimental_env_key) == null) {
+                log.line("deepseek_v41: handing off to {s} (experimental backend; auto-enabling TF_EXPERIMENTAL=deepseek)", .{exe_path});
+            } else {
+                log.line("deepseek_v41: handing off to {s}", .{exe_path});
+            }
+            return checkpoint_cli.dsv41_handoff.exec(a, io, exe_path, user_args, environ) catch |err|
+                fail(try std.fmt.allocPrint(a, "could not hand off deepseek_v41 serve to {s} ({s})", .{ exe_path, @errorName(err) }));
+        },
+        .missing => |why| return fail(why),
+    }
+}
+
 fn modelType(a: std.mem.Allocator, io: std.Io, dir: []const u8, problem: *[]const u8) ![]const u8 {
-    const bytes = (try @import("checkpoint_config").read(a, io, dir, problem)) orelse
+    if (@import("gguf_refusal.zig").isGguf(dir)) {
+        return (try @import("gguf_refusal.zig").modelType(a, io, dir, problem)) orelse error.InvalidGguf;
+    }
+    const bytes = (try @import("checkpoint_config").read(a, io, dir, problem)) orelse {
+        if (@import("checkpoint_config").isMistralLarge5Dir(io, dir)) return "mistral_large5";
         return if (@import("zonos_request").release.present(io, dir)) "zonos3" else "unknown"; // a release without config.json
+    };
     const doc = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{}) catch return "unknown";
     if (doc != .object) return "unknown";
     const t = doc.object.get("model_type") orelse return "unknown";
     return if (t == .string) @import("checkpoint_config").canonicalModelType(t.string) else "unknown";
 }
 
-/// The family's defaults, generation_config.json's sampling, then the serve flags (family_sampling.resolve).
-fn sampling(a: std.mem.Allocator, io: std.Io, dir: []const u8, args: cli.Args, model_type: []const u8) !?json.Value {
+/// The family's defaults, generation_config.json's sampling and thinking overlay, then the serve flags.
+fn sampling(a: std.mem.Allocator, io: std.Io, dir: []const u8, args: cli.Args, model_type: []const u8, penalties: bool, problem: *[]const u8) !?json.Value {
     const family = @import("family_sampling.zig");
     const config = try generationConfig(a, io, dir);
-    if (args.instruct_sampling == null) if (try family.requestOnlyRepetitionNote(a, config)) |note| log.line("{s}", .{note});
-    return family.resolve(a, model_type, config, samplingFlags(args));
+    return family.resolveWithPenalties(a, model_type, config, samplingFlags(args), penalties) catch |e| switch (e) {
+        error.InvalidModeSampling => {
+            problem.* = "generation_config.json has an invalid mode_sampling block";
+            return null;
+        },
+        else => |x| return x,
+    };
 }
 
-/// --instruct-sampling's set for sampled chats with thinking off (family_sampling.startup), or ``problem``.
+/// --instruct-sampling or checkpoint mode_sampling.standard for sampled thinking-off chats, or ``problem``.
 fn instructSampling(a: std.mem.Allocator, io: std.Io, dir: []const u8, args: cli.Args, model_type: []const u8, penalties: bool, problem: *[]const u8) !?json.Value {
-    const text = args.instruct_sampling orelse return null;
-    const got = try @import("family_sampling.zig").startup(a, model_type, try generationConfig(a, io, dir), samplingFlags(args), penalties, text);
+    const family = @import("family_sampling.zig");
+    const config = try generationConfig(a, io, dir);
+    const got = if (args.instruct_sampling) |text|
+        try family.startup(a, model_type, config, samplingFlags(args), penalties, text)
+    else
+        try family.startupAuto(a, model_type, config, samplingFlags(args), penalties);
     if (got.note) |n| log.line("{s}", .{n});
     if (got.problem) |p| problem.* = p;
     return got.set;

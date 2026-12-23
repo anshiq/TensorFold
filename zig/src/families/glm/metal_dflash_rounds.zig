@@ -92,6 +92,7 @@ pub const StreamRounds = struct {
     tokens: [max_held]u32 = @splat(0),
     chances: [max_held]f64 = @splat(0),
     held_n: u32 = 0,
+    tap_from: u64 = 0, // first position whose taps sit validly in `ctx.pending`
     dflash: bool = true, // the policy at the prompt's start: false drafts this stream with the MTP head
     sampled: bool = false,
     used: ?source_mod.Source = null, // the source its current round drafts with
@@ -213,6 +214,7 @@ pub const Rounds = struct {
             return null;
         };
         x.held_n = 0;
+        x.tap_from = at;
         x.taps_paused = false;
         x.dflash = r.policy.ok(r.sl.slots[slot].prompt_len);
         x.sampled = sampled;
@@ -523,7 +525,7 @@ pub fn draft(b: *host.Backend, r_: *Rounds, requests: []const be.DraftRequest) a
 }
 
 fn now() u64 {
-    return @import("sys").c.mach_absolute_time();
+    return @import("sys").machAbsoluteTime();
 }
 
 /// Observe shared-window yield per stream and pick `.dflash` or `.mtp` for multi-stream rounds.
@@ -594,7 +596,5 @@ pub fn chancesFor(r_: *Rounds, slot: u32, out: []f64) bool {
 }
 
 comptime {
-    _ = st;
-    _ = engine_mod;
-    _ = dflash_cfg;
+    _ = .{ st, engine_mod, dflash_cfg };
 }

@@ -25,13 +25,13 @@ fn macosText(a: Allocator) ![]const u8 {
     var buf: [256]u8 = undefined;
     for ([_][:0]const u8{ "machdep.cpu.brand_string", "kern.osproductversion" }) |key| {
         var n = buf.len;
-        if (std.c.sysctlbyname(key, &buf, &n, null, 0) != 0 or n == 0 or n > buf.len) continue;
+        if (@import("sys").sysctlByName(key, &buf, &n, null, 0) != 0 or n == 0 or n > buf.len) continue;
         try w.print("{s}: {s}\n", .{ key, std.mem.trimEnd(u8, buf[0..n], "\x00") });
     }
     for ([_][:0]const u8{ "hw.memsize", "hw.ncpu", "hw.perflevel0.logicalcpu", "hw.perflevel1.logicalcpu", "iogpu.wired_limit_mb" }) |key| {
         var v: [8]u8 = @splat(0);
         var n: usize = v.len;
-        if (std.c.sysctlbyname(key, &v, &n, null, 0) != 0) continue;
+        if (@import("sys").sysctlByName(key, &v, &n, null, 0) != 0) continue;
         const value: u64 = switch (n) {
             4 => std.mem.readInt(u32, v[0..4], .little),
             8 => std.mem.readInt(u64, &v, .little),
@@ -59,13 +59,14 @@ fn linuxTexts(a: Allocator, io: std.Io) !parse.LinuxTexts {
         while (it.next(io) catch null) |entry| {
             const slot = try a.dupe(u8, entry.name);
             const class = text(a, io, try std.fmt.allocPrint(a, "/sys/bus/pci/devices/{s}/class", .{slot}));
-            if (!std.mem.startsWith(u8, class, "0x03")) continue;
+            const display = std.mem.startsWith(u8, class, "0x03");
+            if (!display and !parse.signalProcessingClass(class)) continue;
             const f: parse.Pci = .{
                 .slot = slot,
                 .class = class,
                 .vendor = text(a, io, try std.fmt.allocPrint(a, "/sys/bus/pci/devices/{s}/vendor", .{slot})),
                 .device = text(a, io, try std.fmt.allocPrint(a, "/sys/bus/pci/devices/{s}/device", .{slot})),
-                .vram = text(a, io, try std.fmt.allocPrint(a, "/sys/bus/pci/devices/{s}/mem_info_vram_total", .{slot})),
+                .vram = if (display) text(a, io, try std.fmt.allocPrint(a, "/sys/bus/pci/devices/{s}/mem_info_vram_total", .{slot})) else "",
             };
             try pci.append(a, f);
             if (machine.vendorOf(f.vendor) == .nvidia) try nvidia.append(a, .{ .slot = slot, .text = text(a, io, try std.fmt.allocPrint(a, "/proc/driver/nvidia/gpus/{s}/information", .{slot})) });

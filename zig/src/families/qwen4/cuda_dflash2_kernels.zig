@@ -7,16 +7,20 @@ const Rope = extern struct { rows: u32, heads: u32, dim: u32 };
 const Heads = extern struct { n: u32, heads: u32, dim: u32, cap: u32, begin: u64 };
 const Topk = extern struct { rows: u32, vocab: u32, k: u32, stride: u32 };
 
-/// The small per-call words: positions [128] i32, the attention table and length, RoPE's table, top-k values and ids.
+/// Small per-call words: positions [128] i32, the attention table and length, and top-k values and ids.
 const at_pos = 0;
 const at_table = 512;
 const at_lens = 528;
-const at_inv = 1024;
 const at_vals = 2048;
 const at_ids = 3072;
 const small_bytes = 4096;
-/// Device bytes the kernels allocate beside the engine (the small words only), for the draft charge.
-pub const device_bytes = small_bytes;
+const max_topk_pairs: usize = (small_bytes - at_vals) / 8;
+comptime {
+    std.debug.assert(at_lens == at_table + 16);
+    std.debug.assert(at_vals + max_topk_pairs * 8 <= small_bytes);
+}
+/// Upper bound charged beside the engine, including the largest per-call RoPE table.
+pub const device_bytes = small_bytes + hk.rope_table.max_bytes;
 
 pub fn Kernels(comptime C: type) type {
     const B = @import("cuda_storage.zig").Backend(C);
@@ -40,10 +44,11 @@ pub fn Kernels(comptime C: type) type {
         norms: C.norms.Norms,
         attention: C.block_attention.BlockAttention,
         small: B.Buffer,
-        inv_theta: f64 = 0,
-        inv_dim: u32 = 0,
+        rope_table: hk.rope_table.DeviceTable(B) = .{},
         last_pos: [128]i32 = undefined,
         last_pos_len: usize = 0,
+        last_dim: u32 = 0,
+        last_theta: f64 = 0,
         pub fn load(a: std.mem.Allocator, b: *B, images: Images) !*Self {
             try b.enter();
             const k = try a.create(Self);
@@ -63,6 +68,7 @@ pub fn Kernels(comptime C: type) type {
         }
         pub fn deinit(k: *Self) void {
             k.b.drain() catch {};
+            k.rope_table.deinit(k.b);
             k.b.release(k.small);
             k.attention.unload();
             k.norms.unload();
@@ -105,23 +111,26 @@ pub fn Kernels(comptime C: type) type {
             return y;
         }
         pub fn rope(k: *Self, x: T, positions: []const u64, heads: u32, dim: u32, theta: f64, y: T) !void {
-            if (x.width != @as(usize, heads) * dim or positions.len != x.rows or x.rows > 128 or dim % 2 != 0 or dim > 512) return error.DraftOperatorShape;
+            if (heads == 0 or dim == 0 or x.rows == 0 or x.width != @as(usize, heads) * dim or positions.len != x.rows or x.rows > 128 or dim % 2 != 0 or dim > 512 or x.kind != .bf16 or y.kind != .bf16 or y.rows != x.rows or y.width != x.width) return error.DraftOperatorShape;
             var pos: [128]i32 = undefined;
             for (pos[0..positions.len], positions) |*p, q| p.* = std.math.cast(i32, q) orelse return error.DraftOperatorShape;
-            if (positions.len != k.last_pos_len or !std.mem.eql(i32, pos[0..positions.len], k.last_pos[0..k.last_pos_len])) {
-                try k.b.write(k.small, at_pos, std.mem.sliceAsBytes(pos[0..positions.len]));
+            const same_pos = positions.len == k.last_pos_len and std.mem.eql(i32, pos[0..positions.len], k.last_pos[0..k.last_pos_len]);
+            const table = if (same_pos and k.last_dim == dim and k.last_theta == theta and k.rope_table.buffer != null)
+                k.rope_table.buffer.?
+            else blk: {
+                k.last_pos_len = 0;
+                if (!same_pos) try k.b.write(k.small, at_pos, std.mem.sliceAsBytes(pos[0..positions.len]));
+                const words = try hk.rope_table.build(k.a, positions, dim, theta);
+                defer k.a.free(words);
+                const buf = try k.rope_table.write(k.b, words);
                 @memcpy(k.last_pos[0..positions.len], pos[0..positions.len]);
                 k.last_pos_len = positions.len;
-            }
-            if (theta != k.inv_theta or dim != k.inv_dim) {
-                var inv: [256]f32 = undefined;
-                for (inv[0 .. dim / 2], 0..) |*v, i| v.* = hk.inverse(theta, dim, i);
-                try k.b.write(k.small, at_inv, std.mem.sliceAsBytes(inv[0 .. dim / 2]));
-                k.inv_theta = theta;
-                k.inv_dim = dim;
-            }
+                k.last_dim = dim;
+                k.last_theta = theta;
+                break :blk buf;
+            };
             var args: C.Args = .{};
-            for ([_]u64{ addr(x), k.small.ptr + at_pos, k.small.ptr + at_inv }) |p| args.add(p);
+            for ([_]u64{ addr(x), k.small.ptr + at_pos, table.ptr }) |p| args.add(p);
             args.add(Rope{ .rows = @intCast(x.rows), .heads = heads, .dim = dim });
             args.add(addr(y));
             try k.launch(k.rope_fn, @intCast(x.rows), heads, 64, &args);
@@ -160,24 +169,63 @@ pub fn Kernels(comptime C: type) type {
                 try k.gather(s.values.ptr, kept, s.kv_heads, s.dim, s.cap, s.begin, addr(cv));
             }
             const table = [2]u64{ addr(ck), addr(cv) };
-            try k.b.write(k.small, at_table, std.mem.sliceAsBytes(&table));
             const lens = [1]i32{@intCast(kept)};
-            try k.b.write(k.small, at_lens, std.mem.sliceAsBytes(&lens));
+            var meta: [20]u8 = undefined;
+            @memcpy(meta[0..16], std.mem.sliceAsBytes(&table));
+            @memcpy(meta[16..20], std.mem.sliceAsBytes(&lens));
+            try k.b.write(k.small, at_table, &meta);
             try k.attention.run(k.b.stream, addr(qh), addr(kh), addr(vh), k.small.ptr + at_table, k.small.ptr + at_lens, addr(y), .{ .h = s.heads, .hk = s.kv_heads, .rows = rows, .block = rows, .window = s.window, .scale = s.scale, .causal = s.causal });
         }
         /// Inkling's top-16 (sorted, ties to the lower id), read back; a row it marks non-finite refuses.
         pub fn topk(k: *Self, logits: T, kk: u32, ids: []u32, values: []f32) !void {
-            const rows = logits.rows;
-            if (kk == 0 or kk > 16 or rows == 0 or rows * kk > 256 or ids.len != rows * kk or values.len != ids.len) return error.DraftOperatorShape;
-            var args: C.Args = .{};
-            args.add(addr(logits));
-            args.add(Topk{ .rows = @intCast(rows), .vocab = @intCast(logits.width), .k = kk, .stride = @intCast(logits.width) });
-            args.add(k.small.ptr + at_vals);
-            args.add(k.small.ptr + at_ids);
-            try k.launch(k.topk_fn, @intCast(rows), 1, 256, &args);
-            try k.b.read(k.small, at_vals, std.mem.sliceAsBytes(values));
-            try k.b.read(k.small, at_ids, std.mem.sliceAsBytes(ids));
-            for (ids, values) |id, v| if (id >= logits.width or !std.math.isFinite(v)) return error.DraftLatticeFinite;
+            return k.topkBatch(&.{logits}, kk, &.{ids}, &.{values});
+        }
+        /// Batched top-16 across multiple streams: enqueue every launch per 256-pair chunk, then one read.
+        pub fn topkBatch(k: *Self, logits_list: []const T, kk: u32, ids_list: []const []u32, vals_list: []const []f32) !void {
+            if (logits_list.len == 0 or logits_list.len != ids_list.len or logits_list.len != vals_list.len) return error.DraftOperatorShape;
+            if (kk == 0 or kk > 16) return error.DraftOperatorShape;
+            for (logits_list, ids_list, vals_list) |logits, ids, values| {
+                const rows = logits.rows;
+                if (rows == 0 or logits.width == 0 or logits.width > std.math.maxInt(u32) or logits.kind != .bf16) return error.DraftOperatorShape;
+                const pairs = std.math.mul(usize, rows, kk) catch return error.DraftOperatorShape;
+                if (pairs > max_topk_pairs or ids.len != pairs or values.len != pairs) return error.DraftOperatorShape;
+            }
+            var staging: [max_topk_pairs * 2]u32 = undefined;
+            var start: usize = 0;
+            while (start < logits_list.len) {
+                var end: usize = start;
+                var total: usize = 0;
+                while (end < logits_list.len) {
+                    const pairs = logits_list[end].rows * kk;
+                    if (total > 0 and total + pairs > max_topk_pairs) break;
+                    total += pairs;
+                    end += 1;
+                }
+                const vals_off: usize = at_vals;
+                const ids_off: usize = at_vals + total * 4;
+                var off: usize = 0;
+                for (logits_list[start..end]) |logits| {
+                    var args: C.Args = .{};
+                    args.add(addr(logits));
+                    args.add(Topk{ .rows = @intCast(logits.rows), .vocab = @intCast(logits.width), .k = kk, .stride = @intCast(logits.width) });
+                    args.add(k.small.ptr + vals_off + off * 4);
+                    args.add(k.small.ptr + ids_off + off * 4);
+                    try k.launch(k.topk_fn, @intCast(logits.rows), 1, 256, &args);
+                    off += logits.rows * kk;
+                }
+                try k.b.read(k.small, vals_off, std.mem.sliceAsBytes(staging[0 .. total * 2]));
+                const all_vals = std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(staging[0..total]));
+                const all_ids = staging[total .. total * 2];
+                off = 0;
+                for (logits_list[start..end], ids_list[start..end], vals_list[start..end]) |logits, ids, values| {
+                    const pairs = logits.rows * kk;
+                    @memcpy(values, all_vals[off..][0..pairs]);
+                    @memcpy(ids, all_ids[off..][0..pairs]);
+                    for (ids, values) |id, v| if (id >= logits.width or !std.math.isFinite(v)) return error.DraftLatticeFinite;
+                    off += pairs;
+                }
+                start = end;
+            }
         }
     };
 }
@@ -188,5 +236,5 @@ test "DFlash2 CUDA argument words match qwen4_dflash2.cu's and inkling2's by-val
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(Heads));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(Heads, "begin") / 2);
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(Topk));
-    try std.testing.expect(at_ids + 256 * 4 <= small_bytes and at_vals + 256 * 4 <= at_ids and at_inv + 256 * 4 <= at_vals);
+    try std.testing.expect(at_ids + 256 * 4 <= small_bytes and at_vals + 256 * 4 <= at_ids);
 }

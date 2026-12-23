@@ -259,6 +259,10 @@ pub fn route(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
         .prune = try pruneArg(c, 20),
         .eps = if (try c.opt(21)) |_| @floatCast(try c.float(21)) else 0,
     };
+    if (args.len == 23) {
+        try @import("kernels_non_bos_guard.zig").launch(o, a, try c.ptr(22), try c.u(10), try c.u(11), try c.u(12), @intCast(numel(lg)), @intCast(numel(cnt)));
+        return true;
+    }
     try o.route(a, try c.u(10), try c.u(11), try c.u(12), @intCast(numel(lg)), @intCast(numel(cnt)));
     return true;
 }
@@ -305,5 +309,36 @@ pub fn segments(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
     const n = try dim(t, 0);
     if (n == 0) return true;
     try o.l2Segments(t.ptr, n, try c.usz(1), try c.usz(2), try c.u(3), try c.boolean(4, false));
+    return true;
+}
+
+/// tf_dsv41_glue_v1.engram_fuse_dec: native CUDA Engram _fuse_dec epilogue.
+pub fn engramFuseDec(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
+    const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "x", "x_stride", "kv", "kv_stride", "qk", "keep", "gate", "eps", "clamp", "sqrt_d", "D", "has_keep", "has_gate" } };
+    const x = try c.tensor(0);
+    const kv = try c.tensor(2);
+    const qk = try c.tensor(4);
+    if (x.dtype != .bf16 or kv.dtype != .bf16 or qk.dtype != .f32) return error.WrongArgument;
+    const has_keep = try c.boolean(11, false);
+    const has_gate = try c.boolean(12, false);
+    if (has_keep and (try c.tensor(5)).dtype != .f32) return error.WrongArgument;
+    if (has_gate and (try c.tensor(6)).dtype != .f32) return error.WrongArgument;
+    try @import("kernels_glue_ops.zig").engramFuseDec(
+        o,
+        x.ptr,
+        try c.int(1),
+        kv.ptr,
+        try c.int(3),
+        qk.ptr,
+        if (has_keep) try c.ptr(5) else 0,
+        if (has_gate) try c.ptr(6) else 0,
+        try dim(x, 0),
+        try c.usz(10),
+        @floatCast(try c.float(7)),
+        @floatCast(try c.float(8)),
+        @floatCast(try c.float(9)),
+        has_keep,
+        has_gate,
+    );
     return true;
 }

@@ -30,6 +30,7 @@ test {
 test {
     _ = @import("memory_pressure_test.zig");
     _ = @import("lane_host_pressure_test.zig");
+    _ = @import("lane_host_mem_governor_test.zig");
 }
 
 test {
@@ -61,4 +62,9 @@ test {
 
 test {
     _ = @import("lane_host_backend_why_test.zig");
+    _ = @import("lane_host_idle_warm_test.zig");
+    _ = @import("lane_host_warm_cache_test.zig");
+    _ = @import("lane_host_phase_test.zig");
+    _ = @import("lane_host_cancel_oom_test.zig");
+    _ = @import("agent_loop/wiring_test.zig");
 }

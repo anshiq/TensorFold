@@ -21,10 +21,12 @@ const Draft = serve.draft.Draft;
 pub const model_type = "qwen4_exp";
 /// Single-rank Flash Next accepts a DFlash2 drafter via --drafter.
 pub const takes_drafter = true;
+/// Single-rank Flash Next accepts `kv=host` mapped host sparse KV after kernel probe admission.
+pub const supports_kv_host = true;
 /// Most MTP drafts `--mtp-drafts` may ask of the head.
 pub const mtp_max_drafts = @import("facts.zig").mtp_max_drafts;
 /// The checkpoints the plan admits: MLX affine (2- to 8-bit, g32/g64), split TFQ6, and ModelOpt NVFP4.
-pub const formats: []const []const u8 = &.{ "mlx-q3g32", "mlx-q4g32", "mlx-q4g64", "mlx-q6g32", "mlx-q8g64", "tfq6", "modelopt-mixed" };
+pub const formats: []const []const u8 = &.{ "mlx-q3g32", "mlx-q4g32", "mlx-q4g64", "mlx-q6g32", "mlx-q8g64", "tfq6", "modelopt-mixed", "exl3" };
 /// Positions a stream holds when neither --context nor the checkpoint's config names a window.
 pub const default_context: i64 = 32768;
 /// The engine cuts prompts itself.
@@ -90,6 +92,11 @@ pub fn admit(a: std.mem.Allocator, gpa: std.mem.Allocator, c: *const config.Conf
 
 /// `admit`, accepting split `.tffp6` MoE sidecars when `tfq6_bytes > 0` (single-rank, BF16 activations).
 pub fn admitWithTfq6(a: std.mem.Allocator, gpa: std.mem.Allocator, c: *const config.Config, index_json: []const u8, world: u32, rank: u32, window: u64, room: u64, tfq6_bytes: u64, bf16_act: bool, problem: *[]const u8) Refused!Verdict {
+    return admitWithKv(a, gpa, c, index_json, world, rank, window, room, tfq6_bytes, bf16_act, false, problem);
+}
+
+/// `admitWithTfq6` with explicit `host_kv`: sparse KV counts against host RAM when true.
+pub fn admitWithKv(a: std.mem.Allocator, gpa: std.mem.Allocator, c: *const config.Config, index_json: []const u8, world: u32, rank: u32, window: u64, room: u64, tfq6_bytes: u64, bf16_act: bool, host_kv: bool, problem: *[]const u8) Refused!Verdict {
     const spec = c.global_affine;
     const is_tfq6 = tfq6_bytes > 0;
     if (is_tfq6 and (world != 1 or c.quant_format != .mlx)) return refuse(a, problem, "Flash Next TFQ6 on HIP supports single-rank MLX checkpoints (--tp 1); requested --tp {d}", .{world});
@@ -115,6 +122,10 @@ pub fn admitWithTfq6(a: std.mem.Allocator, gpa: std.mem.Allocator, c: *const con
     const token = plan.tokenBytesForRank(c, world, rank, 2, inv.has_mtp) catch return refuse(a, problem, "Flash Next's layer types are unreadable", .{});
     if (token == 0) return refuse(a, problem, "Flash Next on HIP requires at least one sparse attention layer", .{});
     const stream = plan.streamBytes(c, world) catch return refuse(a, problem, "Flash Next's DeltaNet heads do not split over --tp {d}", .{world});
+    if (host_kv) {
+        const fits = @import("kv_host.zig").fitsVram(room, w.device(rank), scratch_bytes, stream);
+        return .{ .spec = spec, .weights = w.device(rank), .host = w.host +| window *| token, .most = if (fits) window else 0, .fits = fits, .has_mtp = inv.has_mtp };
+    }
     const most = plan.Fit.window(room, w.device(rank), scratch_bytes, token, stream);
     return .{ .spec = spec, .weights = w.device(rank), .host = w.host, .most = most, .fits = most >= window, .has_mtp = inv.has_mtp };
 }
@@ -148,11 +159,13 @@ fn check(
     var c = config.Config.readHip(gpa, io, dir) catch |err| return refuse(a, problem, "{s} is not a Flash Next checkpoint the HIP engine reads ({s})", .{ dir, @errorName(err) });
     defer c.deinit();
     const text = readIndex(a, io, dir) catch |err| return refuse(a, problem, "cannot read {s}/model.safetensors.index.json ({s})", .{ dir, @errorName(err) });
-    const has_tfq6 = tfq6_pack.marked(io, dir) catch |err| return refuse(a, problem, "cannot inspect {s} for TFQ6 sidecars ({s})", .{ dir, @errorName(err) });
-    const tfq6_bytes: u64 = if (has_tfq6) tfq6_pack.shardBytes(a, io, dir, &c) catch |err| return refuse(a, problem, "invalid Flash Next TFQ6 sidecar in {s} ({s})", .{ dir, @errorName(err) }) else 0;
     const card = cardCaps(gpa, io, dev) catch |err| return refuse(a, problem, "the native HIP engine cannot read the GPU's memory ({s})", .{@errorName(err)});
     const bytes = card.room;
-    const v = admitWithTfq6(a, gpa, &c, text, o.world, o.rank, o.window, bytes, tfq6_bytes, card.bf16, problem) catch |err| return err;
+    const host_kv = dev.policy.kv == .host;
+    if (c.quant_format == .exl3) return checkExl3(a, &c, text, o, bytes, host_kv, problem);
+    const has_tfq6 = tfq6_pack.marked(io, dir) catch |err| return refuse(a, problem, "cannot inspect {s} for TFQ6 sidecars ({s})", .{ dir, @errorName(err) });
+    const tfq6_bytes: u64 = if (has_tfq6) tfq6_pack.shardBytes(a, io, dir, &c) catch |err| return refuse(a, problem, "invalid Flash Next TFQ6 sidecar in {s} ({s})", .{ dir, @errorName(err) }) else 0;
+    const v = admitWithKv(a, gpa, &c, text, o.world, o.rank, o.window, bytes, tfq6_bytes, card.bf16, host_kv, problem) catch |err| return err;
     if (!v.fits) return refuse(
         a,
         problem,
@@ -161,6 +174,27 @@ fn check(
             "of the {d:.2} GiB this card grants: a {d}-token window does not fit (at most {d}); " ++
             "lower --context, add ranks (--tp), or use a lower-bit checkpoint",
         .{ v.spec.bits, o.world, gibs(v.weights), gibs(v.host), gibs(scratch_bytes), gibs(bytes), o.window, v.most },
+    );
+}
+
+/// An EXL3 checkpoint's admission (exl3_admit.zig): one rank, its names, its bytes and one stream in `room`.
+fn checkExl3(a: std.mem.Allocator, c: *const config.Config, text: []const u8, o: anytype, room: u64, host_kv: bool, problem: *[]const u8) Refused!void {
+    const enabled = @import("sys").environment.read(bool, "TF_FLASHNEXT_HIP_EXL3", false) catch
+        return refuse(a, problem, "TF_FLASHNEXT_HIP_EXL3 must be 0 or 1", .{});
+    if (!enabled) return refuse(a, problem, "Flash Next EXL3 on HIP is unqualified; explicit TF_FLASHNEXT_HIP_EXL3=1 is required for checkpoint validation of FP16 expert activation arithmetic", .{});
+    var missing: []const u8 = "";
+    const v = @import("exl3_admit.zig").admitWithKv(a, c, text, o.world, o.window, room, scratch_bytes, host_kv, &missing) catch |err| return switch (err) {
+        error.Exl3OneRank => refuse(a, problem, "Flash Next EXL3 on HIP serves on one GPU; serve without --tp", .{}),
+        error.MissingExl3Tensor => refuse(a, problem, "the EXL3 checkpoint's index lacks {s}", .{missing}),
+        error.UnsupportedExl3Mtp => refuse(a, problem, "Flash Next EXL3 on HIP supports a single sparse-attention MTP layer", .{}),
+        else => refuse(a, problem, "the EXL3 checkpoint's index is unreadable ({s})", .{@errorName(err)}),
+    };
+    if (!v.fits) return refuse(
+        a,
+        problem,
+        "Flash Next EXL3 holds {d:.2} GiB of weights ({d:.1} GiB of n-gram tables in host memory) and {d:.1} GiB of " ++
+            "scratch, of the {d:.2} GiB this card grants: a {d}-token window does not fit (at most {d}); lower --context",
+        .{ gibs(v.weights), gibs(v.host), gibs(scratch_bytes), gibs(room), o.window, v.most },
     );
 }
 
@@ -223,6 +257,7 @@ fn prepare(
     _ = try steps.together(a, .{ 0, 0 }, .first, problem);
     const e = engineOf(gpa, io, dev, dir, mine, steps) catch |err| return switch (err) {
         error.PeerRefused, error.LinkFailed => steps.stoppedBy(a, problem),
+        error.MappedHostProbeFailed => steps.refuseAll(a, problem, "{s}", .{hip.mapped_host.kv_host_refusal}),
         else => steps.refuseAll(
             a,
             problem,
@@ -344,6 +379,7 @@ fn lanesOf(gpa: std.mem.Allocator, dev: hip.Device, o: anytype, p: Prepared, str
 /// The HIP backend's flag refusal for Flash Next, run on every rank before it reads the checkpoint or opens a device.
 pub fn refusal(o: anytype) ?[]const u8 {
     _ = o;
+    if (@import("../head_mxfp8.zig").refusal(@import("../head_mxfp8.zig").enabled())) |why| return why;
     return @import("../mtp_weights.zig").refusal("HIP", @import("../mtp_weights.zig").format());
 }
 
@@ -370,6 +406,13 @@ pub fn open(
         .{ o.streams, gibs(p.per * o.streams), p.window, gibs(p.room), p.fit },
     );
     const streams = @min(p.fit, @max(o.streams, 1));
+    const credited: u64 = if (p.draft) |x| x.pool.items.len * x.streamBytes() else 0;
+    @import("kv_pages.zig").open(p.e, streams, p.per, credited) catch |err| return steps.refuseAll(
+        a,
+        problem,
+        "the native HIP engine cannot make the KV page pool ({s})",
+        .{@errorName(err)},
+    );
     const own = lanesOf(gpa, dev, o, p, streams) catch |err| return steps.refuseAll(
         a,
         problem,

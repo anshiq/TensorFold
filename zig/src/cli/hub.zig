@@ -30,6 +30,10 @@ const titles = [_]struct { model_type: []const u8, title: []const u8 }{
     .{ .model_type = "lfm2_moe", .title = "LFM2.5-24B-A2B" },
     .{ .model_type = "unlimited-ocr", .title = "Unlimited-OCR-2" },
     .{ .model_type = "mistral_contrastive", .title = "Mistral Multimodal Embed 1B" },
+    .{ .model_type = "mistral_large5", .title = "Mistral 5 Nano (NemoChonk-95B)" },
+    .{ .model_type = "nemochonk", .title = "Mistral 5 Nano (NemoChonk-95B)" },
+    .{ .model_type = "muse_glimmer", .title = "Muse Glimmer 1.5 (30B)" },
+    .{ .model_type = "muse_glimmer_text", .title = "Muse Glimmer 1.5 (30B)" },
 };
 
 fn displayTitle(model_type: []const u8) []const u8 {
@@ -89,7 +93,8 @@ pub fn blockedBy(a: Allocator, io: std.Io, path: []const u8) !?[]const u8 {
 
 /// The repo's cache folder name: models--org--name.
 pub fn repoDirName(a: Allocator, repo: []const u8) ![]const u8 {
-    const slash = std.mem.indexOfScalar(u8, repo, '/') orelse return error.BadRepoId;
+    if (!isRepoIdLike(repo)) return error.BadRepoId;
+    const slash = std.mem.indexOfScalar(u8, repo, '/').?;
     return std.fmt.allocPrint(a, "models--{s}--{s}", .{ repo[0..slash], repo[slash + 1 ..] });
 }
 
@@ -160,7 +165,7 @@ pub fn cachedSnapshotRev(a: Allocator, io: std.Io, hub: []const u8, repo: []cons
 
 /// A cached snapshot that carries either a token model's config.json or a Diffusers model_index.json.
 fn snapshotHasIndex(a: Allocator, io: std.Io, snapshot: []const u8) bool {
-    for ([_][]const u8{ "config.json", "model_index.json" }) |name| {
+    for ([_][]const u8{ "config.json", "params.json", "model_index.json" }) |name| {
         const path = std.fs.path.join(a, &.{ snapshot, name }) catch continue;
         defer a.free(path);
         const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch continue;
@@ -176,6 +181,7 @@ pub fn isRepoIdLike(text: []const u8) bool {
     if (slash == 0 or slash == text.len - 1) return false;
     for ([_][]const u8{ text[0..slash], text[slash + 1 ..] }) |part| {
         if (part.len > 96) return false;
+        if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
         for (part) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.')) return false;
     }
     return true;
@@ -193,7 +199,13 @@ pub fn configInt(a: Allocator, io: std.Io, dir: []const u8, key: []const u8) ?u6
 
 /// config.json's model_type in `a`, "unknown" when unreadable.
 pub fn modelType(a: Allocator, io: std.Io, dir: []const u8) []const u8 {
-    const text = @import("checkpoint_config").optional(a, io, dir) orelse return "unknown";
+    if (@import("core").gguf.admit.isGgufPath(dir)) {
+        var ignored: []const u8 = "";
+        const info = @import("core").gguf.admit.inspectFile(a, a, io, dir, &ignored) catch return "unknown";
+        return a.dupe(u8, info.model_type) catch "unknown";
+    }
+    const text = @import("checkpoint_config").optional(a, io, dir) orelse
+        return if (@import("checkpoint_config").isMistralLarge5Dir(io, dir)) "mistral_large5" else "unknown";
     var parsed = std.json.parseFromSlice(std.json.Value, a, text, .{}) catch return "unknown";
     defer parsed.deinit();
     if (parsed.value != .object) return "unknown";
@@ -567,4 +579,12 @@ test "hub: the cache's repos are the ones a Zig family serves, as models lists t
     try std.testing.expectEqualStrings("Org/Flash", got[0]);
     try env.put("HF_HUB_CACHE", try std.fs.path.join(a, &.{ root, "missing" }));
     try std.testing.expectEqual(@as(usize, 0), (try cachedRepos(a, io, &env)).len);
+}
+
+test "security: repo IDs reject dot and parent path components" {
+    for ([_][]const u8{ "./repo", "../repo", "org/.", "org/..", "./.", "../..", "./..", "../." }) |bad| {
+        try std.testing.expect(!isRepoIdLike(bad));
+        try std.testing.expectError(error.BadRepoId, repoDirName(std.testing.allocator, bad));
+    }
+    try std.testing.expect(isRepoIdLike("Org/Model-1.5_v2"));
 }

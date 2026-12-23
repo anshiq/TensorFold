@@ -27,6 +27,14 @@ test "slide admission: Metal entry points refuse before checkpoint or device acc
             const want = "Kimi: learned states and on-disk prompt states are not implemented";
             try @import("slide_open_test.zig").message(open, f.model_type, want);
             try @import("slide_open_test.zig").message(kimi.open, f.model_type, want);
+        } else if (std.mem.eql(u8, f.model_type, "mistral_large5") or std.mem.eql(u8, f.model_type, "nemochonk")) {
+            const want = "NemoChonk: learned states and on-disk prompt states are not implemented";
+            try @import("slide_open_test.zig").message(open, f.model_type, want);
+            try @import("slide_open_test.zig").message(@import("nemochonk_metal.zig").open, f.model_type, want);
+        } else if (std.mem.eql(u8, f.model_type, "muse_glimmer") or std.mem.eql(u8, f.model_type, "muse_glimmer_text")) {
+            const want = "Muse Glimmer 1.5: learned states and on-disk prompt states are not implemented";
+            try @import("slide_open_test.zig").message(open, f.model_type, want);
+            try @import("slide_open_test.zig").message(@import("muse_glimmer_metal.zig").open, f.model_type, want);
         } else try check(open, "Macs", &.{f.model_type});
     }
     try check(@import("gemma4.zig").open, "Macs", &.{"gemma4"});
@@ -199,7 +207,12 @@ test "Metal capabilities: open refuses unsupported --variant, --drafter and --vi
         try std.testing.expect((try open(a, std.testing.allocator, io, .{ .dir = "missing", .model_type = t, .variant = "v1" }, &why)) == null);
         try std.testing.expectEqualStrings("--variant selects an EXLR8 manifest; this family has no native variant selector", why);
     }
-    for ([_][]const u8{ "nemotron_h", "spark2_5", "sensenova_loop", "inkling2" }) |t| {
+    {
+        var why: []const u8 = "";
+        try std.testing.expect((try open(a, std.testing.allocator, io, .{ .dir = "missing", .model_type = "inkling2", .drafter = "d" }, &why)) == null);
+        try std.testing.expectStringEndsWith(why, "(MissingManifest)");
+    }
+    for ([_][]const u8{ "nemotron_h", "spark2_5", "sensenova_loop" }) |t| {
         var why: []const u8 = "";
         try std.testing.expect((try open(a, std.testing.allocator, io, .{ .dir = "missing", .model_type = t, .drafter = "d" }, &why)) == null);
         try std.testing.expectStringStartsWith(why, "--drafter is supported for ");

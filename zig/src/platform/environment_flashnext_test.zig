@@ -33,13 +33,21 @@ fn check(name: []const u8, raw: []const u8, valid: bool) !void {
     try t.expect(std.mem.endsWith(u8, why.?, e.rule(name).forms));
 }
 
-test "Flash Next strict env: the table holds all 67 settings: 45 switches, 13 integers, 3 reals, 6 structured" {
+test "Flash Next strict env: the table holds all 73 settings: 50 switches, 13 integers, 3 reals, 7 structured" {
     var counts: [4]usize = @splat(0);
     for (e.rules) |r| if (r.scope == .flashnext) {
         try t.expect(std.mem.startsWith(u8, r.name, "TF_FLASHNEXT_") or std.mem.startsWith(u8, r.name, "FZ_") or std.mem.eql(u8, r.name, "TENSORFOLD_CHECKPOINT_SHA256"));
         counts[@backingInt(group(r))] += 1;
     };
-    try t.expectEqual([4]usize{ 45, 13, 3, 6 }, counts);
+    try t.expectEqual([4]usize{ 50, 13, 3, 7 }, counts);
+}
+
+test "Flash Next strict env: FACT_ROWS takes exactly 0, 64 or 128 and refuses any other row count by name" {
+    const name = "TF_FLASHNEXT_FACT_ROWS";
+    for ([_][]const u8{ "0", "64", "128" }) |raw| try check(name, raw, true);
+    try t.expectEqual(@as(u64, 64), try e.value(u64, name, null, 64));
+    try t.expectEqual(@as(u64, 128), try e.value(u64, name, "128", 64));
+    for ([_][]const u8{ "-1", "128.0", "pairs", "1", "32", "63", "65", "96", "127", "129", "256" }) |raw| try check(name, raw, false);
 }
 
 test "Flash Next strict env: unset reads the caller default and every row keeps its blank contract" {
@@ -266,4 +274,54 @@ test "Flash Next migrated shared names keep checkpoint scope and common prefill 
     const flash = (try e.refusal(t.allocator, share, .{ .flashnext = true })).?;
     defer t.allocator.free(flash);
     try t.expect(std.mem.startsWith(u8, flash, share.name));
+}
+
+test "Flash Next strict env: parallel-V GDN refuses blank before device or checkpoint access" {
+    const name = "TF_FLASHNEXT_GDN_VSPLIT";
+    try t.expectEqual(@as(?u64, null), try e.parse(name, null));
+    try e.checkScope(.flashnext, Fixture{ .name = name });
+    for ([_][]const u8{ "0", "1" }) |raw| try check(name, raw, true);
+    for ([_][]const u8{ "", " ", "\t", " \t\r\n", " 1", "1 ", "2", "true" }) |raw| {
+        const fixture: Fixture = .{ .name = name, .raw = raw };
+        try t.expectError(error.InvalidEnvironment, e.checkScope(.flashnext, fixture));
+        try t.expectError(error.InvalidEnvironment, e.parse(name, raw));
+        const why = (try e.refusal(t.allocator, fixture, .{ .flashnext = true })).?;
+        defer t.allocator.free(why);
+        try t.expect(std.mem.startsWith(u8, why, name));
+        try t.expect(std.mem.endsWith(u8, why, e.rule(name).forms));
+        for (why) |byte| try t.expect(byte >= 0x20 and byte <= 0x7e);
+    }
+}
+
+test "Flash Next strict env: the MXFP8 lm_head flag refuses blank and words before device or checkpoint access" {
+    const name = "TF_FLASHNEXT_HEAD_MXFP8";
+    try t.expectEqual(@as(?u64, null), try e.parse(name, null));
+    try e.checkScope(.flashnext, Fixture{ .name = name });
+    for ([_][]const u8{ "0", "1" }) |raw| try check(name, raw, true);
+    for ([_][]const u8{ "", " ", "\t", " 1", "1 ", "2", "true", "mxfp8" }) |raw| {
+        const fixture: Fixture = .{ .name = name, .raw = raw };
+        try t.expectError(error.InvalidEnvironment, e.checkScope(.flashnext, fixture));
+        try t.expectError(error.InvalidEnvironment, e.parse(name, raw));
+        const why = (try e.refusal(t.allocator, fixture, .{ .flashnext = true })).?;
+        defer t.allocator.free(why);
+        try t.expect(std.mem.startsWith(u8, why, name));
+        try t.expect(std.mem.endsWith(u8, why, e.rule(name).forms));
+    }
+}
+
+test "Flash Next strict env: head screen refuses blank and whitespace before device or checkpoint access" {
+    const name = "TF_FLASHNEXT_HEAD_SCREEN";
+    try t.expectEqual(@as(?u64, null), try e.parse(name, null));
+    try e.checkScope(.flashnext, Fixture{ .name = name });
+    for ([_][]const u8{ "0", "1" }) |raw| try check(name, raw, true);
+    for ([_][]const u8{ "", " ", "\t", " \t\r\n", " 0", "0 ", " 1", "1 ", "2", "true", "-1" }) |raw| {
+        const fixture: Fixture = .{ .name = name, .raw = raw };
+        try t.expectError(error.InvalidEnvironment, e.checkScope(.flashnext, fixture));
+        try t.expectError(error.InvalidEnvironment, e.parse(name, raw));
+        const why = (try e.refusal(t.allocator, fixture, .{ .flashnext = true })).?;
+        defer t.allocator.free(why);
+        try t.expect(std.mem.startsWith(u8, why, name));
+        try t.expect(std.mem.endsWith(u8, why, e.rule(name).forms));
+        for (why) |byte| try t.expect(byte >= 0x20 and byte <= 0x7e);
+    }
 }

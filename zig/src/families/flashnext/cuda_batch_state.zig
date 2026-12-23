@@ -84,44 +84,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         /// Which rows get the head: the last (a prompt), every row (a verify window or a round), or none.
         pub const Logits = enum { last, all, none };
 
-        /// A read-out's kept tensors (fn_back's HcKept): h, normed, v fp32, up, inject.
-        pub const HcKeep = struct { h: u64 = 0, normed: u64 = 0, v: u64 = 0, up: u64 = 0, inject: u64 = 0 };
-
-        /// A layer's kept tensors, row strides their own widths; 0 leaves one out.
-        pub const LayerKeep = struct {
-            /// DeltaNet: projection rows [rows, proj] and the conv history before the chunk.
-            proj: u64 = 0,
-            hist: u64 = 0,
-            /// The chain's end state goes here, the sequence's own left as before the chunk; 0: in place.
-            state_out: u64 = 0,
-            /// This layer's pending-row log and its control word (fn_late in flashnext_batch.cu); 0: none.
-            log: u64 = 0,
-            log_ctl: u64 = 0,
-            attn_hc: HcKeep = .{},
-            mlp_hc: HcKeep = .{},
-            /// The mixer's and MoE's branches [rows, dims] bf16 as the write-backs add them.
-            mix_branch: u64 = 0,
-            moe_branch: u64 = 0,
-            /// The MoE layer (fn_back's MoeKept): its input [rows, dims] bf16, experts and weights [rows, 11].
-            moe_x: u64 = 0,
-            moe_ids: u64 = 0,
-            moe_wts: u64 = 0,
-            /// Attention (fn_back's AttnKept): q|gate, k and v projections, and o_proj's input, bf16.
-            pq: u64 = 0,
-            pk: u64 = 0,
-            pv: u64 = 0,
-            gated: u64 = 0,
-        };
-
-        /// What a pass keeps: a drafted window's rollback (cuda_mtp.zig), or a trainer's.
-        pub const Keep = struct {
-            layers: [layers_n]LayerKeep = @splat(.{}),
-            mixer: HcKeep = .{},
-            loop: []const Keep = &.{}, // --loop-adapter: each extra pass's core DeltaNet rollback (cuda_loop_draft.zig)
-        };
-
-        /// A sequence of a training pass (Pass.spans): its first row and its rows.
-        pub const Span = struct { at: usize, rows: usize };
+        const keep = @import("cuda_batch_keep.zig").NS(S);
+        pub const HcKeep = keep.HcKeep;
+        pub const LayerKeep = keep.LayerKeep;
+        pub const Keep = keep.Keep;
+        pub const Span = keep.Span;
 
         /// Adds to a layer's fp32 MoE output `out` [rows, dims] before rounding.
         pub const MoeAdd = struct {
@@ -142,8 +109,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         /// A caller's view into the pass. Without any, the pass is the server's prompt pass.
         pub const Hooks = struct {
             logits: Logits = .last,
-            /// Device [rows, vocab] bf16 for `.all` (else the pass's own buffer for the last row).
-            logits_out: u64 = 0,
+            logits_out: u64 = 0, // Device [rows, vocab] bf16 for `.all` (else pass's own buffer for last row).
+            greedy_best: ?@import("cuda_head_screen.zig").NS(S).GreedyBestOut = null, // Greedy [rows, 4] fp32.
             keep: ?*Keep = null,
             streams: u64 = 0, // Device [rows, wide] bf16: rows' streams after last write-back; 0: none.
             taps: Taps = .{}, // target hidden-state taps for an external drafter (e.g. DFlash2); count 0: none
@@ -153,8 +120,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             prompt: bool = false,
             /// The last row's scores also in seq.logits (a sync, a vocab-row copy).
             host_logits: bool = true,
-            /// Prompt cache marks inside this pass: each one's states go to its kept buffer.
-            marks: [max_marks]Mark = .{ .{}, .{} },
+            marks: [max_marks]Mark = .{ .{}, .{} }, // Prompt cache marks: states go to each kept buffer.
+            next: []const u32 = &.{}, // ids likely to start the next prompt pass
             /// TF_FLASHNEXT_GRAPH_TAIL: a lone verify's copies and row best in its graph.
             tail: ?*const @import("cuda_graph_tail.zig").NS(S).Tail = null,
         };
@@ -238,6 +205,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         const sizes = @import("cuda_scratch_sizes.zig").NS(S);
         pub const head_rows_one = sizes.head_rows_one;
         pub const Sizes = sizes.Sizes;
+        pub const gdn_lane_bytes = sizes.gdn_lane_bytes;
+        pub const gdn_lanes_bytes = sizes.gdn_lanes_bytes;
+        pub const ple_lane_bytes = sizes.ple_lane_bytes;
+        pub const ple_lanes_bytes = sizes.ple_lanes_bytes;
+        pub const tap_lanes_bytes = sizes.tap_lanes_bytes;
         const hcPartBytes = sizes.hcPartBytes;
         const partRows = sizes.partRows;
 
@@ -265,6 +237,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             mixed: u64 = 0,
             xsm: u64 = 0,
             proj: u64 = 0,
+            /// The BF16 tail output of a block-FP8 stitched projection: cap x tail_rows bf16; 0: none held.
+            tail: u64 = 0,
+            tail_rows: usize = 0,
             part: u64 = 0,
             rank_input: u64 = 0,
             rank_gather: u64 = 0,
@@ -286,8 +261,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             qids: u64 = 0,
             qnk: u64 = 0,
             qspr: u64 = 0,
-            /// A shared round's lane table (lanes_bytes) for its one-launch attention.
+            /// A shared round's lane table (lanes_bytes) and staged GDN/PLE/tap lane tables.
             lanes_tab: u64 = 0,
+            gdn_lanes: u64 = 0,
+            ple_lanes: u64 = 0,
+            tap_lanes: u64 = 0,
             ao: u64 = 0,
             gated: u64 = 0,
             gxs_attn: u64 = 0,
@@ -339,15 +317,6 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 return b.ptr;
             }
 
-            /// Byte offsets of the staged ids, positions, n-gram rows and their sums in `host`, and its length.
-            fn hostAt(cap: usize) [6]usize {
-                const pos = std.mem.alignForward(usize, cap * 4, 16);
-                const emb = pos + (cap + 1) * 16;
-                const xs = emb + cap * dims * 2;
-                const tab = std.mem.alignForward(usize, xs + cap * (dims / 32) * 4, 16);
-                return .{ 0, pos, emb, xs, tab, tab + lanes_bytes };
-            }
-
             /// Waits until the last pass's uploads have read `host`, so it may change.
             pub fn ready(s: *Scratch) !void {
                 if (s.staging) |*g| try g.ready();
@@ -365,46 +334,33 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
             /// The staged ids [n], positions [n] (in 16-byte rows), n-gram rows [n, dims] and their 32-group sums.
             pub fn hostIds(s: *const Scratch, n: usize) []i32 {
-                return @alignCast(std.mem.bytesAsSlice(i32, s.host.?.bytes[hostAt(s.cap)[0]..][0 .. n * 4]));
+                return @alignCast(std.mem.bytesAsSlice(i32, s.host.?.bytes[sizes.hostAt(s.cap)[0]..][0 .. n * 4]));
             }
             pub fn hostPos(s: *const Scratch, n: usize) []i32 {
-                return @alignCast(std.mem.bytesAsSlice(i32, s.host.?.bytes[hostAt(s.cap)[1]..][0 .. n * 4]));
+                return @alignCast(std.mem.bytesAsSlice(i32, s.host.?.bytes[sizes.hostAt(s.cap)[1]..][0 .. n * 4]));
             }
-            /// The staged lane table (lanes_bytes).
             pub fn hostLanes(s: *const Scratch) []u8 {
-                return s.host.?.bytes[hostAt(s.cap)[4]..][0..lanes_bytes];
+                return s.host.?.bytes[sizes.hostAt(s.cap)[4]..][0..lanes_bytes];
+            }
+            pub fn hostGdnLanes(s: *const Scratch) []u8 {
+                return s.host.?.bytes[sizes.hostAt(s.cap)[5]..][0..gdn_lanes_bytes];
+            }
+            pub fn hostPleLanes(s: *const Scratch) []u8 {
+                return s.host.?.bytes[sizes.hostAt(s.cap)[6]..][0..ple_lanes_bytes];
+            }
+            pub fn hostTapLanes(s: *const Scratch) []u8 {
+                return s.host.?.bytes[sizes.hostAt(s.cap)[7]..][0..tap_lanes_bytes];
             }
             pub fn hostEmb(s: *const Scratch, n: usize) []u16 {
-                return @alignCast(std.mem.bytesAsSlice(u16, s.host.?.bytes[hostAt(s.cap)[2]..][0 .. n * dims * 2]));
+                return @alignCast(std.mem.bytesAsSlice(u16, s.host.?.bytes[sizes.hostAt(s.cap)[2]..][0 .. n * dims * 2]));
             }
             pub fn hostXs(s: *const Scratch, n: usize) []f32 {
-                return @alignCast(std.mem.bytesAsSlice(f32, s.host.?.bytes[hostAt(s.cap)[3]..][0 .. n * (dims / 32) * 4]));
+                return @alignCast(std.mem.bytesAsSlice(f32, s.host.?.bytes[sizes.hostAt(s.cap)[3]..][0 .. n * (dims / 32) * 4]));
             }
 
             /// Bytes `alloc(cap)` takes on the device.
             pub fn bytes(cap: usize, z: Sizes) usize {
-                const head_rows = z.head_rows;
-                const pairs = cap * z.slots;
-                const nblk = cdiv(pairs, plan_small);
-                const items = cdiv(pairs, tile) + experts_n + 1;
-                var n: usize = 0;
-                n += cap * 4 + (cap + 1) * 16;
-                n += cap * streams * 4 + cap * wide * 2 * 2 + cap * pss_n * 4 + cap * (low + 4) * 2 + hcPartBytes(cap, z.keep_rows);
-                n += cap * wide * 2 + (if (z.lane_reduce) 8 * cap * dims * 4 else 0);
-                n += cap * low * 2 + cap * (low / 32) * 4 + cap * streams * 2 + cap * dims * 2 + cap * (dims / 32) * 4;
-                n += cap * proj_row * 2 + partRows(cap) * dims * 4 + cap * gdn.value_dim * (2 + 4 + 4) + cap * (gdn.value_dim / 32) * 4;
-                n += cap * (2 * gdn.nk * gdn.dk + 2 * gdn.nv) * 4;
-                n += cap * q_heads * head_dim * 2 + cap * index_heads * index_dim * 2;
-                n += att_rows * nch * q_heads * (head_dim + 2) * 4 + cap * out_k * 2 * 2 + cap * (out_k / 32) * 4;
-                n += fused_rows * (idw + 2) * 4 + lanes_bytes;
-                n += cap * (experts_n + 1) * 4 + pairs * 4 * 2 + pairs * 4 + items * 3 * 4 + 8 + pairs * 4 + nblk * (experts_n + 1) * 4 + pairs * 4;
-                n += cap * z.shared * 6 + cap * dims * 4;
-                n += sizes.moeActBytes(cap, z.slots) + (if (z.exl3) sizes.exl3Bytes(cap, z.slots) else 0) + (pairs + z.slots) * dims * 4 + cap * dims * 2;
-                n += cap * dims * 2 + cap * (dims / 32) * 4 + cap * wide * 2 + cap * dims * 2 + 4 * cap * dims * 4;
-                n += cap * wide * 2 * 2 + cap * streams * 4 + vocab * 2 + head_rows * vocab + half * 4 + 4096;
-                n += (cap + 1) * dims * 4 + cap * pocket_stride * 4;
-                n += cap * out_k * 4 + cap * dims * 6;
-                return n;
+                return sizes.scratchBytes(cap, z);
             }
 
             pub fn alloc(gpa: std.mem.Allocator, d: *const cuda.Driver, stream: cuda.Stream, cap: usize, z: Sizes) !Scratch {
@@ -435,6 +391,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 s.mixed = try s.add(gpa, d, cap * dims * 2);
                 s.xsm = try s.add(gpa, d, cap * (dims / 32) * 4);
                 s.proj = try s.add(gpa, d, cap * proj_row * 2);
+                if (z.tail != 0) {
+                    s.tail = try s.add(gpa, d, cap * z.tail * 2);
+                    s.tail_rows = z.tail;
+                }
                 s.rank_input = try s.add(gpa, d, cap * out_k * 2);
                 s.rank_gather = try s.add(gpa, d, cap * out_k * 2);
                 s.rank_output = try s.add(gpa, d, cap * dims * 2);
@@ -457,6 +417,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 s.qnk = try s.add(gpa, d, fused_rows * 4);
                 s.qspr = try s.add(gpa, d, fused_rows * 4);
                 s.lanes_tab = try s.add(gpa, d, lanes_bytes);
+                s.gdn_lanes = try s.add(gpa, d, gdn_lanes_bytes);
+                s.ple_lanes = try s.add(gpa, d, ple_lanes_bytes);
+                s.tap_lanes = try s.add(gpa, d, tap_lanes_bytes);
                 s.ao = try s.add(gpa, d, cap * out_k * 2);
                 s.gated = try s.add(gpa, d, cap * out_k * 2);
                 s.gxs_attn = try s.add(gpa, d, cap * (out_k / 32) * 4);
@@ -475,9 +438,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 s.shared_out = try s.add(gpa, d, cap * dims * 4);
                 s.moe_act = try s.add(gpa, d, sizes.moeActBytes(cap, z.slots));
                 if (z.exl3) s.exl3_scratch = try s.add(gpa, d, sizes.exl3Bytes(cap, z.slots));
-                s.y = try s.add(gpa, d, (pairs + z.slots) * dims * 4); // a spare row: the exchange's odd-row pad
+                s.y = try s.add(gpa, d, (pairs + sizes.extraMoeRows(z.tp) * z.slots) * dims * 4); // exchange pad rows
                 s.branch = try s.add(gpa, d, cap * dims * 2);
-                s.moe_f32 = try s.add(gpa, d, (cap + 1) * dims * 4);
+                s.moe_f32 = try s.add(gpa, d, (cap + sizes.extraMoeRows(z.tp)) * dims * 4);
                 s.pocket_act = try s.add(gpa, d, cap * pocket_stride * 4);
                 s.ple_emb = try s.add(gpa, d, cap * dims * 2);
                 s.ple_xs = try s.add(gpa, d, cap * (dims / 32) * 4);
@@ -496,7 +459,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 s.dummy = try s.add(gpa, d, 4096);
                 try s.bufs.items[s.bufs.items.len - 1].fill8(0, stream.handle);
                 try stream.synchronize();
-                s.host = try cuda.HostBuffer.alloc(d, hostAt(cap)[5]);
+                s.host = try cuda.HostBuffer.alloc(d, sizes.hostAt(cap)[8]);
                 s.staging = .{ .q = .{ .stream = stream, .event = try cuda.Event.init(d, false) } };
                 if (shared.on()) s.side = try shared.Side.init(d); // last: a refused allocation above never makes a stream
                 return s;
@@ -553,6 +516,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             layers: []const Layer,
             mixer: HcW,
             head: Q4,
+            screen: ?*const @import("cuda_head_screen.zig").NS(S).Screen = null, // TF_FLASHNEXT_HEAD_SCREEN
+            /// A GPTQ int4 head (cuda_int4_experts.zig); `head` is then empty and the readout runs int4.dense.
+            head_int4: ?@import("cuda").int4.Mat = null,
             ngram: *const ple.Ngram,
             /// The engine's own adds to the MoE outputs: a taught folder's pockets (null: none).
             pocket: ?MoeAdd = null,

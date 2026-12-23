@@ -37,7 +37,8 @@ pub const Config = struct {
     /// --loop-guard-stop: a guarded reply ends where the guard fires, with a loop error and no answer or calls.
     loop_stop: bool = false,
     tool_think_close: bool = false,
-    responses_strict: bool = false, // --tool-think-close: a required or named call closes thinking in time
+    usage_spec: bool = false, // --usage-spec: usage.spec counters when a reply drafted
+    responses_strict: bool = false, // --responses-strict: a required or named call closes thinking in time
     keep_warm_s: i64 = 900, // seconds the idle keepalive runs after the last request ends (0: off)
     /// Seconds of idle past the last request before the engine closes; the next request reloads it (0: never).
     idle_unload_s: i64 = 0,
@@ -53,6 +54,8 @@ pub const Config = struct {
     vision_pdf: bool = false,
     /// --vision-image-cache-mib: MiB of prepared images kept across requests (image_cache.zig); 0: off.
     vision_image_cache_mib: u32 = 0,
+    /// --vision-max-side, --vision-max-pixels and --vision-max-image-bytes (vision_limits_cli.zig).
+    vision_limits: @import("vision_limits_cli.zig").Limits = .{},
     seed_salt: i64 = 0,
     silence_mid: bool = false,
     silence_guard: bool = false,
@@ -86,6 +89,8 @@ pub const Config = struct {
     slide_forget_fail: u32 = 0, // a fact a delete fails to check, to test its put-back (0: none; test-hook builds)
     /// --cortheon: Cortheon's program and server-run web research for chat requests; off changes no reply.
     cortheon: bool = false,
+    /// --allow-myelin-install: opt in to POST /v1/myelin/install (disabled by default even with --myelin).
+    allow_myelin_install: bool = false,
     /// BRAVE_SEARCH_API_KEY: Cortheon searches through Brave instead of DuckDuckGo.
     cortheon_search_key: ?[]const u8 = null,
     /// --learn-conversations: /v1/imprint answers; without it each of its routes refuses and names the flag.
@@ -101,6 +106,7 @@ pub const Config = struct {
     peering: @import("http_admission.zig").Peering = .{},
     /// --max-inflight, --max-inflight-per-key, --requests-per-second, --request-burst; all zero: no admission.
     admission: @import("request_admission.zig").Limits = .{},
+    queue_depth: ?u32 = null, // --queue-depth: requests past the lanes before 429, in force as max_inflight
     /// The open /health names these after its other keys; empty fields are left out.
     identity: Identity = .{},
     /// The process environment GET /v1/benchmark/manifest reads (revision and the hardware probe); null: none.

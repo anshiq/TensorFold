@@ -36,7 +36,7 @@ pub const variants = blk: {
                 vs[i] = .{ .halves = halves, .codebook = cb, .warps = warps };
                 i += 1;
             }
-            if (cb != .mul1) continue; // the half steps exist only with mul1
+            if (cb != .mul1) continue; // CUDA kernels carry the half steps for mul1 only
             halves = 3;
             while (halves <= 13) : (halves += 2) { // the mul1 half steps, 1.5 to 6.5 bits (format.py's BITS)
                 vs[i] = .{ .halves = halves, .codebook = cb, .warps = warps };
@@ -578,7 +578,9 @@ test "candidate selection refuses layouts it cannot represent" {
 }
 
 pub const block = @import("exl3_block.zig");
+pub const proj_group = @import("exl3_group.zig");
 
 test {
+    _ = proj_group;
     _ = @import("exl3_dense_test.zig");
 }

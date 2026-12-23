@@ -36,12 +36,16 @@ fn scales(p: *const pk.Pack, prefix: []const u8, k: usize, n: usize, allow_signs
         if (k % 16 != 0 or n % 16 != 0 or !su.?.is(.i16, &.{k / 16}) or !sv.?.is(.i16, &.{n / 16})) return error.BadScales;
         return .{ .format = .packed_signs, .input = su.?, .output = sv.? };
     }
+    if (!@import("builtin").is_test) std.log.warn("{s}: no suh/svh or su/sv scales", .{prefix});
     return error.MissingTensor;
 }
 /// The release's E8M0 scales of `{prefix}` when they have exactly the wanted shape; null when they do not.
 fn releaseScale(p: *const pk.Pack, prefix: []const u8, want: []const usize) !?pk.Info {
     var buf: [256]u8 = undefined;
-    const s = (try p.scale(prefix, &buf)) orelse return error.MissingTensor;
+    const s = (try p.scale(prefix, &buf)) orelse {
+        if (!@import("builtin").is_test) std.log.warn("{s}: no release scale", .{prefix});
+        return error.MissingTensor;
+    };
     if (!s.is(.f8_e8m0, want)) return null;
     return s;
 }
@@ -123,6 +127,6 @@ fn readTrellis(p: *const pk.Pack, prefix: []const u8) !Projection {
     if (p.has(try std.fmt.bufPrint(&buf, "{s}.bias", .{prefix}))) return error.UnsupportedBias;
     const marker_name = try p.marker(prefix, &buf);
     const marker = if (marker_name) |name| p.get(name) else null;
-    if (g.k2() % 2 != 0 and (marker_name == null or !std.mem.endsWith(u8, marker_name.?, ".mul1"))) return error.BadMarker;
+    if (g.k2() % 2 != 0 and !pk.halfStepMarker(marker_name)) return error.BadMarker;
     return .{ .exl3 = .{ .trellis = trellis, .geometry = g, .scales = scale, .marker = marker } };
 }

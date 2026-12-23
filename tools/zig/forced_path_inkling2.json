@@ -31,15 +31,15 @@
       "backends": [
         "metal"
       ],
-      "default": "0",
+      "default": "1",
       "host": "batch-reset",
-      "selector": "zig/src/families/inkling2/metal/model.zig:307; zig/src/families/inkling2/metal/reset.zig:35-44; zig/src/families/inkling2/metal/forward.zig:173-179",
+      "selector": "zig/src/families/inkling2/metal/model.zig:331; zig/src/families/inkling2/metal/reset.zig:35-44; zig/src/families/inkling2/metal/forward.zig:173-179",
       "alternatives": [
         {
           "value": null
         },
         {
-          "value": "1",
+          "value": "0",
           "expect": "equal"
         }
       ]
@@ -850,58 +850,81 @@
           "expect": "equal"
         }
       ]
+    },
+    {
+      "name": "TF_INKLING2_SLIDING_V2",
+      "kind": "environment",
+      "backends": [
+        "cuda"
+      ],
+      "default": "0",
+      "host": "sliding-v2",
+      "selector": "zig/src/families/inkling2/kernels.zig:106,197-214",
+      "alternatives": [
+        {
+          "value": "1",
+          "expect": "different",
+          "reason": "64-key split-KV chunks change partial-reduction order relative to 256-key tf_ink2_attn chunks"
+        },
+        {
+          "value": "2",
+          "expect": "equal"
+        }
+      ]
+    },
+    {
+      "name": "TF_INK2_KV_SPLICE",
+      "kind": "environment",
+      "backends": [
+        "metal"
+      ],
+      "default": "0",
+      "host": "kv-splice-env-parser",
+      "selector": "zig/src/native/inkling2.zig:304-305,307; zig/src/native/inkling2_kv_splice.zig:10,19,35; zig/src/families/inkling2/metal/backend.zig:471",
+      "alternatives": [
+        {
+          "value": "1",
+          "expect": "equal"
+        }
+      ]
+    },
+    {
+      "name": "TF_INK2_KV_SPLICE_ZERO",
+      "kind": "environment",
+      "backends": [
+        "metal"
+      ],
+      "default": "0",
+      "host": "kv-splice-zero-env-parser",
+      "selector": "zig/src/native/inkling2.zig:306; zig/src/native/inkling2_kv_splice.zig:20",
+      "requires": {
+        "env": {
+          "TF_INK2_KV_SPLICE": "1"
+        }
+      },
+      "alternatives": [
+        {
+          "value": "1",
+          "expect": "equal"
+        }
+      ]
     }
   ],
   "non_selectors": [
-    {
-      "name": "TF_INKLING2_EXL3_DIR",
-      "reason": "Test-only checkpoint path consumed by small_oracle_test.zig; it selects fixture weights and never selects production kernel arithmetic or dispatch",
-      "kind": "environment"
-    },
-    {
-      "name": "TF_INKLING2_EXL3_ALT_DIR",
-      "kind": "lenient",
-      "reason": "Alternative EXL3 source/shard-layout fixture path used only by small_forward_test.zig for equality tests"
-    },
-    {
-      "name": "TF_INKLING2_CKPT",
-      "kind": "lenient",
-      "reason": "Real checkpoint manifest fixture path used to exercise single-directory and split Small layouts, not kernel dispatch"
-    },
-    {
-      "name": "TF_INKLING2_DIR",
-      "kind": "lenient",
-      "reason": "Real Small reference model directory used by model and forward tests, not a production arithmetic selector"
-    },
-    {
-      "name": "TF_INKLING2_TINY",
-      "kind": "lenient",
-      "reason": "Tiny model/header fixture directory used by names_test.zig, not an execution-path switch"
-    },
     {
       "name": "INKLING2_LOAD_LIMIT_GB",
       "kind": "lenient",
       "reason": "Operational residency and context memory cap in native/inkling2.zig; changes admission and budgets, never kernel arithmetic"
     },
     {
-      "name": "TF_INKLING2_REAL",
-      "kind": "lenient",
-      "reason": "Real Mini checkpoint directory consumed by names_test.zig header comparisons, not an execution selector"
-    },
-    {
-      "name": "TF_INKLING2_METAL_DIR",
-      "kind": "lenient",
-      "reason": "Metal checkpoint/test fixture directory; it locates model data rather than forcing kernel arithmetic"
-    },
-    {
-      "name": "TF_INKLING2_DSPARK_DIR",
-      "kind": "lenient",
-      "reason": "DSpark checkpoint fixture directory used by native admission tests; drafter selection is covered separately"
-    },
-    {
       "name": "TENSORFOLD_CUDA_KERNELS",
       "kind": "environment",
       "reason": "Global CUDA kernel-source override rejected by the Inkling native engine, not an Inkling family path selector"
+    },
+    {
+      "name": "TF_EXL3_DISP",
+      "kind": "environment",
+      "reason": "Logs EXL3 dispatch and barrier totals; execution path unchanged."
     },
     {
       "name": "TF_EXPLAIN",
@@ -914,9 +937,49 @@
       "reason": "Decode stage timings and host counts; profiling splits command buffers at stage boundaries but selects no kernel or path."
     },
     {
-      "name": "TF_EXL3_DISP",
-      "kind": "environment",
-      "reason": "Logs EXL3 dispatch and barrier totals; execution path unchanged."
+      "name": "TF_INKLING2_CKPT",
+      "kind": "lenient",
+      "reason": "Real checkpoint manifest fixture path used to exercise single-directory and split Small layouts, not kernel dispatch"
+    },
+    {
+      "name": "TF_INKLING2_DIR",
+      "kind": "lenient",
+      "reason": "Real Small reference model directory used by model and forward tests, not a production arithmetic selector"
+    },
+    {
+      "name": "TF_INKLING2_DSPARK_DIR",
+      "kind": "lenient",
+      "reason": "DSpark checkpoint fixture directory used by native admission tests; drafter selection is covered separately"
+    },
+    {
+      "name": "TF_INKLING2_EXL3_ALT_DIR",
+      "kind": "lenient",
+      "reason": "Alternative EXL3 source/shard-layout fixture path used only by small_forward_test.zig for equality tests"
+    },
+    {
+      "name": "TF_INKLING2_EXL3_DIR",
+      "reason": "Test-only checkpoint path consumed by small_oracle_test.zig; it selects fixture weights and never selects production kernel arithmetic or dispatch",
+      "kind": "environment"
+    },
+    {
+      "name": "TF_INKLING2_METAL_DIR",
+      "kind": "lenient",
+      "reason": "Metal checkpoint/test fixture directory; it locates model data rather than forcing kernel arithmetic"
+    },
+    {
+      "name": "TF_INKLING2_PROMPT_ROWS",
+      "reason": "caps CUDA Inkling-2-Mini prefill pass rows for 32 GB VRAM budgets without selecting an alternate kernel path",
+      "kind": "environment"
+    },
+    {
+      "name": "TF_INKLING2_REAL",
+      "kind": "lenient",
+      "reason": "Real Mini checkpoint directory consumed by names_test.zig header comparisons, not an execution selector"
+    },
+    {
+      "name": "TF_INKLING2_TINY",
+      "kind": "lenient",
+      "reason": "Tiny model/header fixture directory used by names_test.zig, not an execution-path switch"
     },
     {
       "name": "TF_INK_DF2_CHANCES",

@@ -9,6 +9,10 @@ pub const backends: []const []const u8 = &.{"cpu"};
 pub const serves: []const []const u8 = &.{"--backend=cpu"};
 pub const families: []const api.Family = &.{
     .{ .model_type = "qwen3_5", .formats = &.{"mlx-q4g64"} },
+    .{ .model_type = "llama", .formats = &.{"gguf"} },
+    .{ .model_type = "mistral", .formats = &.{"gguf"} },
+    .{ .model_type = "qwen2", .formats = &.{"gguf"} },
+    .{ .model_type = "qwen3", .formats = &.{"gguf"} },
 };
 
 /// The host's processor, for `capabilities --json`.
@@ -17,7 +21,7 @@ pub fn chip(a: Allocator) ?[]const u8 {
         .macos => {
             var buf: [256]u8 = undefined;
             var n: usize = buf.len;
-            if (std.c.sysctlbyname("machdep.cpu.brand_string", &buf, &n, null, 0) != 0 or n == 0) return null;
+            if (@import("sys").sysctlByName("machdep.cpu.brand_string", &buf, &n, null, 0) != 0 or n == 0) return null;
             return a.dupe(u8, std.mem.trimEnd(u8, buf[0..n], "\x00\n ")) catch null;
         },
         .linux => {
@@ -42,6 +46,7 @@ pub fn chip(a: Allocator) ?[]const u8 {
 pub fn refusal(a: Allocator, o: api.Open) !?[]const u8 {
     if (try o.slideRefusal(a, "the CPU")) |why| return why;
     if (o.fsrRefusal("cpu")) |why| return why;
+    if (o.hcCascadeRefusal()) |why| return why;
     if (o.vision != null) return "--vision: the CPU engine reads text only";
     if (o.drafter != null) return "--drafter: the CPU engine runs plain decoding; serve without --drafter";
     if (o.speed_up != null) return "--speed-up: the CPU engine runs on one host";
@@ -66,8 +71,11 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         problem.* = why;
         return null;
     }
+    if (@import("core").gguf.admit.isGgufPath(o.dir)) {
+        return @import("gguf_cpu.zig").open(a, gpa, io, o, problem);
+    }
     if (!std.mem.eql(u8, o.model_type, "qwen3_5")) {
-        problem.* = try std.fmt.allocPrint(a, "the CPU engine serves qwen3_5 (Qwen3.5-2B, MLX 4-bit) checkpoints; {s} checkpoints need the Metal or CUDA build", .{o.model_type});
+        problem.* = try std.fmt.allocPrint(a, "the CPU engine serves GGUF dense models (llama, mistral, qwen2, qwen3) and qwen3_5 (Qwen3.5-2B, MLX 4-bit) checkpoints; {s} checkpoints need the Metal or CUDA build", .{o.model_type});
         return null;
     }
     if (@import("save_admission.zig").refused(io, o.dir, problem)) return null;
@@ -77,6 +85,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
 test {
     _ = @import("cpu_admit.zig");
     _ = @import("qwen35_cpu.zig");
+    _ = @import("gguf_cpu_test.zig");
 }
 
 test "the CPU engine refuses device-only flags before reading a checkpoint" {
@@ -107,4 +116,13 @@ test "the CPU engine refuses device-only flags before reading a checkpoint" {
     const why = (try refusal(a, slide)).?;
     defer a.free(why);
     try std.testing.expect(std.mem.startsWith(u8, why, "--slide"));
+    var cascade = base;
+    cascade.hc_cascade = "  adapter.safetensors  ";
+    try std.testing.expect(std.mem.startsWith(u8, (try refusal(a, cascade)).?, "--hc-cascade:"));
+    var mode = base;
+    mode.hc_cascade_phase_gated = false;
+    try std.testing.expect(std.mem.startsWith(u8, (try refusal(a, mode)).?, "--hc-cascade-mode:"));
+    var cascade_off = base;
+    cascade_off.hc_cascade = " off ";
+    try std.testing.expectEqual(@as(?[]const u8, null), try refusal(a, cascade_off));
 }

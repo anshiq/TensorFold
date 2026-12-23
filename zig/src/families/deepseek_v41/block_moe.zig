@@ -136,8 +136,17 @@ pub fn postOnly(e: *E, out: ?calls.Arg) !void {
 pub fn moe(e: *E, L: u32) !void {
     const n = e.n;
     const D: i64 = e.cfg.hidden;
-    if (e.o.format == .release_fp8) // the release's MXFP4 / FP8 experts; L.moe in fp32 for exchange_f32 (no r1)
-        return @import("release_moe.zig").body(e, L, n, try e.buf("w.out", .{}, .bf16, &.{ n, D }), "bias", try e.buf("L.moe", .{}, .f32, &.{ n, D }));
+    if (e.o.format == .release_fp8) {
+        const is_bb = e.cfg.isBackbone(L);
+        const moe_out = if (is_bb and e.o.world == 1) blk_m: {
+            _ = try e.buf("w.recv.moe", .{}, .bf16, &.{ 1, n, D });
+            break :blk_m try e.view(.{ .buf = "w.recv.moe" }, .bf16, &.{ n, D }, &.{ D, 1 }, 0);
+        } else if (is_bb)
+            try e.buf("L.moe", .{}, .bf16, &.{ n, D })
+        else
+            try e.buf("L.moe", .{}, .f32, &.{ n, D });
+        return @import("release_moe.zig").body(e, L, n, try e.buf("w.out", .{}, .bf16, &.{ n, D }), "bias", moe_out);
+    }
     const backbone = e.cfg.isBackbone(L);
     // the router folds kit rounding + grouping into its tail when no prune follows; with `r1` it folds the prune too
     const fold = !backbone or e.o.expert_topp == null or e.o.r1;
@@ -155,9 +164,9 @@ pub fn moe(e: *E, L: u32) !void {
     const ucount = try e.buf("{s}.count", .{sc}, .i32, &.{1});
     const members = try e.buf("{s}.members", .{sc}, .i32, &.{ P, n });
     // router_gemv.config / row_tile: the narrow kernel's (2, 0) to 16 rows, then the prefill config (block_wide.zig)
-    const rc = wide.routerCfg(n);
+    const rc = if (e.o.batch_invariant) @import("batch_invariance.zig").routerCfg(n, true) else wide.routerCfg(n);
     // the route groups in its tail only on the narrow kernel (<= 16 rows) and GE <= 512; else upstream's group follows
-    const grouped = fold and rc[2] == 0 and Et <= 512;
+    const grouped = @import("batch_invariance.zig").routerFoldGroup(fold, rc, Et, e.o.batch_invariant);
     const scale: f64 = E.dec(e.cfg.routed_scale);
     try e.ext("tf_dsv41_router_gemv_v2.route", &.{
         x,                                                       try e.weight("L{d}.moe.gate", .{L}, .bf16, &.{ ex.count, D }),
@@ -182,6 +191,7 @@ pub fn moe(e: *E, L: u32) !void {
         more[last.args.len] = .{ .arg = .{ .list = try e.a.dupe(Arg, pa) } };
         last.args = more;
     } else if (e.o.r1_sig) try e.appendLast(&.{.{ .list = &.{} }}); // the twin's route always takes the prune list
+    try @import("cuda_non_bos_guard.zig").route(e, L, "w.pos64", 0);
     if (!fold) {
         try e.triton("_prune", .{ std.math.divCeil(i64, n, 16) catch unreachable, 1, 1 }, &.{
             .{ .name = "PICK", .arg = pick },             .{ .name = "WTS", .arg = wts },
@@ -215,8 +225,16 @@ pub fn moe(e: *E, L: u32) !void {
     });
     if (group_rot) try e.appendLast(&.{ uids, ucount, members });
     const r = e.w.experts.get(L) orelse return error.NoWidth;
-    const gu = try block.k2Range(r[0][0], r[0][1]);
-    const dn = try block.k2Range(r[1][0], r[1][1]);
+    const gu_ld = block.k2Range(r[0][0], r[0][1]) catch null;
+    const dn_ld = block.k2Range(r[1][0], r[1][1]) catch null;
+    const gu = gu_ld orelse block.groupedK2Range(r[0][0], r[0][1]) catch {
+        std.log.warn("dsv41: layer {d} gate/up expert k2 range [{d}, {d}] has no kernel instance (max 16)", .{ L, r[0][0], r[0][1] });
+        return error.NoInstance;
+    };
+    const dn = dn_ld orelse block.groupedK2Range(r[1][0], r[1][1]) catch {
+        std.log.warn("dsv41: layer {d} down expert k2 range [{d}, {d}] has no kernel instance (max 16)", .{ L, r[1][0], r[1][1] });
+        return error.NoInstance;
+    };
     const svh_g = try e.buf("{s}.svh_g", .{pre}, .f16, &.{ Et, I });
     const svh_u = try e.buf("{s}.svh_u", .{pre}, .f16, &.{ Et, I });
     const suh_d = try e.buf("{s}.suh_d", .{pre}, .f16, &.{ Et, I });
@@ -232,7 +250,7 @@ pub fn moe(e: *E, L: u32) !void {
     const cw = if (!fold) try e.buf("L.wts16", .{}, .f32, &.{ n, slots }) else wts;
     const out = try e.buf("L.moe", .{}, if (e.o.r1 and backbone) .bf16 else .f32, &.{ n, D });
     const limit: Arg = .{ .f = E.dec(e.cfg.swiglu_limit) };
-    if (e.o.x3ld_epi) {
+    if (e.o.x3ld_epi and gu_ld != null and dn_ld != null) {
         // TF_DSV41_X3LD_EPI: the same x3ld work with the epilogues in its tail behind a last-arrival ticket; same bits
         const mt = std.math.divCeil(i64, n, 16) catch unreachable;
         const ticket = try e.buf("{s}.epi", .{sc}, .i32, &.{@max(P * mt * @divExact(I, 128), n * @divExact(D, 128))});
@@ -250,20 +268,36 @@ pub fn moe(e: *E, L: u32) !void {
         });
         return;
     }
-    try e.ext("tf_dsv41_x3ld_v1.grouped", &.{
-        xg,              xu,
-        tp_g,            tp_u,
-        k2_g,            k2_u,
-        uids,            ucount,
-        members,         z,
-        .{ .i = 2 },     .{ .i = D },
-        .{ .i = I },     .{ .i = P },
-        .{ .i = 4 },     .{ .i = slots },
-        .{ .i = 2 },     .{ .i = 8 },
-        .{ .i = 1 },     .{ .i = 0 },
-        .{ .i = gu[0] }, .{ .i = gu[1] },
-        .{ .b = false },
-    });
+    if (gu_ld != null) {
+        try e.ext("tf_dsv41_x3ld_v1.grouped", &.{
+            xg,              xu,
+            tp_g,            tp_u,
+            k2_g,            k2_u,
+            uids,            ucount,
+            members,         z,
+            .{ .i = 2 },     .{ .i = D },
+            .{ .i = I },     .{ .i = P },
+            .{ .i = 4 },     .{ .i = slots },
+            .{ .i = 2 },     .{ .i = 8 },
+            .{ .i = 1 },     .{ .i = 0 },
+            .{ .i = gu[0] }, .{ .i = gu[1] },
+            .{ .b = false },
+        });
+    } else {
+        try e.ext("tensorfold_exl3_experts_v1.grouped", &.{
+            xg,              xu,
+            tp_g,            tp_u,
+            k2_g,            k2_u,
+            uids,            ucount,
+            members,         z,
+            .{ .i = 2 },     .{ .i = D },
+            .{ .i = I },     .{ .i = P },
+            .{ .i = 4 },     .{ .i = slots },
+            .{ .i = 2 },     .{ .i = 8 },
+            .{ .i = 4 },     .{ .i = 1 },
+            .{ .i = gu[0] }, .{ .i = gu[1] },
+        });
+    }
     try e.ext("tensorfold_exl3_experts_v1.gateup_epilogue", &.{
         z,               pick,
         svh_g,           svh_u,
@@ -273,11 +307,19 @@ pub fn moe(e: *E, L: u32) !void {
         .{ .i = slots }, .{ .i = Et },
         limit,           .{ .i = 1 },
     });
-    try e.ext("tf_dsv41_x3ld_v1.grouped", &.{
-        xd,          xd,          tp_d,        tp_d,        k2_d,            k2_d,            uids,            ucount,
-        members,     z,           .{ .i = 1 }, .{ .i = I }, .{ .i = D },     .{ .i = P },     .{ .i = 1 },     .{ .i = slots },
-        .{ .i = 2 }, .{ .i = 8 }, .{ .i = 1 }, .{ .i = 0 }, .{ .i = dn[0] }, .{ .i = dn[1] }, .{ .b = false },
-    });
+    if (dn_ld != null) {
+        try e.ext("tf_dsv41_x3ld_v1.grouped", &.{
+            xd,          xd,          tp_d,        tp_d,        k2_d,            k2_d,            uids,            ucount,
+            members,     z,           .{ .i = 1 }, .{ .i = I }, .{ .i = D },     .{ .i = P },     .{ .i = 1 },     .{ .i = slots },
+            .{ .i = 2 }, .{ .i = 8 }, .{ .i = 1 }, .{ .i = 0 }, .{ .i = dn[0] }, .{ .i = dn[1] }, .{ .b = false },
+        });
+    } else {
+        try e.ext("tensorfold_exl3_experts_v1.grouped", &.{
+            xd,          xd,          tp_d,        tp_d,        k2_d,            k2_d,            uids,        ucount,
+            members,     z,           .{ .i = 1 }, .{ .i = I }, .{ .i = D },     .{ .i = P },     .{ .i = 1 }, .{ .i = slots },
+            .{ .i = 2 }, .{ .i = 8 }, .{ .i = 4 }, .{ .i = 1 }, .{ .i = dn[0] }, .{ .i = dn[1] },
+        });
+    }
     try e.ext("tensorfold_exl3_experts_v1.down_combine", &.{
         z,               pick,
         svh_d,           y,
@@ -298,16 +340,27 @@ pub fn engram(e: *E, L: u32) !void {
     try e.glue("engram_rows", &.{ try e.buf("L.engram.rows", .{}, .bf16, &.{ n, K }), .{ .i = L } });
     try e.upstream(try e.fmt("L{d}.engram.wkv", .{L}), try e.buf("L.engram.rows", .{}, .bf16, &.{ n, K }), K, N, kv);
     const qk = try e.weight("L{d}.engram.qk", .{L}, .f32, &.{ e.cfg.hc_mult, D });
-    try e.triton("_fuse_dec", .{ n, 1, 1 }, &.{
-        .{ .name = "X", .arg = try e.streams() },                              .{ .name = "x_stride", .arg = .{ .i = 4 * D } },
-        .{ .name = "KV", .arg = kv },                                          .{ .name = "kv_stride", .arg = .{ .i = N } },
-        .{ .name = "QK", .arg = qk },                                          .{ .name = "KEEP", .arg = qk },
-        .{ .name = "GATE", .arg = qk },                                        .{ .name = "eps", .arg = .{ .f = E.dec(e.cfg.eps) } },
-        .{ .name = "clamp", .arg = .{ .f = E.dec(e.cfg.engram_gate_clamp) } }, .{ .name = "sqrt_d", .arg = .{ .f = @sqrt(@as(f64, @floatFromInt(D))) } },
-        .{ .name = "D", .arg = .{ .i = D } },                                  .{ .name = "BK", .arg = .{ .i = 64 } },
-        .{ .name = "UB", .arg = .{ .i = 1024 } },                              .{ .name = "HAS_KEEP", .arg = .{ .b = false } },
-        .{ .name = "HAS_GATE", .arg = .{ .b = false } },
-    });
+    const x = try e.streams();
+    const eps: Arg = .{ .f = E.dec(e.cfg.eps) };
+    const clamp: Arg = .{ .f = E.dec(e.cfg.engram_gate_clamp) };
+    const sqrt_d: Arg = .{ .f = @sqrt(@as(f64, @floatFromInt(D))) };
+    if (e.o.cuda_fuse_dec and e.cfg.hc_mult == 4 and N >= 5 * D and @rem(D, 8) == 0) {
+        try e.ext("tf_dsv41_glue_v1.engram_fuse_dec", &.{
+            x,   .{ .i = 4 * D }, kv,     .{ .i = N }, qk,              .none,           .none,
+            eps, clamp,           sqrt_d, .{ .i = D }, .{ .b = false }, .{ .b = false },
+        });
+    } else {
+        try e.triton("_fuse_dec", .{ n, 1, 1 }, &.{
+            .{ .name = "X", .arg = x },                      .{ .name = "x_stride", .arg = .{ .i = 4 * D } },
+            .{ .name = "KV", .arg = kv },                    .{ .name = "kv_stride", .arg = .{ .i = N } },
+            .{ .name = "QK", .arg = qk },                    .{ .name = "KEEP", .arg = qk },
+            .{ .name = "GATE", .arg = qk },                  .{ .name = "eps", .arg = eps },
+            .{ .name = "clamp", .arg = clamp },              .{ .name = "sqrt_d", .arg = sqrt_d },
+            .{ .name = "D", .arg = .{ .i = D } },            .{ .name = "BK", .arg = .{ .i = 64 } },
+            .{ .name = "UB", .arg = .{ .i = 1024 } },        .{ .name = "HAS_KEEP", .arg = .{ .b = false } },
+            .{ .name = "HAS_GATE", .arg = .{ .b = false } },
+        });
+    }
 }
 
 /// The final norm (mHC final) and this rank's head columns (fp32 logits).

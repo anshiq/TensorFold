@@ -64,6 +64,7 @@ const glm_split_tests = @import("glm_split_tests.zig");
 const glm_keep_seqs_tests = @import("glm_keep_seqs_tests.zig");
 const glm_cap_tests = @import("glm_cap_tests.zig");
 const glm_solo_tests = @import("glm_solo_tests.zig");
+const glm_multifill_check = @import("glm_multifill_check.zig");
 const glm_paged_tests = @import("glm_paged_tests.zig");
 const glm_kv_host_slots = @import("glm_kv_host_slots.zig");
 const glm_tap_tests = @import("glm_tap_tests.zig");
@@ -119,7 +120,7 @@ const aot_fallback_tests = @import("aot_fallback_tests.zig");
 const qwen_draft_frames = @import("qwen_draft_frames.zig");
 const ripple = @import("ripple_commands.zig");
 
-const usage = @import("main_usage.zig").usage;
+const usage = @import("main_usage.zig").usage ++ @import("ling_cmds.zig").usage;
 
 pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -135,7 +136,6 @@ pub fn main(init: std.process.Init) !u8 {
     const gpu: check.Gpu = .{ .d = &driver, .ctx = &ctx, .gpa = init.gpa, .io = init.io };
     const cmd = args[1];
     const rest = args[2..];
-
     try dump.begin(init.gpa, cmd);
     run(gpu, cmd, rest) catch |e| {
         if (std.mem.eql(u8, cmd, "cached-plans-tp2")) cuda.tp_watch.fatal(@errorName(e));
@@ -161,7 +161,7 @@ fn compileInkling2Contracts() !void {
     const gpu: check.Gpu = undefined;
     const stream: cuda.Stream = undefined;
     var list: std.ArrayList(@import("core").contract.gates.Kernel) = .empty;
-    const set = try @import("contract_inkling2.zig").Set.init(gpu, stream, a, &list);
+    const set = try @import("contract_inkling2.zig").Set.init(gpu, stream, a, &list, undefined);
     set.deinit();
     var rig: @import("contract_rig.zig").Rig = undefined;
     const rng: std.Random = undefined;
@@ -192,17 +192,30 @@ fn compileContractGlue() !void { // the contract glue's device path, built with 
     try compileInkling2Contracts();
 }
 fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
+    if (std.mem.eql(u8, cmd, "qwen4-dflash2-rope")) {
+        if (rest.len != 0) return error.Qwen4DeviceArguments;
+        return @import("qwen4_dflash2_rope.zig").run(gpu);
+    }
     if (std.mem.eql(u8, cmd, "qwen4-exl3-contract")) {
         if (rest.len != 0) return error.Qwen4DeviceArguments;
         return @import("contract_weight_only_suite.zig").exl3(gpu);
+    }
+    if (std.mem.eql(u8, cmd, "qwen4-mtp-fp8")) {
+        if (rest.len != 1) return error.Qwen4DeviceArguments;
+        return @import("qwen4_mtp_fp8.zig").run(gpu, rest[0]);
     }
     if (std.mem.eql(u8, cmd, "qwen4-exl3-logits")) {
         if (rest.len != 2) return error.Qwen4DeviceArguments;
         return @import("qwen4_exl3_logits.zig").run(gpu, rest[0], rest[1]);
     }
+    if (try @import("ling_cmds.zig").run(gpu, cmd, rest)) return;
     if (std.mem.eql(u8, cmd, "qwen4")) {
         if (rest.len != 0) return error.Qwen4DeviceArguments;
         return @import("qwen4_tests.zig").run(gpu);
+    }
+    if (std.mem.eql(u8, cmd, "qwen4-fast-verify")) {
+        if (rest.len != 0) return error.Qwen4DeviceArguments;
+        return @import("qwen4_fast_verify.zig").run(gpu);
     }
     if (std.mem.eql(u8, cmd, "qwen4-fast-projection")) {
         if (rest.len != 0) return error.Qwen4DeviceArguments;
@@ -238,10 +251,13 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
     if (std.mem.eql(u8, cmd, "moetile-bench")) return @import("moetile_tests.zig").bench(gpu);
     if (std.mem.eql(u8, cmd, "nvfp4-fact")) return nvfp4_fact_tests.run(gpu);
     if (std.mem.eql(u8, cmd, "hy4-nvfp4-experts")) return @import("hy4_nvfp4_experts_tests.zig").run(gpu);
+    if (std.mem.eql(u8, cmd, "mla-k16w")) return @import("contract_mla_k16w.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "mla-sink")) return @import("mla_sink_tests.zig").run(gpu, if (rest.len > 0) rest[0] else null);
     if (std.mem.eql(u8, cmd, "hy4-nvfp4-experts-ckpt")) return @import("hy4_nvfp4_experts_tests.zig").runCheckpoint(gpu, try arg(rest, 0), try std.fmt.parseInt(usize, try arg(rest, 1), 10));
     if (std.mem.eql(u8, cmd, "nvfp4-b32")) return nvfp4_b32_tests.run(gpu);
     if (std.mem.eql(u8, cmd, "nvfp4-nz5")) return @import("nvfp4_nz5_tests.zig").run(gpu);
+    if (std.mem.eql(u8, cmd, "nvfp4-prefill-contract")) return @import("contract_nvfp4_prefill.zig").run(gpu);
+    if (std.mem.eql(u8, cmd, "qmmf-sk1-contract")) return @import("contract_qmmf_sk1.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "qmmf-prompt")) return @import("qmmf_prompt_tests.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "qmmf-prompt-contract")) return @import("contract_qmmf_prompt.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "qmmf-prompt-repro")) return @import("qmmf_prompt_tests.zig").repro(gpu);
@@ -281,6 +297,9 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
         const world = try std.fmt.parseInt(usize, try arg(rest, 1), 10);
         return rank_scatter_tests.run(gpu, rank, world, if (rest.len > 2) rest[2] else null);
     }
+    if (std.mem.eql(u8, cmd, "roce-gather-overlap")) {
+        return @import("roce_gather_overlap.zig").run(gpu, try std.fmt.parseInt(usize, try arg(rest, 0), 10), 2);
+    }
     if (std.mem.eql(u8, cmd, "roce-gather")) return roce_gather_tests.run(gpu, try std.fmt.parseInt(usize, try arg(rest, 0), 10), if (rest.len > 1) try std.fmt.parseInt(usize, rest[1], 10) else 2);
     if (std.mem.eql(u8, cmd, "rank-sum")) return rank_scatter_tests.sum(gpu);
     if (std.mem.eql(u8, cmd, "nccl-pair")) return libs_tests.ncclPair(gpu, try std.fmt.parseInt(c_int, try arg(rest, 0), 10), try std.fmt.parseInt(c_int, try arg(rest, 1), 10), try arg(rest, 2));
@@ -294,6 +313,8 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
     if (std.mem.eql(u8, cmd, "mxfp4-experts")) return if (rest.len == 0) @import("mxfp4_experts_tests.zig").experts(gpu) else if (std.mem.eql(u8, rest[0], "contract")) @import("contract_experts_mxfp4.zig").run(gpu) else error.UnknownCommand;
     if (std.mem.eql(u8, cmd, "bf16-experts")) return if (rest.len == 0) @import("bf16_experts_tests.zig").experts(gpu) else if (std.mem.eql(u8, rest[0], "contract")) @import("contract_experts_bf16.zig").run(gpu) else error.UnknownCommand;
     if (std.mem.eql(u8, cmd, "ernie5_5-head")) return @import("contract_ernie5_5_head.zig").run(gpu);
+    if (std.mem.eql(u8, cmd, "ernie5_5-qmmf")) return @import("contract_ernie5_5_qmmf.zig").run(gpu);
+    if (std.mem.eql(u8, cmd, "ernie-qmmf-bench")) return @import("ernie_qmmf_bench.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "ernie5_5-index")) return @import("contract_ernie5_5_index.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "ernie5_5-mhc")) return @import("contract_ernie5_5_mhc.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "ernie5_5-hca")) return @import("contract_ernie5_5_hca.zig").run(gpu);
@@ -302,6 +323,7 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
     if (std.mem.eql(u8, cmd, "ernie5_5-inv-rope")) return @import("contract_ernie5_5_inv_rope.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "ernie5_5-out-gate")) return @import("contract_ernie5_5_out_gate.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "ernie5_5-layer-hca")) return @import("ernie5_5_layer_hca.zig").run(gpu);
+    if (std.mem.eql(u8, cmd, "ernie5_5-hca-rows")) return @import("ernie5_5_hca_rows.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "ernie5_5-layer-moe")) return @import("ernie5_5_layer_moe.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "ernie5_5-layer-dsa")) return @import("ernie5_5_layer_dsa.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "ernie5_5-upload")) return @import("ernie5_5_upload.zig").run(gpu);
@@ -316,9 +338,16 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
     if (std.mem.eql(u8, cmd, "ernie5_5-moe")) return @import("contract_ernie5_5_moe.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "ernie5_5-dsp-tap")) return @import("contract_ernie5_5_dsp_tap.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "ernie5_5-dsp-pick")) return @import("contract_ernie5_5_dsp_pick.zig").run(gpu);
+    if (std.mem.eql(u8, cmd, "ernie5_5-dsp-halves")) return @import("contract_ernie5_5_dsp_halves.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "ernie5_5-tfq6")) return @import("ernie5_5_tfq6.zig").run(gpu);
+    if (std.mem.eql(u8, cmd, "tfq6-a8-staged")) return @import("tfq6_a8_staged_tests.zig").run(gpu);
+    if (std.mem.eql(u8, cmd, "tfq6-rows-contract")) return @import("contract_tfq6_rows.zig").run(gpu);
+    if (std.mem.eql(u8, cmd, "tfq6-expert-rows")) return @import("contract_tfq6_expert_rows.zig").run(gpu);
+    if (std.mem.eql(u8, cmd, "ernie5_5-hca-lists")) return @import("contract_ernie5_5_hca_lists.zig").run(gpu);
+    if (std.mem.eql(u8, cmd, "ernie5_5-draw")) return @import("contract_ernie5_5_draw.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "gigachat4-norm")) return @import("contract_gigachat4_norm.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "gigachat4-norm-ckpt")) return @import("contract_gigachat4_norm.zig").runCheckpoint(gpu, try arg(rest, 0));
+    if (std.mem.eql(u8, cmd, "ernie5_5-moe-own")) return @import("contract_ernie5_5_moe_own.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "projection-f32")) return projection_f32_tests.run(gpu);
     if (std.mem.eql(u8, cmd, "mxfp8")) return mxfp8_tests.run(gpu);
     if (std.mem.eql(u8, cmd, "quant-ref")) return quant_ref_tests.run(gpu);
@@ -326,6 +355,7 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
     if (std.mem.eql(u8, cmd, "glm-ref-dsa")) return @import("glm_ref_dsa.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "affine8")) return affine8_tests.run(gpu);
     if (std.mem.eql(u8, cmd, "native-fp")) return native_fp_tests.run(gpu);
+    if (std.mem.eql(u8, cmd, "image-nvfp4")) return @import("image_nvfp4_tests.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "affine4-decode")) return affine4_decode_tests.run(gpu);
     if (std.mem.eql(u8, cmd, "absorb-batch")) return absorb_batch_tests.run(gpu);
     if (std.mem.eql(u8, cmd, "wide-rounds")) return wide_rounds_tests.run(gpu);
@@ -334,6 +364,7 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
     if (std.mem.eql(u8, cmd, "glm-kda-pad-split")) return glm_kda_pad_check.run(gpu);
     if (std.mem.eql(u8, cmd, "glm-exl3-layer")) return @import("glm_exl3_layer_tests.zig").run(gpu, try arg(rest, 0), try arg(rest, 1), try arg(rest, 2), try arg(rest, 3));
     if (std.mem.eql(u8, cmd, "glm-mm-fixed")) return @import("glm_mm_fixed_tests.zig").run(gpu);
+    if (std.mem.eql(u8, cmd, "glm-dsa-columns-contract")) return @import("glm_dsa_columns_tests.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "glm-mm-bench")) return @import("glm_mm_bench.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "glm-pdl-order")) return @import("glm_pdl_order.zig").run(gpu, if (rest.len > 0) rest[0] else null);
     if (std.mem.eql(u8, cmd, "glm-index-check")) return glm_index_check.run(gpu);
@@ -420,6 +451,16 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
     if (std.mem.eql(u8, cmd, "tfq5-contract")) return @import("tfq5_tests.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "tfq5-bench")) return @import("tfq5_tests.zig").bench(gpu);
     if (std.mem.eql(u8, cmd, "tfq5-rows-contract")) return @import("contract_tfq5.zig").run(gpu);
+    if (std.mem.eql(u8, cmd, "nanbeige43-window-parity")) return @import("nanbeige43.zig").parity(gpu, rest);
+    if (std.mem.eql(u8, cmd, "nanbeige43-ttft")) return @import("nanbeige43.zig").ttft(gpu, rest);
+    if (std.mem.eql(u8, cmd, "nanbeige43-greedy")) return @import("nanbeige43.zig").greedy(gpu, rest);
+    if (std.mem.eql(u8, cmd, "nanbeige43-cache")) return @import("nanbeige43.zig").cache(gpu, rest);
+    if (std.mem.eql(u8, cmd, "nanbeige43-oracle")) return @import("nanbeige43.zig").run(gpu, rest);
+    if (std.mem.eql(u8, cmd, "nanbeige43-plant")) return @import("nanbeige43_plant.zig").run(gpu, rest);
+    if (std.mem.eql(u8, cmd, "nanbeige43-decode")) return @import("nanbeige43_decode.zig").run(gpu, rest);
+    if (std.mem.eql(u8, cmd, "nanbeige43-dflash2")) return @import("nanbeige43_dflash2.zig").run(gpu, rest);
+    if (std.mem.eql(u8, cmd, "gqa6-prompt-serial")) return @import("contract_paged_attn.zig").comparePromptSerial(gpu);
+    if (std.mem.eql(u8, cmd, "gqa6-prompt-pair")) return @import("contract_paged_pair.zig").compare(gpu);
     if (std.mem.eql(u8, cmd, "kernel-contract")) return contract_tests.run(gpu, rest);
     if (std.mem.eql(u8, cmd, "gb10-grouped-contract")) return @import("contract_gb10_many.zig").runAll(gpu);
     if (std.mem.eql(u8, cmd, "qmm-prefill-many-contract")) return qmm_prefill_many_contract.run(gpu);
@@ -431,6 +472,9 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
     }
     if (std.mem.eql(u8, cmd, "qmm-prefill-many-bench")) return qmm_prefill_many_contract.bench(gpu);
     if (std.mem.eql(u8, cmd, "prompt-swiglu-contract")) return @import("contract_prompt_swiglu.zig").run(gpu);
+    if (std.mem.eql(u8, cmd, "thor-nvfp4-unpack-contract")) return @import("contract_nvfp4_thor.zig").run(gpu);
+    if (std.mem.eql(u8, cmd, "thor-union-contract")) return @import("contract_thor_union.zig").run(gpu);
+    if (std.mem.eql(u8, cmd, "thor-w4a16-contract")) return @import("contract_thor_w4a16.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "prompt-swiglu-bench")) return @import("contract_prompt_swiglu.zig").bench(gpu);
     if (std.mem.eql(u8, cmd, "int4-contract")) return @import("contract_int4_run.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "fitq-contract")) return @import("contract_fitq_run.zig").run(gpu);
@@ -446,6 +490,7 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
     if (std.mem.eql(u8, cmd, "clef")) return @import("clef_tests.zig").run(gpu, rest);
     if (std.mem.startsWith(u8, cmd, "dots-")) return @import("dots_tests.zig").run(gpu, cmd, rest);
     if (std.mem.eql(u8, cmd, "qwen-pending")) return @import("contract_qwen_pending.zig").run(gpu);
+    if (std.mem.eql(u8, cmd, "qwen-table")) return @import("contract_qwen_table.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "dspine-table")) return @import("dspine_table_tests.zig").runAll(gpu);
     if (std.mem.eql(u8, cmd, "minimax-contract")) return @import("contract_minimax.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "ricursive-dflash2-attn-contract")) return @import("contract_ricursive_dflash2_attn.zig").run(gpu);
@@ -457,6 +502,7 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
     if (std.mem.eql(u8, cmd, "kernel-contract-limits")) return @import("contract_limits.zig").fatbins(gpu, try arg(rest, 0));
     if (std.mem.eql(u8, cmd, "pocket-contract")) return @import("contract_pocket.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "flashnext-modelopt-contract")) return @import("contract_flashnext_modelopt.zig").run(gpu);
+    if (std.mem.eql(u8, cmd, "drama3-fp8-contract")) return @import("contract_drama3_fp8.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "moss-contract")) return @import("contract_moss_image.zig").run(gpu, rest);
     if (std.mem.eql(u8, cmd, "idol-decoder-contract")) return @import("contract_idol_decoder.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "ricursive-tp2-contract")) return @import("contract_ricursive_tp2.zig").run(gpu);
@@ -476,12 +522,14 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
     if (std.mem.eql(u8, cmd, "glm-lanes-cover")) return glm_lanes_tests.coverCheck(gpu, try arg(rest, 0), try arg(rest, 1), try std.fmt.parseInt(c_int, try arg(rest, 2), 10), try std.fmt.parseInt(c_int, try arg(rest, 3), 10), try arg(rest, 4));
     if (std.mem.eql(u8, cmd, "glm-graph-check")) return @import("glm_graph_tests.zig").graphCheck(gpu, try arg(rest, 0), try std.fmt.parseInt(c_int, try arg(rest, 1), 10), try std.fmt.parseInt(c_int, try arg(rest, 2), 10));
     if (std.mem.eql(u8, cmd, "glm-paged-check")) return glm_paged_tests.pagedCheck(gpu, try arg(rest, 0), try std.fmt.parseInt(c_int, try arg(rest, 1), 10), try std.fmt.parseInt(c_int, try arg(rest, 2), 10), try arg(rest, 3));
+    if (std.mem.eql(u8, cmd, "glm-shared-starts-check")) return @import("glm_shared_starts_tests.zig").sharedCheck(gpu, try arg(rest, 0));
     if (std.mem.eql(u8, cmd, "glm-shared-check")) return glm_lanes_tests.sharedCheck(gpu, try arg(rest, 0), try arg(rest, 1), try std.fmt.parseInt(c_int, try arg(rest, 2), 10), try std.fmt.parseInt(c_int, try arg(rest, 3), 10), try arg(rest, 4));
     if (std.mem.eql(u8, cmd, "glm-pair-check")) return glm_pair_tests.pairCheck(gpu, try arg(rest, 0), try arg(rest, 1), try std.fmt.parseInt(c_int, try arg(rest, 2), 10), try std.fmt.parseInt(c_int, try arg(rest, 3), 10), try arg(rest, 4));
     if (std.mem.eql(u8, cmd, "glm-split-check")) return glm_split_tests.splitCheck(gpu, try arg(rest, 0), try arg(rest, 1), try std.fmt.parseInt(c_int, try arg(rest, 2), 10), try std.fmt.parseInt(c_int, try arg(rest, 3), 10), try arg(rest, 4));
     if (std.mem.eql(u8, cmd, "glm-cap-check")) return glm_cap_tests.capCheck(gpu, try arg(rest, 0), try arg(rest, 1), try std.fmt.parseInt(c_int, try arg(rest, 2), 10), try std.fmt.parseInt(c_int, try arg(rest, 3), 10), try arg(rest, 4));
     if (std.mem.eql(u8, cmd, "glm-solo-check")) return glm_solo_tests.soloCheck(gpu, try arg(rest, 0), try arg(rest, 1), try std.fmt.parseInt(c_int, try arg(rest, 2), 10), try std.fmt.parseInt(c_int, try arg(rest, 3), 10), try arg(rest, 4));
     if (std.mem.eql(u8, cmd, "glm-keep-seqs-check")) return glm_keep_seqs_tests.keepSeqsCheck(gpu, try arg(rest, 0), try arg(rest, 1), try std.fmt.parseInt(c_int, try arg(rest, 2), 10), try std.fmt.parseInt(c_int, try arg(rest, 3), 10));
+    if (std.mem.eql(u8, cmd, "glm-multifill-check")) return glm_multifill_check.multifillCheck(gpu, try arg(rest, 0), try std.fmt.parseInt(c_int, try arg(rest, 1), 10), try std.fmt.parseInt(c_int, try arg(rest, 2), 10), try arg(rest, 3));
     if (std.mem.eql(u8, cmd, "glm-tap-split-check")) return glm_tap_tests.tapSplitCheck(gpu, try arg(rest, 0), try arg(rest, 1), try std.fmt.parseInt(c_int, try arg(rest, 2), 10), try std.fmt.parseInt(c_int, try arg(rest, 3), 10), try arg(rest, 4));
     if (std.mem.eql(u8, cmd, "glm-mtp-shared-check")) return @import("glm_mtp_shared_tests.zig").run(gpu, try arg(rest, 0), if (rest.len > 1) try std.fmt.parseInt(c_int, rest[1], 10) else 0, if (rest.len > 2) try std.fmt.parseInt(c_int, rest[2], 10) else 1, if (rest.len > 3) rest[3] else null);
     if (std.mem.eql(u8, cmd, "glm-synth")) {
@@ -518,6 +566,7 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
     if (std.mem.eql(u8, cmd, "kolibri11-tile-bench")) return @import("kolibri11_tile_bench.zig").run(gpu, try arg(rest, 0), try arg(rest, 1), try arg(rest, 2));
     if (std.mem.eql(u8, cmd, "inkling2-unpack-exhaustive")) return @import("inkling2_unpack_tests.zig").run(gpu, if (rest.len > 0) rest[0] else null);
     if (std.mem.eql(u8, cmd, "inkling2-serving")) return @import("inkling2_serving_tests.zig").run(gpu, try arg(rest, 0), try arg(rest, 1));
+    if (std.mem.eql(u8, cmd, "inkling2-dflash2-absorb")) return @import("inkling2_dflash2_absorb_tests.zig").run(gpu, try arg(rest, 0));
     if (std.mem.eql(u8, cmd, "inkling2-dspark-serving")) return @import("inkling2_dspark_serving.zig").run(gpu, try arg(rest, 0), try arg(rest, 1));
     if (std.mem.eql(u8, cmd, "kolibri-pages")) return @import("kolibri_pages_tests.zig").pages(gpu, rest);
     if (std.mem.eql(u8, cmd, "kolibri-greedy")) return kolibri_tests.greedy(gpu, try arg(rest, 0), try arg(rest, 1), try arg(rest, 2), try arg(rest, 3));

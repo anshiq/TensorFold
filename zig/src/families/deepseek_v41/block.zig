@@ -38,8 +38,11 @@ pub const Widths = struct {
 
 /// Run-time sizes fixed at load (scratch and pools), and the L2 prefetch settings.
 pub const Options = struct {
+    non_bos_guard: bool = false,
     /// how the checkpoint stores its projections (config.json): the emitter's projection bodies follow it
     format: @import("config.zig").Format = .exl3,
+    /// true when backbone routed experts run on CUDA TFQ shards
+    tfq6_moe: bool = false,
     /// TF_DSV41_IMAGES=native: this prefill segment holds image positions, so Engram fuses with a keep vector
     image_keep: bool = false,
     /// TF_DSV41_BIAS_VL: the segment's image rows (MoE call apart, gate.bias_vl); 0: none; < 0: the buffer plan's
@@ -92,10 +95,14 @@ pub const Options = struct {
     mhc_site_rows: i64 = 0,
     /// TF_DSV41_PF_TBO: CED encoder segments two at a time, the second a layer behind on the side stream (`branches`)
     pf_tbo: bool = false,
+    /// "s.ced.*"'s rows: CED replay's ring (ced.ring); TF_DSV41_PREFILL=cone: the decoder's cone (cone.rows)
+    stash_rows: i64 = @import("forward_types.zig").ring,
     /// TF_DSV41_STREAM_RB (0 off; 1 / 2 / 4): the long-context stream top-k as the row-blocked twin `_stream_rb<N>`
     stream_rb: i64 = 0,
     /// TF_DSV41_INDEX_BOUND: decode index scores and top-k as row-bounded twins that stop at each row's visible end
     index_bound: bool = false,
+    /// TF_DSV41_INDEX_TP_SHARD: shard streamed prefill index selection across TP ranks, then all-gather (world > 1)
+    index_tp_shard: bool = false,
     /// decode knob set (same bits): ATTN_SPLIT, ATTN_ROPE, MHC_TAIL, MHC_DEFER, RG_PRUNE, PRUNE_KIT, MOE_BF16, RMS_FOLD
     r1: bool = false,
     /// TF_DSV41_ROUTER_GROUP_ROT: wide grouping and expert input rotation in one launch (default off).
@@ -104,6 +111,8 @@ pub const Options = struct {
     x3ld_epi: bool = false,
     /// KV-only RMS feeding SWA store; separately gated, default off.
     kv_norm_store: bool = false,
+    /// TF_DSV41_CUDA_FUSE_DEC: native CUDA Engram _fuse_dec epilogue (default off).
+    cuda_fuse_dec: bool = false,
     /// `r1` off but a twin's bindings that always take its trailing arguments, at their off values (same launches)
     r1_sig: bool = false,
     /// MHC_TAIL_SPIN (SM cycles a CTA waits for the last arrival)
@@ -120,6 +129,10 @@ pub const Options = struct {
     index_budget: i64 = 256 << 20,
     /// a row-mode program (batch.zig, rowmode.zig): row blocks score the context bucket's keys; no streamed top-k
     rows: bool = false,
+    /// Opt-in batch-invariant dispatch (Refs #8506): pins row-count-sensitive kernel switches when true.
+    batch_invariant: bool = false,
+    /// Preserve solo m<=16 grouped release projections in 16-row-capped multi-slot rounds so solo and batch match.
+    preserve_grouped_dense: bool = false,
 
     /// TF_DSV41_MHC_DEFER_AT(_ROWS): a program of `rows` rows issues its deferred launches at the next exchange.
     pub fn holdsDeferred(o: Options, rows: i64) bool {
@@ -524,15 +537,19 @@ pub const Emitter = struct {
             try e.attention(L);
             try e.prefetchF(L);
             const D: i64 = e.cfg.hidden;
-            try e.glue("exchange", &.{ try e.buf("L.part", .{}, .bf16, &.{ e.n, D }), try e.buf("w.recv.attn", .{}, .bf16, &.{ e.o.world, e.n, D }) });
+            const rel_zero_copy = e.o.world == 1 and e.o.format == .release_fp8;
+            if (!rel_zero_copy)
+                try e.glue("exchange", &.{ try e.buf("L.part", .{}, .bf16, &.{ e.n, D }), try e.buf("w.recv.attn", .{}, .bf16, &.{ e.o.world, e.n, D }) });
             try moe.mhc(e, L, "hc_ffn", .boundary);
             try moe.moe(e, L);
             if (i + 1 < layers.len) try e.prefetchX(layers[i + 1]);
-            // `r1` (MOE_BF16): down_combine stores the partial as bf16, the exchange takes it as is
-            if (e.o.r1)
-                try e.glue("exchange", &.{ try e.buf("L.moe", .{}, .bf16, &.{ e.n, D }), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, e.n, D }) })
-            else
-                try e.glue("exchange_f32", &.{ try e.buf("L.moe", .{}, .f32, &.{ e.n, D }), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, e.n, D }) });
+            const rel_moe_bf16 = e.o.format == .release_fp8 and e.cfg.isBackbone(L);
+            if (!(rel_zero_copy and rel_moe_bf16)) {
+                if (e.o.r1 or rel_moe_bf16)
+                    try e.glue("exchange", &.{ try e.buf("L.moe", .{}, .bf16, &.{ e.n, D }), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, e.n, D }) })
+                else
+                    try e.glue("exchange_f32", &.{ try e.buf("L.moe", .{}, .f32, &.{ e.n, D }), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, e.n, D }) });
+            }
             if (e.o.trace) {
                 const y = try e.buf("w.trace", .{}, .bf16, &.{ e.n, 4 * D });
                 try moe.postOnly(e, y);
@@ -565,6 +582,14 @@ pub fn initWindow(a: std.mem.Allocator, cfg: *const Config, w: *const Widths, o:
 pub fn k2Range(lo: u32, hi: u32) ![2]i64 {
     if (lo < 2 or lo > hi) return error.NoInstance;
     const ranges = [_][2]u32{ .{ 8, 8 }, .{ 2, 10 }, .{ 2, 12 } };
+    for (ranges) |r| if (r[0] <= lo and hi <= r[1]) return .{ r[0], r[1] };
+    return error.NoInstance;
+}
+
+/// Upstream grouped_kernel range covering [lo, hi] (2..16), used when shared experts exceed x3ld's hi=12 cap.
+pub fn groupedK2Range(lo: u32, hi: u32) ![2]i64 {
+    if (lo < 2 or lo > hi) return error.NoInstance;
+    const ranges = [_][2]u32{ .{ 8, 8 }, .{ 2, 10 }, .{ 2, 16 } };
     for (ranges) |r| if (r[0] <= lo and hi <= r[1]) return .{ r[0], r[1] };
     return error.NoInstance;
 }

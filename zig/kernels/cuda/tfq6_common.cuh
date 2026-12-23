@@ -39,6 +39,8 @@ template <> struct Tfq6RateTraits<R> { \
     static constexpr uint32_t unit_u32 = UNIT_HEX; \
 };
 
+TFQ6_DEF_RATE(1u,  2u, 0u, 1u, 0u, 98u,  4u,  4u, 0x3D99999Au)
+TFQ6_DEF_RATE(2u,  4u, 0u, 1u, 0u, 98u,  8u,  8u, 0x3DC28F5Cu)
 TFQ6_DEF_RATE(3u,  6u, 0u, 1u, 0u, 98u, 12u, 12u, 0x3DD1EB85u)
 TFQ6_DEF_RATE(4u,  8u, 0u, 1u, 0u, 98u, 16u, 16u, 0x3DE56042u)
 TFQ6_DEF_RATE(5u,  6u, 1u, 1u, 6u, 92u, 12u, 20u, 0x3DC7AE14u)
@@ -76,16 +78,16 @@ __device__ __forceinline__ uint32_t tfq6_shfl_w(uint32_t w0, uint32_t w1, uint32
 }
 
 __device__ __forceinline__ Tfq6LaneDesc tfq6_make_lane_desc(uint32_t r2, uint32_t lane) {
-    static constexpr uint8_t kA[13] = { 0, 0, 0, 1, 1, 1, 1, 1, 2, 3, 3, 3, 3 };
+    static constexpr uint8_t kA[13] = { 0, 1, 1, 1, 1, 1, 1, 1, 2, 3, 3, 3, 3 };
     static constexpr uint8_t kB[13] = { 0, 0, 0, 0, 0, 6, 5, 3, 5, 5, 5, 2, 2 };
-    static constexpr uint8_t kBias[13] = { 0, 0, 0, 98, 98, 92, 93, 89, 53, 3, 3, 8, 8 };
+    static constexpr uint8_t kBias[13] = { 0, 98, 98, 98, 98, 92, 93, 89, 53, 3, 3, 8, 8 };
     static constexpr uint32_t kUnit[13] = {
-        0u, 0u, 0u, 0x3DD1EB85u, 0x3DE56042u, 0x3DC7AE14u, 0x3DD91687u, 0x3DCCCCCDu,
+        0u, 0x3D99999Au, 0x3DC28F5Cu, 0x3DD1EB85u, 0x3DE56042u, 0x3DC7AE14u, 0x3DD91687u, 0x3DCCCCCDu,
         0x3D54FDF4u, 0x3CFDF3B6u, 0x3CFDF3B6u, 0x3D1374BCu, 0x3D16BB99u
     };
-    uint32_t ks = (r2 & 1u) ? 6u : 8u;
-    uint32_t fb = (r2 - 3u) >> 1;
-    uint32_t wc = (r2 & 1u) ? 12u : 16u;
+    uint32_t ks = (r2 <= 2u) ? (r2 << 1u) : ((r2 & 1u) ? 6u : 8u);
+    uint32_t fb = (r2 <= 2u) ? 0u : ((r2 - 3u) >> 1);
+    uint32_t wc = ks << 1u;
     uint32_t b_lo = 14u + (lane + 1u) * ks;
     uint32_t fi_lo = wc, fi_hi = wc, f_sh = 0u, f_mask = 0u;
     if (fb == 1u) { fi_lo = wc + (lane >> 3); fi_hi = fi_lo + 4u; f_sh = lane & 7u; f_mask = 0x01010101u; }
@@ -98,17 +100,33 @@ __device__ __forceinline__ Tfq6LaneDesc tfq6_make_lane_desc(uint32_t r2, uint32_
     return { p0, p1, 2u * static_cast<uint32_t>(kB[r2]), static_cast<uint32_t>(kBias[r2]) * 0x01010101u, f_mask, __uint_as_float(kUnit[r2]) };
 }
 
+// The words of tfq6_decode_steps_i8, loaded apart so a caller can issue several steps' loads first.
+template <uint32_t RATE_X2>
+__device__ __forceinline__ void tfq6_load_steps(const uint32_t* __restrict__ tw, uint32_t lane, uint32_t& w0, uint32_t& w1) {
+    using R = Tfq6RateTraits<RATE_X2>;
+    w0 = (R::w_tot >= 32u || lane < R::w_tot) ? __ldg(tw + lane) : 0u;
+    w1 = 0u;
+    if constexpr (R::w_tot > 32u) {
+        if (lane < (R::w_tot - 32u)) w1 = __ldg(tw + 32u + lane);
+    }
+}
+
+template <uint32_t RATE_X2>
+__device__ __forceinline__ void tfq6_decode_words_i8(uint32_t w0, uint32_t w1, uint32_t lane, uint32_t& pk_lo, uint32_t& pk_hi);
+
 // Warp-cooperative 1..2-LDG pure-ALU zero-LUT IH-4 SWAR decode (s_lo=lane, s_hi=lane+32, 0 scatter LDGs).
 template <uint32_t RATE_X2>
 __device__ __forceinline__ void tfq6_decode_steps_i8(
     const uint32_t* __restrict__ tw, uint32_t lane, uint32_t& pk_lo, uint32_t& pk_hi
 ) {
+    uint32_t w0, w1;
+    tfq6_load_steps<RATE_X2>(tw, lane, w0, w1);
+    tfq6_decode_words_i8<RATE_X2>(w0, w1, lane, pk_lo, pk_hi);
+}
+
+template <uint32_t RATE_X2>
+__device__ __forceinline__ void tfq6_decode_words_i8(uint32_t w0, uint32_t w1, uint32_t lane, uint32_t& pk_lo, uint32_t& pk_hi) {
     using R = Tfq6RateTraits<RATE_X2>;
-    uint32_t w0 = (R::w_tot >= 32u || lane < R::w_tot) ? __ldg(tw + lane) : 0u;
-    uint32_t w1 = 0u;
-    if constexpr (R::w_tot > 32u) {
-        if (lane < (R::w_tot - 32u)) w1 = __ldg(tw + 32u + lane);
-    }
 
     uint32_t b_lo = 14u + (lane + 1u) * R::kS_c;
     uint32_t widx_lo = b_lo >> 5;
@@ -163,6 +181,19 @@ __device__ __forceinline__ void tfq6_decode_steps_i8(
     pk_hi = (u_hi + bias_swar) ^ 0x80808080u;
 }
 
+// The words of tfq6_decode_steps_i8_dyn, loaded apart so a caller can issue several steps' loads first.
+template <bool HIGH_RATE>
+__device__ __forceinline__ void tfq6_load_steps_dyn(
+    const uint32_t* __restrict__ tw, const Tfq6LaneDesc& d, uint32_t lane, uint32_t& w0, uint32_t& w1
+) {
+    uint32_t tw_n = d.p0 >> 24;
+    w0 = (HIGH_RATE || lane < tw_n) ? __ldg(tw + lane) : 0u;
+    w1 = 0u;
+    if constexpr (HIGH_RATE) {
+        if ((lane + 32u) < tw_n) w1 = __ldg(tw + 32u + lane);
+    }
+}
+
 // Warp-cooperative runtime-rate pure-ALU zero-LUT IH-4 SWAR decode (HIGH_RATE=false: 1-LDG for 1.5..4.0 bpw).
 template <bool HIGH_RATE>
 __device__ __forceinline__ void tfq6_decode_steps_i8_dyn(
@@ -198,6 +229,48 @@ __device__ __forceinline__ void tfq6_decode_steps_i8_dyn(
     } else {
         f_hi = (tfq6_shfl_w(w0, w1, fi_hi) >> f_sh) & d.f_mask;
         if (tw_n <= 40u) {
+            f_lo |= (((__shfl_sync(0xFFFFFFFFu, w0, fi_lo + 8u) >> f_sh) & 0x01010101u) << 1)
+                 |  (((tfq6_shfl_w(w0, w1, fi_lo + 16u) >> f_sh) & 0x01010101u) << 2);
+            f_hi |= (((__shfl_sync(0xFFFFFFFFu, w0, fi_hi + 8u) >> f_sh) & 0x01010101u) << 1)
+                 |  (((tfq6_shfl_w(w0, w1, fi_hi + 16u) >> f_sh) & 0x01010101u) << 2);
+        }
+    }
+    uint32_t u_lo = s4_lo * a_mul + f_lo * d.b2;
+    uint32_t u_hi = s4_hi * a_mul + f_hi * d.b2;
+    pk_lo = (u_lo + d.bias_swar) ^ 0x80808080u;
+    pk_hi = (u_hi + d.bias_swar) ^ 0x80808080u;
+}
+
+// tfq6_decode_steps_i8_dyn on words already loaded; a copy, so main's kernels keep their own code.
+template <bool HIGH_RATE>
+__device__ __forceinline__ void tfq6_decode_words_i8_dyn(
+    uint32_t w0, uint32_t w1, const Tfq6LaneDesc& d, uint32_t lane, uint32_t& pk_lo, uint32_t& pk_hi
+) {
+    uint32_t widx_lo = d.p0 & 0xFFu, widx_hi = (d.p0 >> 8) & 0xFFu, off = (d.p0 >> 16) & 0xFFu;
+    uint32_t t0_lo = __shfl_sync(0xFFFFFFFFu, w0, widx_lo - 1u);
+    if (widx_lo == 0u) t0_lo = TFQ6_SEED;
+    uint32_t t1_lo = __shfl_sync(0xFFFFFFFFu, w0, widx_lo);
+    uint32_t t0_hi = __shfl_sync(0xFFFFFFFFu, w0, widx_hi - 1u);
+    uint32_t t1_hi = __shfl_sync(0xFFFFFFFFu, w0, widx_hi);
+    uint32_t x_lo = __funnelshift_l(t1_lo, t0_lo, off) >> 14u;
+    uint32_t x_hi = __funnelshift_l(t1_hi, t0_hi, off) >> 14u;
+
+    uint32_t ph = lane & 3u, m0 = tfq6_m0_ph(ph), m1 = tfq6_m1_ph(ph);
+    uint32_t a_lo = x_lo * m0, b_lo_w = tfq6_ror18_7(x_lo) * m1;
+    uint32_t s4_lo = (a_lo & 0x0F0F0F0Fu) + ((a_lo >> 4) & 0x0F0F0F0Fu)
+                   + (b_lo_w & 0x0F0F0F0Fu) + ((b_lo_w >> 4) & 0x0F0F0F0Fu);
+    uint32_t a_hi = x_hi * m0, b_hi_w = tfq6_ror18_7(x_hi) * m1;
+    uint32_t s4_hi = (a_hi & 0x0F0F0F0Fu) + ((a_hi >> 4) & 0x0F0F0F0Fu)
+                   + (b_hi_w & 0x0F0F0F0Fu) + ((b_hi_w >> 4) & 0x0F0F0F0Fu);
+
+    uint32_t fi_lo = d.p1 & 0xFFu, fi_hi = (d.p1 >> 8) & 0xFFu, f_sh = (d.p1 >> 16) & 0xFFu, a_mul = d.p1 >> 24;
+    uint32_t f_lo = (__shfl_sync(0xFFFFFFFFu, w0, fi_lo) >> f_sh) & d.f_mask;
+    uint32_t f_hi;
+    if constexpr (!HIGH_RATE) {
+        f_hi = (__shfl_sync(0xFFFFFFFFu, w0, fi_hi) >> f_sh) & d.f_mask;
+    } else {
+        f_hi = (tfq6_shfl_w(w0, w1, fi_hi) >> f_sh) & d.f_mask;
+        if ((d.p0 >> 24) <= 40u) {
             f_lo |= (((__shfl_sync(0xFFFFFFFFu, w0, fi_lo + 8u) >> f_sh) & 0x01010101u) << 1)
                  |  (((tfq6_shfl_w(w0, w1, fi_lo + 16u) >> f_sh) & 0x01010101u) << 2);
             f_hi |= (((__shfl_sync(0xFFFFFFFFu, w0, fi_hi + 8u) >> f_sh) & 0x01010101u) << 1)
@@ -373,3 +446,10 @@ __device__ __forceinline__ float tfq6_relu2_bf16_f32(float v) {
     float r = (v > 0.0f) ? v : 0.0f;
     return __bfloat162float(__float2bfloat16_rn(r * r));
 }
+
+// A column block's words into L2 ahead of its loads, a 128-byte line a thread (256 threads cover any rate).
+__device__ __forceinline__ void tfq6m_prefetch_block(const uint32_t* __restrict__ blk_w, uint32_t blk_words, uint32_t tid) {
+    if (tid * 32u < blk_words) asm volatile("prefetch.global.L2 [%0];" ::"l"(blk_w + tid * 32u));
+}
+
+constexpr uint32_t TFQ6M_AHEAD = 2u; // column blocks prefetched ahead of the one being summed

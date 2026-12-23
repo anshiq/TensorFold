@@ -2,7 +2,11 @@
 const Inkling2Snapshots = @import("server_inkling.zig").Inkling2Snapshots;
 const Model = @import("model.zig").Model;
 const Tokenizer = @import("tokenizer.zig").Tokenizer;
+const appendJsonEscaped = @import("server_request.zig").appendJsonEscaped;
 const batch_mod = @import("batch.zig");
+const day0_model = @import("day0_model.zig");
+const day0_pc = @import("day0_prefix_cache.zig");
+const day0_server = @import("day0_server.zig");
 const drafter_mod = @import("drafter.zig");
 pub const findInkling2SystemPrefixEnd = @import("server_inkling.zig").findInkling2SystemPrefixEnd;
 pub const formatInkling2ChatRequest = @import("server_request.zig").formatInkling2ChatRequest;
@@ -12,7 +16,8 @@ const inkling2 = @import("inkling2.zig");
 const net = @import("server_net.zig").net;
 const qwen4 = @import("server_qwen4.zig");
 const os = @import("os.zig");
-const parseContentLength = @import("server_http.zig").parseContentLength;
+const http = @import("server_http.zig");
+const origin = @import("server_origin.zig");
 pub const parseInkling2ToolPayload = @import("server_request.zig").parseInkling2ToolPayload;
 const pcache_mod = @import("prefix_cache.zig");
 const slots_mod = @import("server_slots.zig");
@@ -24,6 +29,61 @@ pub const shouldSaveInk2Snapshot = @import("server_inkling.zig").shouldSaveInk2S
 const std = @import("std");
 const vision_mod = @import("vision.zig");
 
+/// Overall wall-clock budget for receiving one HTTP request head and body.
+pub const request_timeout_ms: f64 = 30_000.0;
+
+fn wallNowMs(_: void) f64 {
+    return os.nowMs();
+}
+
+/// The serving receive/dispatch boundary, also driven by host transports without sockets or a GPU.
+pub fn receiveAndDispatch(
+    a: std.mem.Allocator,
+    source: anytype,
+    comptime recvFn: anytype,
+    max_bytes: usize,
+    context: anytype,
+    comptime dispatchFn: anytype,
+) !void {
+    return receiveAndDispatchWithDeadline(a, source, recvFn, max_bytes, request_timeout_ms, {}, wallNowMs, context, dispatchFn);
+}
+
+/// Receive/dispatch boundary with an injectable monotonic clock and overall receive timeout in ms.
+pub fn receiveAndDispatchWithDeadline(
+    a: std.mem.Allocator,
+    source: anytype,
+    comptime recvFn: anytype,
+    max_bytes: usize,
+    timeout_ms: f64,
+    clock_ctx: anytype,
+    comptime nowMsFn: anytype,
+    context: anytype,
+    comptime dispatchFn: anytype,
+) !void {
+    var request: std.ArrayList(u8) = .empty;
+    defer request.deinit(a);
+    const start_ms = nowMsFn(clock_ctx);
+    var chunk: [8192]u8 = undefined;
+    while (true) {
+        if (nowMsFn(clock_ctx) - start_ms > timeout_ms) return error.RequestTimeout;
+        const received = recvFn(source, &chunk);
+        if (received <= 0) {
+            if (request.items.len == 0) return;
+            return error.IncompleteRequest;
+        }
+        if (nowMsFn(clock_ctx) - start_ms > timeout_ms) return error.RequestTimeout;
+        const n: usize = @intCast(received);
+        _ = try http.checkedTotalRequestBytes(request.items.len, n, max_bytes);
+        try request.appendSlice(a, chunk[0..n]);
+        if (try http.parseRequestHead(request.items, max_bytes)) |head| {
+            if (request.items.len >= head.total_bytes) {
+                const body = request.items[head.header_end..head.total_bytes];
+                return dispatchFn(context, head, body);
+            }
+        }
+    }
+}
+
 pub const ServerOptions = struct {
     drafter: ?*drafter_mod.DFlashDrafter = null,
     vision: ?*vision_mod.VisionEncoder = null,
@@ -34,10 +94,13 @@ pub const Backend = union(enum) {
     standard: *Model,
     inkling2: *inkling2.Inkling2Model,
     qwen4: qwen4.Backend,
+    day0: *day0_model.Day0Model,
 };
 
 pub const ServerEngine = struct {
     stream_started: bool = false,
+    /// Which Host and Origin a request may carry; `serveHost` sets it from the address it listens on.
+    origin: origin.Policy = .{},
     a: std.mem.Allocator,
     ctx: ?*gpu.Context = null,
     backend: Backend,
@@ -48,6 +111,7 @@ pub const ServerEngine = struct {
     enable_prefix_cache: bool = true,
     draft_depth: u32 = 7,
     prefix_cache: ?pcache_mod.HybridPrefixCache = null,
+    day0_prefix_cache: ?day0_pc.Day0PrefixCache = null,
     dflash_runner: ?drafter_mod.DFlashRunner = null,
     wave_runner: ?batch_mod.WaveRunner = null,
     wave_unsupported: bool = false,
@@ -119,9 +183,6 @@ pub const ServerEngine = struct {
         };
         const heap = gpu.deviceLocalHeapBytes(&ctx.mem_props);
         const per_slot = slots_mod.slotContextBytes(m);
-        // On the paged path every slot's global KV is backed lazily from the
-        // same pool, so each slot can grow to a full private context. On the
-        // plain path the live context is already allocated once.
         const live_allocated: u64 = if (m.global_pages == null) 1 else 0;
         const required = ctx.device_bytes_allocated + per_slot * (count - live_allocated);
         if (required > heap) {
@@ -141,7 +202,11 @@ pub const ServerEngine = struct {
     }
 
     pub fn initQwen4(a: std.mem.Allocator, backend: qwen4.Backend, tok: *Tokenizer, model_name: []const u8) ServerEngine {
-        return .{ .a = a, .backend = .{ .qwen4 = backend }, .tok = tok, .model_name = model_name, .enable_prefix_cache = false };
+        return .{ .a = a, .backend = .{ .qwen4 = backend }, .tok = tok, .model_name = model_name, .enable_prefix_cache = true };
+    }
+
+    pub fn initDay0(a: std.mem.Allocator, ctx: *gpu.Context, model: *day0_model.Day0Model, tok: *Tokenizer, model_name: []const u8) ServerEngine {
+        return .{ .a = a, .ctx = ctx, .backend = .{ .day0 = model }, .tok = tok, .model_name = model_name, .enable_prefix_cache = true, .wave_unsupported = true };
     }
 
     pub fn initSlots(self: *ServerEngine, count: usize) !void {
@@ -175,6 +240,10 @@ pub const ServerEngine = struct {
             pc.deinit();
             self.prefix_cache = null;
         }
+        if (self.day0_prefix_cache) |*pc| {
+            pc.deinit();
+            self.day0_prefix_cache = null;
+        }
     }
 
     fn archName(self: *const ServerEngine) []const u8 {
@@ -182,6 +251,7 @@ pub const ServerEngine = struct {
             .standard => |m| @tagName(m.c.arch),
             .inkling2 => "inkling2_loop",
             .qwen4 => "qwen4_moe",
+            .day0 => |m| m.cfg.modelTypeSlice(),
         };
     }
 
@@ -190,6 +260,7 @@ pub const ServerEngine = struct {
             .standard => |m| m.max_context,
             .inkling2 => |m| m.max_context,
             .qwen4 => |m| m.context,
+            .day0 => |m| m.max_context,
         };
     }
 
@@ -197,7 +268,7 @@ pub const ServerEngine = struct {
         return switch (self.backend) {
             .standard => |m| m.use_wmma,
             .inkling2 => |m| m.use_wmma,
-            .qwen4 => false,
+            .qwen4, .day0 => false,
         };
     }
 
@@ -205,15 +276,14 @@ pub const ServerEngine = struct {
         return switch (self.backend) {
             .standard => self.drafter != null,
             .inkling2 => |m| m.hasDSpark(),
-            .qwen4 => false,
+            .qwen4, .day0 => false,
         };
     }
 
     fn hasPrefixCache(self: *const ServerEngine) bool {
         return switch (self.backend) {
             .standard => |m| self.enable_prefix_cache and m.c.numShortConvLayers() == 0,
-            .inkling2 => self.enable_prefix_cache,
-            .qwen4 => false,
+            .inkling2, .qwen4, .day0 => self.enable_prefix_cache,
         };
     }
 
@@ -221,7 +291,7 @@ pub const ServerEngine = struct {
         return switch (self.backend) {
             .standard => |m| m.w.qk4_packed_tensors > 0,
             .inkling2 => |m| !m.use_tfq3,
-            .qwen4 => false,
+            .qwen4, .day0 => false,
         };
     }
 
@@ -229,7 +299,7 @@ pub const ServerEngine = struct {
         return switch (self.backend) {
             .standard => |m| m.w.tfq3_tensors > 0,
             .inkling2 => |m| m.use_tfq3,
-            .qwen4 => false,
+            .qwen4, .day0 => false,
         };
     }
 
@@ -266,6 +336,11 @@ pub const ServerEngine = struct {
         try net.startup();
         defer net.cleanup();
 
+        const cors_setting = os.getEnv("VULKAN_TF_CORS_ORIGIN") orelse "";
+        const bound = @import("server_net.zig").parseIpv4(host) orelse 0x7F000001;
+        self.origin = .{ .loopback = (bound >> 24) == 127, .allowed = origin.allow(cors_setting) };
+        if (cors_setting.len != 0 and self.origin.allowed.len == 0)
+            os.writeStderr("VULKAN_TF_CORS_ORIGIN is not an origin such as http://localhost:3000; no other origin is allowed\n");
         const srv = try net.openListen(host, port);
         defer net.closeSock(srv);
 
@@ -289,13 +364,11 @@ pub const ServerEngine = struct {
             const client = net.acceptClient(srv) orelse continue;
             self.handleClient(client) catch |err| {
                 std.debug.print("HTTP request error: {}\n", .{err});
-                if (err == error.OutOfDeviceMemory) {
-                    const failure = if (self.ctx) |ctx| ctx.last_memory_failure else null;
-                    if (failure) |details| {
-                        var reply: [1024]u8 = undefined;
-                        _ = net.sendAll(client, @import("memory_status.zig").response(details, self.stream_started, &reply));
-                    } else sendError(client, 503, "out_of_memory", "device memory exhausted; allocation details unavailable");
-                } else sendError(client, 500, "internal_error", "internal server error");
+                const failure = if (err != error.OutOfDeviceMemory) null else if (self.ctx) |ctx| ctx.last_memory_failure else null;
+                if (failure) |details| {
+                    var reply: [1024]u8 = undefined;
+                    _ = net.sendAll(client, @import("memory_status.zig").response(details, self.stream_started, &reply));
+                } else http.sendRequestFailureWith(client, net.sendAll, std.heap.c_allocator, self.stream_started, err);
             };
             net.closeSock(client);
         }
@@ -304,7 +377,7 @@ pub const ServerEngine = struct {
     pub fn ensurePrefixCache(self: *ServerEngine) ?*pcache_mod.HybridPrefixCache {
         const m = switch (self.backend) {
             .standard => |sm| sm,
-            .inkling2, .qwen4 => return null,
+            .inkling2, .qwen4, .day0 => return null,
         };
         if (!self.enable_prefix_cache or m.c.numShortConvLayers() > 0) return null;
         if (self.prefix_cache == null) {
@@ -323,19 +396,21 @@ pub const ServerEngine = struct {
         return &self.dflash_runner.?;
     }
 
-    pub fn ensureWaveRunner(self: *ServerEngine) ?*batch_mod.WaveRunner {
+    pub fn ensureWaveRunner(self: *ServerEngine, n: usize) !?*batch_mod.WaveRunner {
         const m = switch (self.backend) {
             .standard => |sm| sm,
-            .inkling2, .qwen4 => return null,
+            .inkling2, .qwen4, .day0 => return null,
         };
         if (self.wave_unsupported) return null;
         if (self.wave_runner == null) {
             const ms: u32 = @min(m.max_context, 2048);
-            self.wave_runner = batch_mod.WaveRunner.init(self.a, m, batch_mod.max_streams, ms) catch {
+            self.wave_runner = batch_mod.WaveRunner.init(self.a, m, n, ms) catch |err| {
+                if (err != error.Unsupported) return err;
                 self.wave_unsupported = true;
                 return null;
             };
         }
+        try self.wave_runner.?.ensureCapacity(n);
         return &self.wave_runner.?;
     }
 
@@ -349,48 +424,36 @@ pub const ServerEngine = struct {
 
     fn handleClient(self: *ServerEngine, sock: net.Socket) !void {
         self.beginRequest();
-        var req_buf: std.ArrayList(u8) = .empty;
-        defer req_buf.deinit(self.a);
+        const Client = struct {
+            engine: *ServerEngine,
+            socket: net.Socket,
+            fn dispatch(client: @This(), head: http.RequestHead, body: []const u8) !void {
+                return client.engine.dispatchRequest(client.socket, head, body);
+            }
+        };
+        const max_bytes: usize = if (self.backend == .qwen4) qwen4.max_request_bytes else 32 * 1024 * 1024;
+        receiveAndDispatch(self.a, sock, net.recvChunk, max_bytes, Client{ .engine = self, .socket = sock }, Client.dispatch) catch |err| {
+            switch (err) {
+                error.RequestTooLarge => sendError(sock, 413, "invalid_request_error", "HTTP request exceeds size limit"),
+                error.RequestTimeout => sendError(sock, 400, "request_timeout", "HTTP request timed out"),
+                error.InvalidRequestLine, error.InvalidHeader, error.ConflictingContentLength, error.TransferEncodingNotSupported, error.IncompleteRequest => sendError(sock, 400, "invalid_request_error", "invalid HTTP request framing"),
+                else => return err,
+            }
+        };
+    }
 
-        var chunk: [8192]u8 = undefined;
-        var header_end: ?usize = null;
-        var content_len: usize = 0;
+    pub fn dispatchRequest(self: *ServerEngine, sock: net.Socket, head: http.RequestHead, body: []const u8) !void {
+        const method = head.method;
+        const path = head.path;
 
-        while (true) {
-            const n = net.recvChunk(sock, &chunk);
-            if (n <= 0) break;
-            try req_buf.appendSlice(self.a, chunk[0..@intCast(n)]);
-            if (header_end == null) {
-                if (std.mem.indexOf(u8, req_buf.items, "\r\n\r\n")) |pos| {
-                    header_end = pos + 4;
-                    content_len = parseContentLength(req_buf.items[0..pos]);
-                }
-            }
-            if (self.backend == .qwen4 and
-                (req_buf.items.len > qwen4.max_request_bytes or content_len > qwen4.max_request_bytes -| (header_end orelse 0)))
-            {
-                sendError(sock, 413, "invalid_request_error", "Qwen4 Ultra request exceeds 1 MiB");
-                return;
-            }
-            if (header_end) |he| {
-                if (req_buf.items.len - he >= content_len) break;
-            }
-            if (req_buf.items.len > 32 * 1024 * 1024) return error.RequestTooLarge;
+        if (self.origin.refuses(head.head)) |why| {
+            sendError(sock, 403, "forbidden", why.message());
+            return;
         }
 
-        const he = header_end orelse return;
-        const header_text = req_buf.items[0..he];
-        const body = req_buf.items[he..][0..@min(req_buf.items.len - he, content_len)];
-
-        const line_end = std.mem.indexOf(u8, header_text, "\r\n") orelse return;
-        const first_line = header_text[0..line_end];
-        var parts = std.mem.splitScalar(u8, first_line, ' ');
-        const method = parts.next() orelse return;
-        const raw_path = parts.next() orelse return;
-        const path = if (std.mem.indexOfScalar(u8, raw_path, '?')) |q| raw_path[0..q] else raw_path;
-
         if (std.mem.eql(u8, method, "OPTIONS")) {
-            _ = net.sendAll(sock, "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nConnection: close\r\n\r\n");
+            var options_head: [origin.head_max]u8 = undefined;
+            _ = net.sendAll(sock, origin.preflight(&options_head));
             return;
         }
 
@@ -399,8 +462,12 @@ pub const ServerEngine = struct {
                 sendError(sock, 503, "engine_unavailable", "Qwen4 Ultra inference is unavailable");
                 return;
             }
+            const device = try jsonEscapedAlloc(self.a, self.deviceName());
+            defer self.a.free(device);
+            const name = try jsonEscapedAlloc(self.a, self.model_name);
+            defer self.a.free(name);
             const txt = try std.fmt.allocPrint(self.a, "{{\"status\":\"ok\",\"engine\":\"tensorfold-vulkan_tf\",\"version\":\"0.1.0\",\"device\":\"{s}\",\"arch\":\"{s}\",\"chat_style\":\"{s}\",\"wmma\":{},\"uma\":{},\"ray_query\":{},\"vision\":{},\"speculative\":{},\"prefix_cache\":{},\"paged_kv\":{},\"qk4_packed\":{},\"tfq3\":{},\"model\":\"{s}\",\"max_context\":{d},\"slots\":{d}}}", .{
-                self.deviceName(),
+                device,
                 self.archName(),
                 @tagName(self.tok.chat_style),
                 self.useWmma(),
@@ -412,7 +479,7 @@ pub const ServerEngine = struct {
                 self.backend == .inkling2 and self.backend.inkling2.global_pages != null,
                 self.hasQk4Packed(),
                 self.hasTfq3(),
-                self.model_name,
+                name,
                 self.maxContext(),
                 if (self.slots) |*t| t.slots.len else 1,
             });
@@ -421,9 +488,18 @@ pub const ServerEngine = struct {
             return;
         }
 
+        if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/v1/myelin/status")) {
+            const txt = try day0_server.renderMyelinStatus(self.a, self);
+            defer self.a.free(txt);
+            sendJson(sock, 200, txt);
+            return;
+        }
+
         if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/v1/models")) {
+            const name = try jsonEscapedAlloc(self.a, self.model_name);
+            defer self.a.free(name);
             const txt = try std.fmt.allocPrint(self.a, "{{\"object\":\"list\",\"data\":[{{\"id\":\"{s}\",\"object\":\"model\",\"owned_by\":\"tensorfold\",\"arch\":\"{s}\",\"context_length\":{d},\"vision\":{}}}]}}", .{
-                self.model_name, self.archName(), self.maxContext(), self.vision != null,
+                name, self.archName(), self.maxContext(), self.vision != null,
             });
             defer self.a.free(txt);
             sendJson(sock, 200, txt);
@@ -494,6 +570,13 @@ pub const ServerEngine = struct {
     pub const releaseSlotSession = slots_mod.Methods.releaseSlotSession;
 };
 
+fn jsonEscapedAlloc(a: std.mem.Allocator, s: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try appendJsonEscaped(a, &out, s);
+    return out.toOwnedSlice(a);
+}
+
 fn resolveTurnEndId(a: std.mem.Allocator, tok: *const Tokenizer) u32 {
     const s = tok.turnEndToken();
     if (s.len == 0) return 0;
@@ -505,4 +588,5 @@ fn resolveTurnEndId(a: std.mem.Allocator, tok: *const Tokenizer) u32 {
 test {
     _ = @import("server_inkling.zig");
     _ = @import("server_request.zig");
+    _ = @import("server_json_escape_test.zig");
 }

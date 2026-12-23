@@ -16,6 +16,8 @@ const Config = @import("config.zig").Config;
 pub const Kernels = struct {
     d: *const cuda.Driver,
     lane: *const cuda.qmmf.Lane,
+    bf16_prompt: ?*const cuda.qmmf.Lane = null,
+    bulk: ?*const @import("qmmf_bulk.zig").Bulk = null,
     norms: *const cuda.norms.Norms,
     mla: *const cuda.mla.Mla,
     attn: ?*const hca_cuda.Attn = null, // the HCA attention, not loaded where only DSA runs
@@ -25,7 +27,9 @@ pub const Kernels = struct {
     part: u64,
 
     pub fn mm(k: Kernels, s: cuda.Stream, x: u64, ldx: usize, m: usize, w: cuda.qmmf.Weight, y: u64, out: cuda.qmmf.Out) !void {
-        try k.lane.matmulOut(s, x, ldx, m, w, y, out, k.part);
+        const lane = @import("qmmf_bf16.zig").laneFor(k.lane, k.bf16_prompt, m, w, out, ldx);
+        if (k.bulk) |b| return b.matmulOut(lane, s, x, ldx, m, w, y, out, k.part);
+        try lane.matmulOut(s, x, ldx, m, w, y, out, k.part);
     }
 
     /// Rows `height` of `width` bytes from src (pitch sp) to dst (pitch dp), on s.
@@ -158,6 +162,9 @@ pub const DsaKernels = struct {
     index: *const index_cuda.Index,
 };
 
+/// The indexer's scores and top-k a launch at most: a longer call takes them in turn through one such scores buffer.
+pub const score_rows = 256;
+
 /// A DSA call's device buffers: the stream's latent rows and index keys by position, positions, work rows for n rows.
 pub const DsaBufs = struct {
     cache: u64, // bf16 [positions][kv_lora + rope] latent rows, rope dims turned (on pages: its layer's part of page 0)
@@ -179,7 +186,8 @@ pub const DsaBufs = struct {
     qi_raw: u64,
     qi: u64,
     wts: u64,
-    scores: u64, // fp32 [n][p0 + n]
+    scores: u64, // fp32 [min(n, score_rows)][p0 + n]
+    score_rows: usize = score_rows, // the rows a scores launch takes (0: the call's n at once)
     picks: u64,
     picked: u64,
     tok: u64,
@@ -193,17 +201,36 @@ pub const DsaBufs = struct {
     parts: cuda.mla.Partials,
 };
 
-/// What every rank of a DSA block runs alike: q_a and its norm, the latent rows, the indexer's keys and lists.
-pub fn dsaShared(k: Kernels, x: DsaKernels, s: cuda.Stream, c: *const Config, w: *const weights.Dsa, positions: u64, b: DsaBufs, h: u64, p0: u64, n: usize) !void {
+/// The rows [first, first + count) of a call whose indexer scores and picks a rank makes: all, or its share at world 2.
+pub const Rows = struct { first: usize, count: usize };
+
+/// The rows `rank` picks: a prompt chunk's ceil(n / 2), rank 0's first; alone or a verify window (n <= verify), all.
+pub fn indexRows(n: usize, rank: ?usize, verify: usize) Rows {
+    const r = rank orelse return .{ .first = 0, .count = n };
+    if (n <= verify) return .{ .first = 0, .count = n };
+    const half = (n + 1) / 2;
+    return if (r == 0) .{ .first = 0, .count = half } else .{ .first = half, .count = n - half };
+}
+
+test "indexRows: a prompt chunk's rows in halves at world 2, rank 0's first; alone or a verify window, all of them" {
+    const eq = std.testing.expectEqual;
+    try eq(Rows{ .first = 0, .count = 1024 }, indexRows(1024, null, 8));
+    try eq(Rows{ .first = 0, .count = 8 }, indexRows(8, 1, 8));
+    try eq(Rows{ .first = 0, .count = 5 }, indexRows(9, 0, 8));
+    try eq(Rows{ .first = 5, .count = 4 }, indexRows(9, 1, 8));
+    try eq(Rows{ .first = 512, .count = 512 }, indexRows(1024, 1, 8));
+}
+
+/// What every rank of a DSA block runs alike: q_a and its norm, the latent rows, the indexer's keys, `own` rows' picks.
+pub fn dsaShared(k: Kernels, x: DsaKernels, s: cuda.Stream, c: *const Config, w: *const weights.Dsa, positions: u64, b: DsaBufs, h: u64, p0: u64, n: usize, own: Rows) !void {
     const m = c.mla;
     const ix = c.index;
     const hidden: usize = c.hidden;
     const ql: usize = m.q_lora;
     const kl: usize = m.kv_lora;
     const row: usize = kl + m.rope;
-    const list = window.topk + window.window;
     const eps: f32 = @floatCast(c.eps);
-    if (p0 + n > positions or ix.dim != key.head_dim) return error.DsaShape;
+    if (p0 + n > positions or ix.dim != key.head_dim or own.first + own.count > n) return error.DsaShape;
     try k.mm(s, h, hidden, n, w.q_a, b.qr, .bf16);
     try k.mm(s, h, hidden, n, w.kv_a, b.kv, .bf16);
     try k.norms.rms(s, b.qr, .bf16, w.q_norm, b.qrn, .bf16, n, ql, eps);
@@ -223,7 +250,6 @@ pub fn dsaShared(k: Kernels, x: DsaKernels, s: cuda.Stream, c: *const Config, w:
         off += run;
     }
     // the indexer: keys at their positions, q turned, fp32 weights, scores over every key so far, top-k, window
-    const keys = p0 + n;
     try k.mm(s, h, hidden, n, w.ix_k, b.ixk_raw, .bf16);
     try x.index.keys(s, b.ixk_raw, w.k_w, w.k_b, b.ixk + p0 * ix.dim * 2, b.pos, b.inv, .{ .rows = n });
     try k.mm(s, b.qrn, ql, n, w.ix_q, b.qi_raw, .bf16);
@@ -231,14 +257,30 @@ pub fn dsaShared(k: Kernels, x: DsaKernels, s: cuda.Stream, c: *const Config, w:
     try x.qk.rowsFrom(s, src, .{ .h = ix.heads, .hk = 0, .dim = ix.dim }, .{ .inv = b.inv, .rot = cuda.mla.rope_width }, b.pos, null, .{ .q = b.qi, .k = 0, .v = 0 }, n);
     try k.mm(s, h, hidden, n, w.ix_w, b.wts, .f32);
     const ix_scale: f32 = @floatCast(1 / @sqrt(@as(f64, @floatFromInt(@as(usize, ix.dim) * ix.heads))));
-    // a prompt chunk's rows 8 a block (the same bits, a key read once for 8 rows); a verify window's as before
-    const sh: cuda.sparse_index.Scores = .{ .rows = n, .n = keys, .h = ix.heads, .hk = 1, .ks = ix.dim, .ld = keys, .scale = ix_scale };
-    if (n > cuda.sparse_index.r8_rows) {
-        try x.si.runScoresR8(s, b.qi, b.ixk, b.wts, b.icnt, b.scores, sh);
-    } else {
-        try x.si.runScores(s, b.qi, b.ixk, b.wts, b.icnt, b.scores, sh);
+    // score_rows rows a turn, each over the keys its rows count (a row's scores and picks do not depend on the others)
+    const step = if (b.score_rows == 0) n else b.score_rows;
+    const end = own.first + own.count;
+    var r0: usize = own.first;
+    while (r0 < end) : (r0 += step) {
+        const nr = @min(step, end - r0);
+        const ln = p0 + r0 + nr;
+        const sh: cuda.sparse_index.Scores = .{ .rows = nr, .n = ln, .h = ix.heads, .hk = 1, .ks = ix.dim, .ld = ln, .scale = ix_scale };
+        const q = b.qi + r0 * ix.heads * ix.dim * 2;
+        const wq = b.wts + r0 * ix.heads * 4;
+        const cnt = b.icnt + r0 * 4;
+        // a prompt chunk's rows 8 a block (the same bits, a key read once for 8 rows); a verify window's as before
+        if (nr > cuda.sparse_index.r8_rows) {
+            try x.si.runScoresR8(s, q, b.ixk, wq, cnt, b.scores, sh);
+        } else {
+            try x.si.runScores(s, q, b.ixk, wq, cnt, b.scores, sh);
+        }
+        try x.topk.run(s, b.scores, cnt, b.picks + r0 * window.topk * 4, b.picked + r0 * 4, .{ .rows = nr, .ld = ln, .k = window.topk });
     }
-    try x.topk.run(s, b.scores, b.icnt, b.picks, b.picked, .{ .rows = n, .ld = keys, .k = window.topk });
+}
+
+/// The n rows' key lists from every row's picks (dsaShared's, gathered at world 2) and the window before each row.
+pub fn dsaLists(x: DsaKernels, s: cuda.Stream, b: DsaBufs, n: usize) !void {
+    const list = window.topk + window.window;
     try x.index.merge(s, b.picks, b.picked, b.pos, b.tok, b.cnt, .{ .rows = n, .k = window.topk, .w = list }, b.pages, b.pool_pages);
 }
 
@@ -259,7 +301,8 @@ pub fn dsaAttention(k: Kernels, x: DsaKernels, s: cuda.Stream, c: *const Config,
     const vd: usize = m.value;
     const heads: usize = m.heads;
     const nch = dsaChunks();
-    try dsaShared(k, x, s, c, w, positions, b, h, p0, n);
+    try dsaShared(k, x, s, c, w, positions, b, h, p0, n, .{ .first = 0, .count = n });
+    try dsaLists(x, s, b, n);
     // q absorbed into the latent, its rope dims turned after it
     try k.mm(s, b.qrn, ql, n, w.q_b, b.q, .bf16);
     try k.mla.absorbQ(s, b.q, qh, w.wk, b.qa, row, n, heads, nope, kl);
@@ -299,12 +342,17 @@ pub fn dsaRankFront(k: Kernels, x: SplitKernels, s: cuda.Stream, c: *const Confi
     try hca_cuda.vhaZPartWith(x.z, s, r.o, w.u + i * rh * hca.vha_rank * 2, sp.zparts + i * n * vd * hca.vha_rank * 4, n, vd, rh);
 }
 
-/// Rank i's DSA from z (the sum; a rank's own part under a planted control) to its o_proj half in fp32.
-pub fn dsaRankBack(k: Kernels, x: SplitKernels, s: cuda.Stream, c: *const Config, w: *const weights.Dsa, b: DsaBufs, r: DsaRankBufs, sp: SplitBufs, z: u64, i: usize, n: usize) !void {
+/// Rank i's DSA from a single z (including controls) or both slots (null) to its o_proj half in fp32.
+pub fn dsaRankBack(k: Kernels, x: SplitKernels, s: cuda.Stream, c: *const Config, w: *const weights.Dsa, b: DsaBufs, r: DsaRankBufs, sp: SplitBufs, z: ?u64, i: usize, n: usize) !void {
     const m = c.mla;
     const vd: usize = m.value;
     const rh: usize = m.heads / 2;
-    try hca_cuda.vhaOutPartWith(x.out, s, r.o, w.v + i * rh * hca.vha_rank * 2, z, r.ov, n, vd, rh);
+    const v = w.v + i * rh * hca.vha_rank * 2;
+    if (z) |single| {
+        try hca_cuda.vhaOutPartWith(x.out, s, r.o, v, single, r.ov, n, vd, rh);
+    } else {
+        try hca_cuda.gatheredWith(x.gathered, s, r.o, v, sp.zparts, r.ov, n, vd, rh, null);
+    }
     try k.mm(s, b.qrn, m.q_lora, n, w.gate_ranks[i], r.g, .bf16);
     try k.hca.outGate(s, r.ov, r.g, r.y, n * rh * vd);
     try k.mm(s, r.y, rh * vd, n, w.wo[i], sp.halves + i * n * @as(usize, c.hidden) * 4, .f32);
@@ -334,13 +382,14 @@ pub fn mhcParams(c: *const Config) mhc_cuda.mhc.Params {
     return .{ .rms_eps = eps, .hc_eps = @floatCast(c.hc.eps), .norm_eps = eps, .iters = c.hc.sinkhorn };
 }
 
-/// A side's mixes for n rows: post fp32 [n][streams], comb fp32 [n][streams][streams].
-pub const MhcBufs = struct { post: u64, comb: u64 };
+/// A side's mixes for n rows: post [n][4], comb [n][4][4] fp32; up to mix_rows rows, pre's mixes a block each (mixes).
+pub const MhcBufs = struct { post: u64, comb: u64, mixes: u64 = 0, mix_rows: usize = 0 };
 
 /// The sublayer's input h (bf16 [n][hidden], normed) from the streams res (bf16 [n][streams][hidden]), and the mixes.
 pub fn mhcPre(k: Kernels, s: cuda.Stream, c: *const Config, hy: weights.Hyper, b: MhcBufs, res: u64, h: u64, n: usize) !void {
     const m = k.mhc orelse return error.NoMhc;
     if (c.hidden != mhc_cuda.mhc.width or c.hc.streams != mhc_cuda.mhc.streams) return error.MhcShape;
+    if (n <= b.mix_rows) return m.preSplit(s, res, hy.fnw, hy.scale, hy.base, hy.norm, b.post, b.comb, h, b.mixes, .{ .rows = n }, mhcParams(c));
     try m.pre(s, res, hy.fnw, hy.scale, hy.base, hy.norm, b.post, b.comb, h, .{ .rows = n }, mhcParams(c));
 }
 
@@ -359,12 +408,8 @@ pub fn mhcPost(k: Kernels, s: cuda.Stream, b: MhcBufs, x: u64, res: u64, res_out
     try m.postSide(s, x, res, b.post, b.comb, res_out, .{ .rows = n });
 }
 
-/// Two virtual ranks' entries in the hca image: VHA's z and out over a rank's heads, a rank's heads turned back.
-pub const SplitKernels = struct { z: cuda.Function, out: cuda.Function, inv: cuda.Function };
-
-pub fn splitKernels(h: *const hca_cuda.Hca) !SplitKernels {
-    return .{ .z = try h.mod.function("tf_ernie55_vha_z_part"), .out = try h.mod.function("tf_ernie55_vha_out_part"), .inv = try h.mod.function("tf_ernie55_inv_rope_heads") };
-}
+pub const SplitKernels = hca_cuda.SplitKernels;
+pub const splitKernels = SplitKernels.load;
 
 /// A rank's HCA work rows for n rows of its heads and groups.
 pub const HcaRankBufs = struct { q: u64, qn: u64, o: u64, ov: u64, oi: u64, zt: u64, z: u64, g: u64, y: u64, parts: cuda.mla.Partials };
@@ -399,15 +444,20 @@ pub fn sumZ(k: Kernels, s: cuda.Stream, sp: SplitBufs, count: usize) !void {
     try cuda.launch.launch(k.lane.reduce[@backingInt(cuda.qmmf.Out.f32)], .{ .grid = .{ .x = @intCast((count + 255) / 256) }, .block = .{ .x = 256 } }, s, &a);
 }
 
-/// Rank i's HCA from z (the sum; a rank's own part under a planted control) to its o_proj half in fp32.
-pub fn hcaRankBack(k: Kernels, x: SplitKernels, s: cuda.Stream, c: *const Config, w: *const weights.Hca, b: HcaBufs, r: HcaRankBufs, sp: SplitBufs, z: u64, i: usize, n: usize) !void {
+/// Rank i's HCA from a single z (including controls) or both slots (null) to its o_proj half in fp32.
+pub fn hcaRankBack(k: Kernels, x: SplitKernels, s: cuda.Stream, c: *const Config, w: *const weights.Hca, b: HcaBufs, r: HcaRankBufs, sp: SplitBufs, z: ?u64, i: usize, n: usize) !void {
     const a = c.hca;
     const hd: usize = a.head_dim;
     const rh: usize = a.heads / 2;
     const rg: usize = a.o_groups / 2;
     const ol: usize = a.o_lora;
-    try hca_cuda.vhaOutPartWith(x.out, s, r.o, w.v + i * rh * hca.vha_rank * 2, z, r.ov, n, hd, rh);
-    try hca_cuda.invRopeHeadsWith(x.inv, s, r.ov, b.freq, b.pos, r.oi, n, rh);
+    const v = w.v + i * rh * hca.vha_rank * 2;
+    if (z) |single| {
+        try hca_cuda.vhaOutPartWith(x.out, s, r.o, v, single, r.ov, n, hd, rh);
+        try hca_cuda.invRopeHeadsWith(x.inv, s, r.ov, b.freq, b.pos, r.oi, n, rh);
+    } else {
+        try hca_cuda.gatheredWith(x.back, s, r.o, v, sp.zparts, r.oi, n, hd, rh, .{ .freq = b.freq, .pos = b.pos });
+    }
     for (0..rg) |gl| {
         try k.mm(s, r.oi + gl * (a.heads / a.o_groups) * hd * 2, rh * hd, n, w.wa[i * rg + gl], r.zt, .bf16);
         try k.copy2d(s, r.zt, ol * 2, r.z + gl * ol * 2, rg * ol * 2, ol * 2, n);
@@ -439,6 +489,9 @@ pub fn denseRank(k: Kernels, s: cuda.Stream, c: *const Config, w: *const weights
 /// The latent MoE's modules: the routers' picks, the experts' plan and MXFP4 kernels, moe_glue's combine, TFQ v6's.
 pub const MoeKernels = struct { moe: *const moe_cuda.Moe, glue: *const cuda.moe_glue.MoeGlue, ex: cuda.experts.Grouped, plan: cuda.grouped.Router, tfq: ?*const cuda.tfq6.Kernels = null };
 
+/// TFQ v6 routed act between gate+up and down on A8 uses batch_a8 with X ahead for bf16, a8_32 or smem for fp32.
+pub const routed_act_fp32 = false;
+
 /// An MoE call's device rows for n rows (n x topk pairs), and host room for the picks.
 pub const MoeBufs = struct {
     logits: u64, // fp32 [n][2 x experts]
@@ -447,7 +500,7 @@ pub const MoeBufs = struct {
     own: u64, // i32 [pairs]: a rank's picks as its experts' ids, the others -1
     wm: u64, // fp32 [2][pairs]: each owner's weights, the other's slots 0
     lat: u64, // bf16 [n][latent]
-    up: u64, // bf16 [pairs][inter]
+    up: u64, // [pairs][inter], bf16 for MXFP4 and for TFQ v6 unless routed_act_fp32
     y: u64, // fp32 [pairs][latent]
     halves: u64, // fp32 [2][n][latent]: the owners' partials
     rsum: u64, // bf16 [n][latent]
@@ -459,9 +512,6 @@ pub const MoeBufs = struct {
     shalves: u64, // fp32 [2][n][hidden]
     ones: u64, // fp32 {1, 1}
     plan: cuda.grouped.Plan,
-    ids_host: []i32,
-    wts_host: []f32,
-    wm_host: []f32,
 };
 
 /// The MoE head every rank runs alike: the routers' fp32 logits, the picks with their weights, fc1.
@@ -476,10 +526,10 @@ pub fn moeShared(k: Kernels, x: MoeKernels, s: cuda.Stream, c: *const Config, w:
 fn routed(x: MoeKernels, s: cuda.Stream, c: *const Config, w: *const weights.Moe, first: usize, count: usize, picks: u64, b: MoeBufs, n: usize) !void {
     const pairs = n * c.moe.topk;
     if (w.tfq6Part(first, count)) |l| {
-        // TFQ v6's SiTU is its softcap mode: the same terms on bf16 g and u; the activations bf16 between, as MXFP4's
+        // TFQ v6's softcap mode applies SiTU to bf16 g and u, then writes the routed act to b.up.
         const t = x.tfq orelse return error.NoTfq6Kernels;
         const m = c.moe;
-        return cuda.tfq6.moe_rt.launchMoe(t, s, l, b.lat, m.latent, picks, m.topk, b.y, m.topk, n, m.topk, .swiglu_softcap, @floatCast(c.situ_beta), @floatCast(c.situ_linear_beta), false, true, .{ .ptr = b.up, .elements = pairs * @as(usize, m.inter), .fp32 = false });
+        return cuda.tfq6.moe_rt.launchMoe(t, s, l, b.lat, m.latent, picks, m.topk, b.y, m.topk, n, m.topk, .swiglu_softcap, @floatCast(c.situ_beta), @floatCast(c.situ_linear_beta), false, true, .{ .ptr = b.up, .elements = pairs * @as(usize, m.inter), .fp32 = routed_act_fp32 });
     }
     const view = w.view(c, first, count);
     const tile = cuda.experts.promptTile(.mxfp4);
@@ -489,10 +539,6 @@ fn routed(x: MoeKernels, s: cuda.Stream, c: *const Config, w: *const weights.Moe
     try x.ex.prompt(s, .down_f32, .{ .x = b.up, .stride = c.moe.inter }, view, b.plan, b.y, items, pairs, tile, -1);
 }
 
-fn borrowed(k: Kernels, ptr: u64, len: usize) cuda.DeviceBuffer {
-    return .{ .d = k.d, .ptr = ptr, .len = len, .borrowed = true };
-}
-
 /// A latent MoE half over h into out: every expert in one plan, the owners' partials added, latent norm, fc2, shared.
 pub fn moeFfn(k: Kernels, x: MoeKernels, s: cuda.Stream, c: *const Config, w: *const weights.Moe, b: MoeBufs, h: u64, out: u64, n: usize) !void {
     const m = c.moe;
@@ -500,15 +546,8 @@ pub fn moeFfn(k: Kernels, x: MoeKernels, s: cuda.Stream, c: *const Config, w: *c
     const own = m.experts / 2;
     try moeShared(k, x, s, c, w, b, h, n);
     try routed(x, s, c, w, 0, m.experts, b.ids, b, n);
-    // cc-defer: the owners' weights masked on the host from the picks read back; a device mask before serving
-    try s.synchronize();
-    try borrowed(k, b.ids, pairs * 4).download(0, std.mem.sliceAsBytes(b.ids_host[0..pairs]));
-    try borrowed(k, b.wts, pairs * 4).download(0, std.mem.sliceAsBytes(b.wts_host[0..pairs]));
-    for (b.ids_host[0..pairs], b.wts_host[0..pairs], 0..) |e, v, p| {
-        b.wm_host[p] = if (e < own) v else 0;
-        b.wm_host[pairs + p] = if (e < own) 0 else v;
-    }
-    try borrowed(k, b.wm, 2 * pairs * 4).upload(0, std.mem.sliceAsBytes(b.wm_host[0 .. 2 * pairs]));
+    // each owner's weights, the other's slots 0, so the two partials sum as the split's do
+    for (0..2) |i| try x.moe.own(s, .{ .ids = b.ids, .wts = b.wts, .wts_out = b.wm + i * pairs * 4, .pairs = pairs, .first = i * own, .count = own });
     for (0..2) |i| try x.glue.combine(s, b.y, .f32, b.wm + i * pairs * 4, b.halves + i * n * m.latent * 4, .f32, n, m.topk, m.latent);
     try moeBack(k, s, c, w, b, n);
     const act = k.act orelse return error.NoSitu;
@@ -522,19 +561,13 @@ pub fn moeFfn(k: Kernels, x: MoeKernels, s: cuda.Stream, c: *const Config, w: *c
 }
 
 /// Rank i's routed experts at world 2: its picks as its experts' ids (the others -1), its slots into its fp32 partial.
-pub fn moeRank(k: Kernels, x: MoeKernels, s: cuda.Stream, c: *const Config, w: *const weights.Moe, b: MoeBufs, i: usize, n: usize) !void {
+pub fn moeRank(_: Kernels, x: MoeKernels, s: cuda.Stream, c: *const Config, w: *const weights.Moe, b: MoeBufs, i: usize, n: usize) !void {
     const m = c.moe;
     const pairs = n * m.topk;
-    const own: i32 = @intCast(m.experts / 2);
-    const first: i32 = @as(i32, @intCast(i)) * own;
-    // cc-defer: a rank's picks remapped on the host from the picks read back; on the device before serving
-    try s.synchronize();
-    try borrowed(k, b.ids, pairs * 4).download(0, std.mem.sliceAsBytes(b.ids_host[0..pairs]));
-    for (b.ids_host[0..pairs]) |*e| e.* = if (e.* >= first and e.* < first + own) e.* - first else -1;
-    try borrowed(k, b.own, pairs * 4).upload(0, std.mem.sliceAsBytes(b.ids_host[0..pairs]));
-    try borrowed(k, b.y, pairs * m.latent * 4).fill8(0, s.handle);
+    const own = m.experts / 2;
+    try x.moe.own(s, .{ .ids = b.ids, .ids_out = b.own, .pairs = pairs, .first = i * own, .count = own });
     try routed(x, s, c, w, i * (m.experts / 2), m.experts / 2, b.own, b, n);
-    try x.glue.combine(s, b.y, .f32, b.wts, b.halves + i * n * m.latent * 4, .f32, n, m.topk, m.latent);
+    try x.moe.combine(s, .{ .y = b.y, .wts = b.wts, .own = b.own, .out = b.halves + i * n * m.latent * 4, .rows = n, .slots = m.topk, .dims = m.latent });
 }
 
 /// The owners' partials added (the all-reduce at world 2), the latent norm and fc2 into the pair's first slot.

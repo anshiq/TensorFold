@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import mimetypes
 import socket
 from pathlib import Path
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, urlsplit
 
 from . import (
     recipes,
@@ -26,7 +27,8 @@ def connect_ctx(engine_url: str, model: str | None, *, share: bool, api_key: str
 
     parts = urlsplit(engine_url)
     port = parts.port or 8080
-    base = f"http://{lan_hostname()}:{port}" if share and parts.hostname in ("127.0.0.1", "localhost") else engine_url.rstrip("/")
+    # shared, a loopback engine (::1 too) is reached from other machines by this one's name, as lan_url says
+    base = f"http://{lan_hostname()}:{port}" if share and parts.hostname in LOOPBACK_NAMES else engine_url.rstrip("/")
     docker_base = f"http://host.docker.internal:{port}" if parts.hostname in LOOPBACK_NAMES else ""
     # an engine started with a key wants it from every client, shared or not
     return recipes.Ctx(base=base, key=api_key or "local", model=model or "the served model",
@@ -42,8 +44,8 @@ def _site(netloc: str, scheme: str) -> tuple[str, int] | None:
     netloc = netloc.strip().lower()
     if not netloc:
         return None
-    parts = urlsplit(f"//{netloc}")
     try:
+        parts = urlsplit(f"//{netloc}")
         port = parts.port
     except ValueError:
         return None
@@ -67,13 +69,37 @@ def frame_policy(csp: str | None) -> str:
     kept = [d.strip() for d in (csp or "").split(";") if d.strip() and not d.strip().lower().startswith("frame-ancestors")]
     return "; ".join([*kept, "frame-ancestors 'none'"])
 
+_BAD_HOST_CHARS = frozenset("/?#@\\")
+
+
 def _host_of(value: str) -> str:
-    """`host` from `host:port`, `[v6]:port` or a URL's netloc, lower-cased."""
+    """`host` from `host:port`, `[v6]:port` or a URL's netloc, lower-cased; empty when malformed."""
 
     value = value.strip().lower()
+    if not value or any(c in _BAD_HOST_CHARS or c.isspace() for c in value):
+        return ""
     if value.startswith("["):
-        return value[: value.find("]") + 1]
-    return value.rsplit(":", 1)[0] if value.count(":") == 1 else value
+        end = value.find("]")
+        if end <= 1:
+            return ""
+        rest = value[end + 1:]
+        if rest and (not rest.startswith(":") or not rest[1:].isdigit()):
+            return ""
+        try:
+            ipaddress.IPv6Address(value[1:end])
+        except ValueError:
+            return ""
+        return value[: end + 1]
+    if value.count(":") == 1:
+        host, port = value.rsplit(":", 1)
+        return host if host and port.isdigit() else ""
+    if value.count(":") > 1:
+        try:
+            ipaddress.IPv6Address(value)
+        except ValueError:
+            return ""
+        return value
+    return value
 
 def relay_refuses(raw: str, path: str) -> str | None:
 
@@ -85,13 +111,14 @@ def relay_refuses(raw: str, path: str) -> str | None:
     segments = [x.lower() for x in decoded.split("/") if x]
     if segments[:1] == ["slide"] or segments[:2] == ["v1", "slide"] or any(x.startswith("slide") for x in segments[:2]):
         return "teach and read what a copy learned through TensorFold Web (Teach screen or /api/living), not the relay"
+    if (segments[:2] in (["v1", "myelin"], ["v1", "hive"])
+            or segments[:1] in (["myelin"], ["hive"])):  # optional plugin routes stay direct-to-engine
+        return "optional plugin routes are not forwarded through this relay; call the engine directly with an admin key"
     if raw and unquote(raw).strip("/") != decoded.strip("/"):
         return "this path is not forwarded to the engine"
     return None
 
 FORWARDED = ("forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip")
-# engine routes that compile, install, remove or switch kernels: an installed kernel runs inside the engine's process
-MYELIN_CHANGES = {"install", "uninstall", "mode", "reset", "step", "check", "profile", "graph/fuse", "graph/inspect"}
 
 def owner_request(client_host: str | None, headers) -> bool:
     """A loopback peer asking for a loopback name through no proxy; a share token alone cannot prove the owner."""
@@ -100,12 +127,6 @@ def owner_request(client_host: str | None, headers) -> bool:
         return False
     return not any(headers.get(h) for h in FORWARDED)
 
-def myelin_change(path: str) -> bool:
-    """Whether a relayed engine path (no /engine prefix) is one of Myelin's kernel-changing routes."""
-
-    p = unquote(path).strip("/").lower()
-    return p.startswith("v1/myelin/") and p.removeprefix("v1/myelin/") in MYELIN_CHANGES
-
 REDEEM_BYTES = 1024                         # the body of the one route open without the token
 
 VIEW, VIEW_COOKIE = "/living-view", "tfs_living_view"
@@ -113,4 +134,4 @@ VIEW, VIEW_COOKIE = "/living-view", "tfs_living_view"
 LOGS_STREAM, LOGS_COOKIE = "/api/engine/logs/stream", "tfs_logs"      # an EventSource sends no header: a cookie
 
 ENGINE_SETTINGS = ("engine_url", "remote", "model", "budget_fraction", "context", "thinking", "extra_args", "share",
-                   "api_key", "cortheon", "myelin")
+                   "api_key", "cortheon")

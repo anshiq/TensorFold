@@ -2,6 +2,7 @@
 const speech = @import("speech.zig");
 const speech_edit = @import("speech_edit.zig");
 const images = @import("images_generations.zig");
+const images_edits = @import("images_edits.zig");
 const videos = @import("videos_generations.zig");
 const embeddings = @import("embeddings.zig");
 const std = @import("std");
@@ -15,12 +16,14 @@ const cancel_ids = @import("cancel_ids.zig");
 const openai = @import("openai.zig");
 const responses = @import("responses.zig");
 const responses_count = @import("responses_count.zig");
+const chat_render = @import("chat_render.zig");
 const anthropic = @import("anthropic.zig");
 const ollama = @import("ollama.zig");
 const tokens = @import("tokens.zig");
 const decisions = @import("decisions.zig");
 const systemone = @import("systemone.zig");
 const status = @import("status_routes.zig");
+const oecp = @import("oecp.zig");
 const witness = @import("witness.zig");
 const memory = @import("memory_routes.zig");
 const slide = @import("slide.zig");
@@ -119,6 +122,13 @@ fn consumeBody(conn: *Conn, a: Allocator) bool {
 /// Python's ``json.dumps(payload)`` sent as a JSON reply.
 pub fn sendValue(conn: *Conn, a: Allocator, code: u16, payload: json.Value) void {
     const body = json.stringify(a, payload, .{}) catch return;
+    if (code == 503) if (payload.get("error")) |err| if (err.get("retry_after")) |retry| {
+        if (retry.int64()) |seconds| if (seconds > 0) {
+            var text: [24]u8 = undefined;
+            const value = std.fmt.bufPrint(&text, "{d}", .{seconds}) catch return;
+            return conn.sendJsonWith(code, body, &.{.{ "Retry-After", value }});
+        };
+    };
     conn.sendJson(code, body);
 }
 
@@ -180,6 +190,8 @@ fn get(srv: *Server, conn: *Conn, a: Allocator) void {
     if (std.mem.eql(u8, route, "/v1/myelin/receipts")) return myelin_routes.receipts(srv, conn, a);
     if (std.mem.eql(u8, route, "/v1/myelin/graph")) return myelin_routes.graph(srv, conn, a);
     if (std.mem.eql(u8, route, "/v1/myelin/export-pckg")) return myelin_routes.exportPckg(srv, conn, a);
+    if (std.mem.eql(u8, route, "/v1/myelin/hive/status")) return myelin_routes.hiveStatus(srv, conn, a);
+    if (std.mem.eql(u8, route, "/v1/myelin/hive/landscape")) return myelin_routes.hiveLandscape(srv, conn, a);
     if (std.mem.eql(u8, route, "/slide")) return slide.view(srv, conn, a);
     if (std.mem.startsWith(u8, route, "/slide/")) return slide.script(srv, conn, a, route["/slide/".len..]);
     if (std.mem.eql(u8, route, "/v1/slide/graph")) {
@@ -194,6 +206,9 @@ fn get(srv: *Server, conn: *Conn, a: Allocator) void {
     if (std.mem.eql(u8, route, recall.path)) return recall.get(srv, conn, a);
     if (std.mem.eql(u8, route, "/v1/benchmark/manifest")) return status.manifestRoute(srv, conn, a) catch {};
     if (std.mem.eql(u8, route, witness.path)) return witness.route(srv, conn, a);
+    if (std.mem.eql(u8, route, "/.well-known/oecp")) return oecp.capabilities(srv, conn, a);
+    if (std.mem.eql(u8, route, "/v1/oecp/capabilities")) return oecp.capabilities(srv, conn, a);
+    if (std.mem.eql(u8, route, "/v1/oecp/stats")) return oecp.stats(srv, conn, a);
     if (route.len == 0 or std.mem.eql(u8, route, "/health")) return status.health(srv, conn, a) catch {};
     if (videos.looksLike(conn.path)) {
         if (videos.path(conn.path)) |node| return videos.get(srv, conn, a, node);
@@ -264,11 +279,13 @@ fn post(srv: *Server, conn: *Conn, a: Allocator) void {
     const is_speech = std.mem.eql(u8, route, "/v1/audio/speech") or is_edit;
     const is_voices = srv.config.voice.manage and std.mem.eql(u8, route, "/v1/voices");
     const is_images = std.mem.eql(u8, route, "/v1/images/generations");
+    const is_image_edit = std.mem.eql(u8, route, "/v1/images/edits");
     const is_videos = @import("video_route.zig").creates(conn.path);
     const is_embedding = std.mem.eql(u8, route, "/v1/embeddings");
     const is_anthropic = anthropic.route(conn.path);
     const is_responses = if (responses.route(route)) |rid| rid.len == 0 else false;
     const is_input_tokens = responses_count.route(route);
+    const is_render = chat_render.route(route);
     const is_decisions = std.mem.endsWith(u8, route, "/decisions");
     const is_systemone = std.mem.endsWith(u8, route, "/systemone");
     const is_slide = std.mem.eql(u8, route, "/v1/slide/learn");
@@ -276,7 +293,9 @@ fn post(srv: *Server, conn: *Conn, a: Allocator) void {
     const local = @import("keyless_local.zig");
     if (is_slide_consolidate and !local.allows(srv, conn)) return local.refuse(conn, a, "consolidate the learned facts", true);
     const is_pin = std.mem.startsWith(u8, route, @import("slide_pin.zig").prefix) and std.mem.endsWith(u8, route, "/pin");
-    const imprint_op: ?api.ImprintOp = if (std.mem.eql(u8, route, "/v1/imprint/resume")) .where else if (std.mem.eql(u8, route, "/v1/imprint/load")) .load else null;
+    const forgetting = std.mem.eql(u8, route, "/v1/imprint/forget");
+    if (forgetting and !local.allows(srv, conn)) return local.refuse(conn, a, "forget a saved conversation", true);
+    const imprint_op: ?api.ImprintOp = if (forgetting) .forget_one else if (std.mem.eql(u8, route, "/v1/imprint/resume")) .where else if (std.mem.eql(u8, route, "/v1/imprint/load")) .load else null;
     const is_chat = std.mem.endsWith(u8, route, "/chat/completions");
     const handover_post = if (srv.config.handover) handover_routes.postRoute(route) else null;
     const is_rerank = @import("score_routes.zig").route(route);
@@ -290,18 +309,18 @@ fn post(srv: *Server, conn: *Conn, a: Allocator) void {
         discardBody(conn, a);
         return videos.reject(conn, a);
     }
-    if (!is_voices and !is_ocr and !is_rerank and !is_embedding and !is_speech and !is_images and !is_videos and !is_slide and !is_slide_consolidate and !is_pin and imprint_op == null and handover_post == null and !is_anthropic and !is_responses and !is_input_tokens and !is_decisions and !is_systemone and !is_chat and !is_ollama_chat and !is_ollama_generate and !is_ollama_embed and !is_ollama_embeddings and !is_ollama_show and !std.mem.endsWith(u8, route, "/completions")) {
+    if (!is_voices and !is_ocr and !is_rerank and !is_embedding and !is_speech and !is_images and !is_image_edit and !is_videos and !is_slide and !is_slide_consolidate and !is_pin and imprint_op == null and handover_post == null and !is_anthropic and !is_responses and !is_input_tokens and !is_render and !is_decisions and !is_systemone and !is_chat and !is_ollama_chat and !is_ollama_generate and !is_ollama_embed and !is_ollama_embeddings and !is_ollama_show and !std.mem.endsWith(u8, route, "/completions")) {
         discardBody(conn, a);
         return unknown(conn, a);
     }
-    const group: api.load_ledger.RouteGroup = if (is_chat or is_ollama_chat or is_ollama_generate) .chat_completions else if (is_responses or is_input_tokens) .responses else if (is_anthropic) .messages else if (is_embedding or is_ollama_embed or is_ollama_embeddings) .embeddings else if (is_speech) .speech else if (std.mem.endsWith(u8, route, "/completions")) .completions else .other;
-    const is_text = is_ocr or is_speech or is_anthropic or is_responses or is_input_tokens or is_decisions or is_systemone or is_chat or is_ollama_chat or is_ollama_generate or std.mem.endsWith(u8, route, "/completions");
+    const group: api.load_ledger.RouteGroup = if (is_chat or is_render or is_ollama_chat or is_ollama_generate) .chat_completions else if (is_responses or is_input_tokens) .responses else if (is_anthropic) .messages else if (is_embedding or is_ollama_embed or is_ollama_embeddings) .embeddings else if (is_speech) .speech else if (std.mem.endsWith(u8, route, "/completions")) .completions else .other;
+    const is_text = is_ocr or is_speech or is_anthropic or is_responses or is_input_tokens or is_render or is_decisions or is_systemone or is_chat or is_ollama_chat or is_ollama_generate or std.mem.endsWith(u8, route, "/completions");
     const kind: request_gate.RouteKind = .{ .text = is_text, .embedding = is_embedding or is_ollama_embed or is_ollama_embeddings, .rerank = is_rerank, .systemone = is_systemone };
     if (is_videos) { // these refuse before admission, an idle wake or reading the body
         if (srv.config.confidential) return videos.refuseConfidential(conn, a);
         if (srv.info.video == null) return videos.refuseNotSupported(conn, a);
     }
-    var entered = request_gate.enter(srv, a, conn.key_digest, group, kind);
+    var entered = request_gate.enterConn(srv, conn, a, conn.key_digest, group, kind);
     defer entered.held.release();
     conn.lease = if (entered.held.lease) |*lease| lease else null; // n choices count each against the caps
     defer conn.lease = null;
@@ -310,6 +329,7 @@ fn post(srv: *Server, conn: *Conn, a: Allocator) void {
     if (std.mem.eql(u8, route, "/v1/audio/speech")) return speech.post(srv, conn, a) catch {};
     if (is_voices) return voice_routes.post(srv, conn, a);
     if (is_images) return images.post(srv, conn, a) catch {};
+    if (is_image_edit) return images_edits.post(srv, conn, a) catch {};
     if (is_videos) return videos.post(srv, conn, a, &entered.held);
     if (is_embedding) return embeddings.post(srv, conn, a);
     if (is_ollama_chat) return ollama.chat(srv, conn, a);
@@ -327,6 +347,7 @@ fn post(srv: *Server, conn: *Conn, a: Allocator) void {
     if (is_systemone) return systemone.post(srv, conn, a);
     if (is_anthropic) return anthropic.post(srv, conn, a);
     if (is_input_tokens) return responses_count.post(srv, conn, a);
+    if (is_render) return chat_render.post(srv, conn, a);
     if (is_responses) return responses.postGated(srv, conn, a, &entered.held);
     if (is_ocr) return @import("ocr/route.zig").post(srv, conn, a, route);
     openai.post(srv, conn, a, is_chat);

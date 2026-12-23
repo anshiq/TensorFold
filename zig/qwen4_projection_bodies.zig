@@ -20,9 +20,11 @@ export fn qwen4CudaProjectionClose(k: *cu.Kernels, stream: *const cuda.Stream) b
     return true;
 }
 export fn qwen4MetalProjectionLoad(out: *mt.Kernels, device: *const metal.Device) bool {
-    const source = mt.source(std.heap.page_allocator, @embedFile("kernels/metal/core/weight_only.h"), (@embedFile("kernels/metal/core/weight_only.metal") ++ @embedFile("kernels/metal/core/weight_only_fast_math.metal") ++ @embedFile("kernels/metal/core/weight_only_fast.metal") ++ @embedFile("kernels/metal/core/weight_only_argmax.metal")), true) catch return false;
+    const policy = mt.readPolicy() catch return false;
+    const base_text = (@embedFile("kernels/metal/core/weight_only.metal") ++ @embedFile("kernels/metal/core/weight_only_fast_math.metal") ++ @embedFile("kernels/metal/core/weight_only_fast.metal") ++ @embedFile("kernels/metal/core/weight_only_argmax.metal"));
+    const source = mt.source(std.heap.page_allocator, @embedFile("kernels/metal/core/weight_only.h"), if (policy.any()) base_text ++ @embedFile("kernels/metal/core/weight_only_gemv.metal") ++ @embedFile("kernels/metal/core/weight_only_sg.metal") ++ @embedFile("kernels/metal/core/weight_only_gemv4.metal") ++ @embedFile("kernels/metal/core/weight_only_sg4.metal") else base_text, true) catch return false;
     defer std.heap.page_allocator.free(source);
-    out.* = mt.Kernels.load(device.*, source, true) catch return false;
+    out.* = mt.Kernels.loadPolicy(device.*, source, true, policy) catch return false;
     return true;
 }
 export fn qwen4MetalProjectionRun(k: *mt.Kernels, encoder: *const metal.ComputeEncoder, p: *const wo.Params, views: *const [5]mt.View) bool {
@@ -444,6 +446,14 @@ export fn qwen4NativeMetalQsaNormSuiteClose(s: *MetalQsaNormSuite) void {
     s.destroy();
 }
 
+const MetalQsaStageSuite = @import("tests/contract/metal_qwen4_qsa_stage.zig").Suite;
+export fn qwen4NativeMetalQsaStageSuiteOpen(device: *const metal.Device, queue: *const metal.Queue, kernels: *std.ArrayList(@import("contract").gates.Kernel)) ?*MetalQsaStageSuite {
+    return MetalQsaStageSuite.create(std.heap.page_allocator, device.*, queue.*, kernels, null) catch null;
+}
+export fn qwen4NativeMetalQsaStageSuiteClose(s: *MetalQsaStageSuite) void {
+    s.destroy();
+}
+
 const CudaQsaScoresSuite = @import("tests/cuda/contract_qwen4_qsa_scores.zig").Suite;
 export fn qwen4NativeCudaQsaScoresSuiteOpen(gpu: *const @import("tests/cuda/check.zig").Gpu, stream: *const cuda.Stream, image: [*]const u8, len: usize, kernels: *std.ArrayList(@import("core").contract.gates.Kernel)) ?*CudaQsaScoresSuite {
     return CudaQsaScoresSuite.createImage(std.heap.page_allocator, gpu.*, stream.*, image[0..len], kernels) catch null;
@@ -510,6 +520,12 @@ export fn qwen4MetalDflash2Probe(device: *const metal.Device, queue: *const meta
     @import("tests/contract/metal_qwen4_dflash2.zig").run(std.heap.page_allocator, device.*, queue.*, "qwen4 dflash2") catch return false;
     return true;
 }
+export fn qwen4MetalTapGatherProbe(device: *const metal.Device, queue: *const metal.Queue) bool {
+    var probe = @import("tests/contract/metal_qwen4_tap_gather.zig").Probe.init(std.heap.page_allocator, device.*, queue.*, false, false) catch return false;
+    defer probe.deinit();
+    const kernel = probe.kernel();
+    return (@import("contract").gates.shapes(std.heap.page_allocator, kernel, 0) catch return false) == .pass;
+}
 const MetalTfq6BlocksSuite = @import("tests/contract/metal_qwen4_blocks.zig").Suite;
 export fn qwen4NativeMetalTfq6BlocksSuiteOpen(device: *const metal.Device, queue: *const metal.Queue, kernels: *std.ArrayList(@import("contract").gates.Kernel)) ?*MetalTfq6BlocksSuite {
     return MetalTfq6BlocksSuite.create(std.heap.page_allocator, device.*, queue.*, kernels, null) catch null;
@@ -523,5 +539,10 @@ export fn qwen4FastMetalProjectionChecks(device: *const metal.Device, queue: *co
 }
 export fn qwen4FastCudaProjectionChecks(gpu: *const @import("tests/cuda/check.zig").Gpu) bool {
     @import("tests/cuda/contract_weight_only_fast.zig").run(gpu.*) catch return false;
+    return true;
+}
+
+export fn qwen4Dflash2RopeProbe(gpu: *const @import("tests/cuda/check.zig").Gpu) bool {
+    @import("tests/cuda/qwen4_dflash2_rope.zig").execute(gpu.*) catch return false;
     return true;
 }

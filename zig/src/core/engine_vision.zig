@@ -20,6 +20,9 @@ pub const PreparedImage = struct {
 /// An image's pixel size.
 pub const Size = struct { width: u32, height: u32 };
 
+/// Default decoded side and pixel ceilings for a vision offer when server flags are unset.
+pub const PictureLimits = struct { side: u64 = 8192, pixels: u64 = 16 << 20 };
+
 /// One tower input of an image, and the tokens the placeholder expands to around its rows.
 pub const Piece = struct { pixels: []f32, gh: u32, gw: u32, tokens: u32, before: []const u32 = &.{}, after: []const u32 = &.{} };
 
@@ -47,6 +50,8 @@ pub const Vision = struct {
     video: ?VideoOffer = null,
     /// The engine's words for a prepare error the server cannot word (a decoder library it lacks); null: the server's.
     explain: ?*const fn (err: anyerror) ?[]const u8 = null,
+    /// Family default decoded side and pixel ceilings when server flags are unset (GLM-OCR: 32 MiP).
+    default_picture_limits: PictureLimits = .{},
 };
 
 /// A video's facts as the server's decoder reads them, and its frames on request.
@@ -81,6 +86,8 @@ pub const VideoOffer = struct {
     /// The tokens around each group's image tokens; the group's time follows as text.
     group_open: u32,
     group_close: u32,
+    /// When set, `group_open`/`group_close` wrap the video with `group_separator` between groups.
+    group_separator: ?u32 = null,
     time_first: ?u32 = null, // Qwen video groups place the timestamp before the rows marked by this token
     /// The groups take the place of the template's own group_open and group_close around the video token.
     groups_replace_markers: bool = false,

@@ -16,19 +16,21 @@ pub const Proj = union(enum) {
     tfq3: cuda.tfq3.DenseWeight,
     /// TFQ5 1.5..5.0 bpw Weyl-Golden-Angle Gaussian Trellis projection (uniform or mixed-rowblk).
     tfq5: cuda.tfq5.DenseWeight,
+    /// FITQ 1.0 packed or plain8 projection on cuda.fitq's dense kit (bf16 in and out); only in a FITQ model's engine.
+    fq: @import("cuda_fitq_weights.zig").Weight,
     /// A small unquantized bf16 matrix [n][k] (the GDN in_proj_a / in_proj_b), cuda_bf16.zig's denseRows.
     bf: Bf16,
 
     pub fn outputs(p: Proj) usize {
         return switch (p) {
-            inline .a4, .an, .x3, .x8, .tfq3, .tfq5, .bf => |q| q.n,
+            inline .a4, .an, .x3, .x8, .tfq3, .tfq5, .fq, .bf => |q| q.n,
             .ql => |w| w.outputs(),
         };
     }
 
     pub fn inputs(p: Proj) usize {
         return switch (p) {
-            inline .a4, .an, .x3, .x8, .tfq3, .tfq5, .bf => |q| q.k,
+            inline .a4, .an, .x3, .x8, .tfq3, .tfq5, .fq, .bf => |q| q.k,
             .ql => |w| w.inputs(),
         };
     }
@@ -63,6 +65,15 @@ pub const Fns = struct {
     gdn_slots_4: cuda.Function,
     gdn_slots_8: cuda.Function,
     gdn_slots_16: cuda.Function,
+    // the same scans reading a pool lane's state table (qwen35.cuh TF_Q35_TWICE)
+    gdn_pre_table: cuda.Function,
+    conv_commit_table: cuda.Function,
+    gdn_chain_table: cuda.Function,
+    gdn_slots_1_table: cuda.Function,
+    gdn_slots_2_table: cuda.Function,
+    gdn_slots_4_table: cuda.Function,
+    gdn_slots_8_table: cuda.Function,
+    gdn_slots_16_table: cuda.Function,
     gdn_post: cuda.Function,
     head_norm: cuda.Function,
     head_norm_shift: cuda.Function,
@@ -84,7 +95,7 @@ pub const Fns = struct {
 };
 
 /// qwen35_keep.cu's kernels (Cache.keep).
-pub const Keeps = struct { apply: cuda.Function, apply_pend: cuda.Function, conv: cuda.Function, compact: cuda.Function };
+pub const Keeps = struct { apply: cuda.Function, apply_pend: cuda.Function, conv: cuda.Function, compact: cuda.Function, apply_table: cuda.Function, apply_pend_table: cuda.Function, conv_table: cuda.Function };
 
 /// qwen35_kv8.cu's kernels: the cache writes, attention reads and keep's moves over e4m3 rows (--kv-cache fp8).
 pub const Kv8 = struct { rope: cuda.Function, attn_partial: cuda.Function, attn_rows: cuda.Function, attn_rows_join: cuda.Function, attn_partial8_whole: cuda.Function, attn_rows8_whole: cuda.Function, compact: cuda.Function };

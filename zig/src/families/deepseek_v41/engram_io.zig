@@ -99,27 +99,10 @@ pub const Table = struct {
     }
 };
 
-/// One extent for a pool thread: file bytes [off, off + buf.len) into `buf` (the batch's own buffer), batch `bi`.
-const Job = struct { bi: u32, fd: linux.fd_t, size: u64, direct: bool, buf: []u8, off: u64 };
-
-/// The reader threads without io_uring; `mu` guards the queue, every batch's `left` / `failed`, and the batch list.
-pub const Pool = struct {
-    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
-    work: std.c.pthread_cond_t = .{},
-    done: std.c.pthread_cond_t = .{},
-    jobs: std.ArrayList(Job) = .empty,
-    head: usize = 0,
-    stop: bool = false,
-    threads: []std.Thread = &.{},
-
-    pub fn lock(p: *Pool) void {
-        _ = std.c.pthread_mutex_lock(&p.mu);
-    }
-
-    pub fn unlock(p: *Pool) void {
-        _ = std.c.pthread_mutex_unlock(&p.mu);
-    }
-};
+const engram_pool = @import("engram_pool.zig");
+const Job = engram_pool.Job;
+pub const Pool = engram_pool.Pool;
+pub const waitPool = engram_pool.waitPool;
 
 /// Linux native AIO (TF_DSV41_ENGRAM_AIO=1): one io_submit a batch, reaped by the waiter; works without io_uring.
 pub const Aio = struct {
@@ -169,6 +152,10 @@ pub fn pollEnv() !bool {
 pub fn aioEnv() !bool {
     return @import("sys").environment.read(bool, "TF_DSV41_ENGRAM_AIO", false);
 }
+/// TF_DSV41_ENGRAM_REAP_BATCH: 0 (default) | 1.
+pub fn reapBatchEnv() !bool {
+    return @import("sys").environment.read(bool, "TF_DSV41_ENGRAM_REAP_BATCH", false);
+}
 
 /// TF_DSV41_ENGRAM_QD: the reader threads without io_uring (default 64; 0: none, reads serial).
 pub fn poolThreads() !u32 {
@@ -197,10 +184,10 @@ pub fn startPool(r: *Rows, n: u32) !void {
         p.unlock();
         _ = std.c.pthread_cond_broadcast(&p.work);
         for (p.threads[0..made]) |t| t.join();
+        r.pool = null;
         r.gpa.free(p.threads);
     }
     r.pool = p;
-    errdefer r.pool = null;
     for (p.threads) |*t| {
         t.* = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, worker, .{r});
         made += 1;
@@ -491,6 +478,7 @@ pub fn aioReap(r: *Rows, at_least: u32) !void {
 
 /// Takes finished reads off the ring (waiting for at least `at_least`).
 pub fn reap(r: *Rows, at_least: u32) !void {
+    r.noteReap(at_least);
     if (r.aio != null) return r.aioReap(at_least);
     const g = &(r.ring orelse return);
     var cqes: [64]linux.io_uring_cqe = undefined;
@@ -523,7 +511,7 @@ pub fn drain(r: *Rows, bi: u32) !void {
         // Include SQEs not accepted by a failed/partial submit in the completion barrier.
         while (g.sq_ready() > 0) _ = try g.submit();
     }
-    while (r.batches.items[bi].left > 0) try r.reap(1);
+    while (r.batches.items[bi].left > 0) try r.reap(@min(r.batches.items[bi].left, r.reapCap()));
 }
 /// Only a completed batch may relinquish its three arrays and pending map entries.
 pub fn discard(r: anytype, bi: u32) void {
@@ -542,16 +530,12 @@ pub fn discard(r: anytype, bi: u32) void {
     b.in_use = false;
 }
 
-/// Blocks until batch `bi`'s reads are done.
-pub fn wait(r: *Rows, bi: u32) !void {
+/// Blocks for a demanded batch's reads.
+pub fn wait(r: *Rows, bi: u32, demand: []const u32) !void {
     if (r.pool) |p| {
-        p.lock();
-        defer p.unlock();
-        while (r.batches.items[bi].left > 0) _ = std.c.pthread_cond_wait(&p.done, &p.mu);
-        if (r.batches.items[bi].failed) return error.EngramReadFailed;
-        return;
+        return waitPool(r, p, bi, demand);
     }
-    while (r.batches.items[bi].left > 0) try r.reap(1);
+    while (r.batches.items[bi].left > 0) try r.reap(@min(r.batches.items[bi].left, r.reapCap()));
     if (r.batches.items[bi].failed) return error.EngramReadFailed;
 }
 

@@ -4,7 +4,7 @@ const mtl = @import("metal");
 const core = @import("core");
 const op = @import("dflash").operators;
 const draft_cfg = @import("dflash").config;
-const ck = @import("../qwen27/checkpoint.zig");
+const ck = @import("dflash").checkpoint;
 const frame_mod = @import("dflash").runtime_frame;
 const context = @import("metal_dflash_context.zig");
 const fwd = @import("forward.zig");
@@ -67,7 +67,7 @@ pub const Stamps = struct {
     }
 };
 fn ticks() u64 {
-    return @import("sys").c.mach_absolute_time();
+    return @import("sys").machAbsoluteTime();
 }
 /// The frame's GPU span: its first command buffer's start to its last one's end.
 fn span(f: *const Frame) [2]f64 {

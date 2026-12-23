@@ -3,11 +3,11 @@ const std = @import("std");
 const ze = @import("ze");
 const ld = @import("xpu_load.zig");
 const host_cache = @import("xpu_host_cache.zig");
-const ctrl_fast = @import("xpu_ctrl_fast.zig");
 const fwd = @import("xpu_forward.zig");
 const dflash2 = @import("xpu_dflash2.zig");
 const arena_mod = @import("xpu_arena.zig");
 pub const maxChunkRows = arena_mod.maxChunkRows;
+const df2_async = @import("xpu_df2_async.zig");
 const Runner = fwd.Runner;
 const linear_n = ld.linear_n;
 const attn_n = ld.attn_n;
@@ -111,7 +111,7 @@ pub const RankActs = struct {
     ggb: *anyopaque = undefined, // [chunk_rows, nv, 2] f32
     ys: *anyopaque = undefined, // [chunk_rows, nv, 128] f32
     gout: *anyopaque = undefined, // [chunk_rows, nv * 128] bf16
-    // QSA Attention scratch (arena-bound except qsa_shard and qsa_fast)
+    // QSA Attention scratch (arena-bound except qsa_shard)
     q: *anyopaque = undefined, // [chunk_rows, nq, 256] bf16
     iq: *anyopaque = undefined, // [chunk_rows, 4, 128] bf16
     qsa_shard: ?*anyopaque,
@@ -119,7 +119,6 @@ pub const RankActs = struct {
     qsa_ids: *anyopaque = undefined, // [chunk_rows, 2052] i32
     qsa_nkr: *anyopaque = undefined, // [chunk_rows] i32
     qsa_spr: *anyopaque = undefined, // [chunk_rows] i32
-    qsa_fast: ?ctrl_fast.QsaScratch, // radix select scratch, only when the fast kernels loaded
     pm: *anyopaque = undefined, // [chunk_rows, nq, 65] f32
     pl: *anyopaque = undefined, // [chunk_rows, nq, 65] f32
     po: *anyopaque = undefined, // [chunk_rows, nq, 65, 256] f32
@@ -154,6 +153,7 @@ pub const RankActs = struct {
     top64_i: ?*anyopaque = null, // [256 * 64] i32
     row_f32: ?*anyopaque = null, // [vocab] f32
     phase_arena: arena_mod.Region = undefined,
+    gdn_chunk: ?@import("xpu_gdn_chunk.zig").Scratch = null,
 };
 
 pub fn allocHostSlice(comptime T: type, d0: *Dev, gpus: []ze.Gpu, count: usize) ![]T {
@@ -165,7 +165,15 @@ pub fn allocHostSlice(comptime T: type, d0: *Dev, gpus: []ze.Gpu, count: usize) 
     return slice;
 }
 
-pub fn allocRankActs(d: *Dev, shp: TpShape, rk: usize, chunk_cap: usize, nb_max: usize, draft_total: usize, has_mtp: bool) !RankActs {
+fn allocZeroPeer(d: *Dev, bytes: usize) !*anyopaque {
+    const sz = @max(bytes, 64);
+    d.allocated += sz;
+    const p = try d.g.deviceAllocUncompressed(sz);
+    try d.zeroBuf(p, bytes);
+    return p;
+}
+
+pub fn allocRankActs(d: *Dev, shp: TpShape, rk: usize, chunk_cap: usize, nb_max: usize, draft_total: usize, has_mtp: bool, peer_mixed: bool) !RankActs {
     const model = shp.model;
     const max_pw = @max(shp.gdn_pw, shp.attn_pw);
     const mtp_fc_rows = streams * chunk_cap;
@@ -180,12 +188,11 @@ pub fn allocRankActs(d: *Dev, shp: TpShape, rk: usize, chunk_cap: usize, nb_max:
         .norm = try d.allocZero(chunk_cap * model.wide() * 2),
         .act = try d.allocZero(chunk_cap * model.low * 2),
         .inj = try d.allocZero(chunk_cap * streams * 2),
-        .mixed = try d.allocZero(chunk_cap * model.hidden * 2),
+        .mixed = if (peer_mixed) try allocZeroPeer(d, chunk_cap * model.hidden * 2) else try d.allocZero(chunk_cap * model.hidden * 2),
         .branch = try d.allocZero(chunk_cap * model.hidden * 4),
         .mtp_branch = try d.allocZero(chunk_cap * model.hidden * 2),
         .proj = try d.allocZero(chunk_cap * max_pw * 2),
         .qsa_shard = try @import("xpu_qsa.zig").allocShard(d, shp, chunk_cap),
-        .qsa_fast = if (d.kf_ctrl != null) try ctrl_fast.allocQsa(d, attn_tile_rows, nb_max) else null,
         .n_act = try d.allocZero(16),
         .moe_down = try d.allocZero(chunk_cap * model.topk * model.hidden * 4),
         .sh_out_second = if (shp.pairedPartials()) try d.allocZero(chunk_cap * model.hidden * 4) else null,
@@ -513,61 +520,32 @@ pub fn snapDrop(r: *Runner, sn: *Snap) void {
 }
 
 /// --drafter: loads the DFlash2 drafter in `dir` onto rank 0 (TP 1, 2 or 4) and allocates `own.df`.
-pub fn loadDrafter(r: *Runner, dir: []const u8, tap_mixed: bool) !void {
+pub fn loadDrafter(r: *Runner, dir: []const u8, tap_mixed: bool, df2_shortlist: bool, df2_tp_topk: bool, async_on: bool) !void {
     if (r.has_mtp) return error.DrafterWithMtp;
     const d0 = &r.devs[0];
     const df = try dflash2.Drafter.load(r.gpa, r.io, r.ngram.pool, d0, dir, r.shp.model.hidden, r.shp.model.layers, vocab, r.chunk_cap, tap_mixed);
     errdefer r.gpa.destroy(df);
+    df.shortlist_enabled = df2_shortlist;
+    df.tp_topk_enabled = df2_tp_topk;
+    df.async_enabled = async_on;
     if (r.tp > 1) try dflash2.tpCheck(vocab, r.tp, df.cfg.block);
     r.gpus[0] = d0.g;
-    df.host_id = try allocHostSlice(i32, d0, r.gpus[0..r.tp], dflash2.max_block);
+    df.host_id = try allocHostSlice(i32, d0, r.gpus[0..r.tp], dflash2.max_async_slots * dflash2.max_block);
     errdefer d0.g.free(@ptrCast(df.host_id.ptr));
-    df.host_p = try allocHostSlice(f32, d0, r.gpus[0..r.tp], dflash2.max_block);
+    df.host_p = try allocHostSlice(f32, d0, r.gpus[0..r.tp], dflash2.max_async_slots * dflash2.max_block);
     errdefer d0.g.free(@ptrCast(df.host_p.ptr));
     try df.initSeq(d0, &r.own.df);
     errdefer df.freeSeq(d0, &r.own.df);
     r.gpus[0] = d0.g;
     if (r.tp > 1) {
         for (1..r.tp) |rk| try r.devs[rk].g.makeResident(df.h, dflash2.max_block * dflash2.hidden * 2);
+        if (df2_tp_topk) try dflash2.shortlist.initTpTopk(r, df);
         for (0..r.tp) |rk| r.gpus[rk] = r.devs[rk].g;
-        try ze.Gpu.sharedEvents(r.gpus[0..r.tp], df.evs[0..r.tp]);
+        for (0..2) |slot_i| try ze.Gpu.sharedEvents(r.gpus[0..r.tp], df.evs[slot_i][0..r.tp]);
         for (0..r.tp) |rk| r.devs[rk].g = r.gpus[rk];
     }
     r.df = df;
 }
 
 /// Up to `want` DFlash2 drafts after `anchor` at the bound stream's position `committed` (TP 1, 2 or 4).
-pub fn dflashPropose(r: *Runner, anchor: u32, committed: usize, want: usize, out: []u32, probs: []f64) !usize {
-    const df = r.df orelse return 0;
-    try fwd.ops.checkIds(&.{anchor});
-    if (r.tp == 1) return df.propose(&r.devs[0], &r.cur.df, r.weights[0].embed, r.weights[0].head, anchor, committed, want, out, probs);
-    const d0 = &r.devs[0];
-    const nd = try df.proposeHidden(d0, &r.cur.df, r.weights[0].embed, anchor, committed, @min(want, @min(out.len, probs.len)));
-    if (nd == 0) return 0;
-    defer {
-        for (1..r.tp) |rk| r.devs[rk].sync() catch {};
-        d0.sync() catch {};
-        for (df.evs[0..r.tp]) |ev| if (ev != null) {
-            ze.check(d0.g.api.zeEventHostReset(ev)) catch {};
-        };
-    }
-    const rows_b = nd * dflash2.hidden * 2;
-    try ze.check(d0.g.api.zeCommandListAppendSignalEvent(d0.list, df.evs[0]));
-    for (1..r.tp) |rk| {
-        const d = &r.devs[rk];
-        const a = &r.acts[rk];
-        try ze.check(d.g.api.zeCommandListAppendWaitOnEvents(d.list, 1, df.evs[0..1].ptr));
-        try d.copy(a.mixed, df.drafts(), rows_b);
-        try fwd.ops.linearBf16(d, r.weights[rk].head, a.mixed, a.shard_logits, nd);
-        try ze.check(d.g.api.zeCommandListAppendSignalEvent(d.list, df.evs[rk]));
-    }
-    try fwd.ops.linearBf16(d0, r.weights[0].head, df.drafts(), r.acts[0].shard_logits, nd);
-    try df.proposeSelector(d0, nd);
-    try ze.check(d0.g.api.zeCommandListAppendWaitOnEvents(d0.list, @intCast(r.tp - 1), df.evs[1..r.tp].ptr));
-    const vp = r.shp.vocab_per;
-    for (0..nd) |row| for (0..r.tp) |src_rk| {
-        const cp = dflash2.shardCopy(row, src_rk, vocab, vp);
-        try d0.copy(ld.off(df.logits, cp.dst), ld.off(r.acts[src_rk].shard_logits, cp.src), cp.len);
-    };
-    return df.proposeFinish(d0, anchor, nd, out, probs);
-}
+pub const dflashPropose = df2_async.propose;

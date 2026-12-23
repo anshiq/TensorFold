@@ -1,6 +1,6 @@
 //! Native Linux CI collects named host tests and compile checks after every build module has registered its steps.
 
-// `test-host-a` and `test-host-b` are disjoint; `test-host` depends on both, so a local `zig build test-host` runs all.
+// `test-host-a` and `test-host-b` partition named checks; `test-host` runs their combined coverage.
 
 // Every other named check lands in exactly one shard; a build-time check rejects a name that is missing or doubled.
 
@@ -47,6 +47,23 @@ const heavy_b = [_][]const u8{
     "test-glm-index-emulate",
     "test-glm-rev25-host",
 };
+
+pub fn sharedReads(b: *std.Build) void {
+    const reads_step = b.step("test-kv-reads-host", "Shared KV layout and bit-exact sparse reads without a GPU");
+    reads_step.dependOn(sharedReadsRun(b, .Debug));
+    // A changed `@exp` or FMA lowering shows only in an optimizing mode, so the same pins run as ReleaseSafe too.
+    const safe_step = b.step("test-kv-reads-safe-host", "The shared KV attention pins under ReleaseSafe, without a GPU");
+    safe_step.dependOn(sharedReadsRun(b, .ReleaseSafe));
+    if (b.top_level_steps.get("test")) |tests| {
+        tests.step.dependOn(reads_step);
+        tests.step.dependOn(safe_step);
+    }
+}
+
+fn sharedReadsRun(b: *std.Build, optimize: std.builtin.OptimizeMode) *Step {
+    const reads = b.createModule(.{ .root_source_file = b.path("zig/src/core/shared_kv.zig"), .target = b.graph.host, .optimize = optimize });
+    return &b.addRunArtifact(b.addTest(.{ .root_module = reads })).step;
+}
 
 pub fn wire(b: *std.Build, target: std.Build.ResolvedTarget) void {
     const host = b.graph.host.result;
@@ -104,7 +121,11 @@ pub fn wire(b: *std.Build, target: std.Build.ResolvedTarget) void {
         if (includedBoundary(b.allocator, &top.step, &included, &visited))
             reject(b, &rejected, b.fmt("test-host reaches excluded {s}: {s}", .{ entry.name, entry.reason }));
     }
-    if (rejected.items.len != 0) all.dependencies = rejected;
+    if (rejected.items.len != 0) {
+        all.dependencies = rejected;
+    } else {
+        @import("host_test_dedup.zig").wire(b);
+    }
 }
 
 fn reject(b: *std.Build, rejected: *std.ArrayList(*Step), message: []const u8) void {

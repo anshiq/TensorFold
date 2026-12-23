@@ -1,5 +1,6 @@
 //! MOSS-Image's transformer on CUDA: a denoiser driven by tf-moss-image, outside the lane engine.
 pub const config = @import("config.zig");
+pub const weights = @import("cuda_weights.zig");
 pub const host = @import("host.zig");
 pub const reference = @import("reference.zig");
 pub const noise = @import("noise.zig");
@@ -20,6 +21,7 @@ pub const ids = @import("cuda_encoder.zig").ids;
 pub const rotary = @import("cuda_encoder.zig").rotary;
 
 test {
+    _ = weights;
     _ = @import("cuda_kernels.zig");
     _ = @import("cuda_model.zig");
     _ = @import("lora.zig");
@@ -33,4 +35,6 @@ test {
     _ = host;
     _ = encoder_config;
     _ = reference;
+    _ = @import("weight_names_test.zig");
+    _ = @import("transformer_test.zig");
 }

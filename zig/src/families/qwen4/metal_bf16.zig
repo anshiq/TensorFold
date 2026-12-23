@@ -2,6 +2,8 @@
 const std = @import("std");
 const wo = @import("core").weight_only;
 const Q8 = @import("metal_q8.zig").Cache;
+const Lbf11 = @import("metal_lbf11.zig").Cache;
+const lm_head_argmax = @import("metal_lm_head_argmax.zig");
 
 pub const source: []const u8 = @embedFile("../../../kernels/metal/qwen4/bf16_proj.metal") ++
     @embedFile("../../../kernels/metal/qwen4/bf16_proj_fused.metal");
@@ -98,6 +100,7 @@ pub fn Kernels(comptime M: type) type {
         pipes: [names.len]M.Pipeline = undefined,
         nax: ?NaxPipes = null,
         q8: ?Q8(M) = null,
+        lbf11: ?Lbf11(M) = null,
         count: usize = 0,
 
         pub fn load(device: M.Device, metal4: bool) !Self {
@@ -121,6 +124,7 @@ pub fn Kernels(comptime M: type) type {
                 if (pipe.simdWidth() != 32 or pipe.maxThreads() < need) return error.WeightOnlyThreads;
             }
             out.nax = NaxPipes.load(device, metal4);
+            if (metal4) out.lbf11 = Lbf11(M).load(std.heap.page_allocator, device);
             return out;
         }
 
@@ -129,6 +133,7 @@ pub fn Kernels(comptime M: type) type {
         }
 
         pub fn deinit(k: *Self) void {
+            if (k.lbf11) |*l| l.deinit();
             if (k.q8) |*q| q.deinit();
             if (k.nax) |*n| n.deinit();
             for (k.pipes[0..k.count]) |pipe| pipe.deinit();
@@ -198,6 +203,7 @@ pub fn Kernels(comptime M: type) type {
                 return;
             };
             if (k.q8) |*q8| if (q8.tryEncodeAct(enc, p, x_buf, x_off, w_buf, y_buf, y_off, ldy, col_off, act_mode, streams, with_barrier)) return;
+            if (k.lbf11) |*lb| if (lb.tryEncodeAct(enc, p, x_buf, x_off, w_buf, y_buf, y_off, ldy, col_off, act_mode, streams, with_barrier)) return;
             const use_ksplit = n <= 640 and kdim >= 1024;
             const row_idx: usize = if (rows == 1) 0 else if (rows <= 4) 1 else if (rows <= 8) 2 else 3;
             const pipe_idx: usize = (if (use_ksplit) @as(usize, 4) else 0) + row_idx;
@@ -240,6 +246,7 @@ pub fn Kernels(comptime M: type) type {
                 return;
             };
             if (k.q8) |*q8| if (q8.tryGuSwiglu(enc, p, x_buf, x_off, wg_buf, wu_buf, act_buf, act_off, with_barrier)) return;
+            if (k.lbf11) |*lb| if (lb.tryGuSwiglu(enc, p, x_buf, x_off, wg_buf, wu_buf, act_buf, act_off, with_barrier)) return;
             const pipe_idx: usize = 20 + @as(usize, if (rows == 1) 0 else if (rows <= 4) 1 else if (rows <= 8) 2 else 3);
             enc.setPipeline(k.pipes[pipe_idx]);
             enc.setBuffer(x_buf, x_off, 0);
@@ -402,6 +409,44 @@ pub fn Kernels(comptime M: type) type {
             enc.setBytes(std.mem.asBytes(&args), 5);
             enc.dispatchGroups(M.Size.of(streams, rows, 1), M.Size.of(256, 1, 1));
             enc.barrier();
+        }
+    };
+}
+
+/// Installs the family encoder in the shared serving adapter after the GPU's ordinary pipelines are loaded.
+pub fn configureArgmax(gpu: anytype) !void {
+    if (comptime @hasField(@TypeOf(gpu.*), "projection") and @hasDecl(@TypeOf(gpu.*), "Metal")) {
+        if (gpu.projection) |*projection| try Argmax(@import("core").weight_only, @TypeOf(gpu.*).Metal).install(&projection.scalar);
+    }
+}
+
+/// Only BF16 weights can bind the bfloat-only head shader; all other formats retain the raw adapter.
+pub fn usePipelinedArgmax(enabled: bool, format: anytype) bool {
+    return enabled and format == .bf16;
+}
+
+pub fn Argmax(comptime W: type, comptime M: type) type {
+    const Raw = @import("core").weight_only_metal_adapter(W, M);
+    return struct {
+        pub fn install(k: *Raw.Kernels) !void {
+            if (!try lm_head_argmax.requested() or k.argmax_override != null) return;
+            if (k.argmax_count != Raw.argmax_names.len) return error.WeightOnlyArgmaxUnavailable;
+            const pipes = try lm_head_argmax.Pipes(M).load(k.device);
+            k.argmax_extra = .{ pipes.part, pipes.join };
+            k.argmax_override = &encodeArgmax;
+        }
+
+        pub fn encodeArgmax(k: *const Raw.Kernels, enc: M.ComputeEncoder, p: W.Params, x: Raw.View, w: Raw.View, parts: Raw.View, out: Raw.View) !void {
+            if (!usePipelinedArgmax(k.argmax_extra != null, p.format)) return k.encodeArgmaxRaw(enc, p, x, w, parts, out);
+            if (enc.deviceId() != k.device.id) return error.WeightOnlyContext;
+            const rx = try x.range(k.device);
+            const rw = try w.range(k.device);
+            const raw_plan = try W.argmaxPlan(p, rx, rw);
+            const plan = try lm_head_argmax.plan(@intCast(p.rows), @intCast(p.n), @intCast(p.k), rx.address, rw.address, @intCast(raw_plan.meta.cols_per_tg));
+            try W.argmaxBuffers(p, rx, rw, try parts.range(k.device), try out.range(k.device), plan.parts_bytes, 4);
+            const pipelines = k.argmax_extra.?;
+            const pipes: lm_head_argmax.Pipes(M) = .{ .part = pipelines[0], .join = pipelines[1] };
+            pipes.encode(enc, plan, x.buffer, x.offset, w.buffer, w.offset, parts.buffer, parts.offset, out.buffer, out.offset);
         }
     };
 }

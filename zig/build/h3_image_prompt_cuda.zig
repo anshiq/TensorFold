@@ -31,7 +31,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
                     .{ .name = "h3_prompt_cuda", .module = prompt },
                     .{ .name = "tokenizer", .module = build_.createModule(.{ .root_source_file = build_.path("zig/src/core/tokenizer/tokenizer.zig"), .target = tgt, .optimize = opt, .link_libc = true }) },
                     .{ .name = "core", .module = core_mod },
-                    .{ .name = "moss_noise", .module = build_.createModule(.{ .root_source_file = build_.path("zig/src/families/moss_image/noise.zig"), .target = tgt, .optimize = opt }) },
+                    .{ .name = "moss_noise", .module = build_.createModule(.{ .root_source_file = build_.path("zig/src/families/moss_image/noise.zig"), .target = tgt, .optimize = opt, .imports = &.{.{ .name = "core", .module = core_mod }} }) },
                 },
             });
             return .{ .prompt = prompt, .tool = tool };
@@ -43,6 +43,8 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     const host_check = makePair.build(b, target, .debug, core, image);
     const check_exe = b.addExecutable(.{ .name = "tf-h3-image-prompt-cuda", .root_module = host_check.tool });
     test_step.dependOn(&check_exe.step);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host_check.prompt })).step);
+    const prompt_test = b.addRunArtifact(b.addTest(.{ .root_module = host_check.prompt }));
+    test_step.dependOn(&prompt_test.step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host_check.tool })).step);
+    if (b.top_level_steps.get("test-h3-image-prompt")) |s| s.step.dependOn(&prompt_test.step);
 }

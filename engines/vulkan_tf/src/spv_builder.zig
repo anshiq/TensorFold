@@ -64,6 +64,7 @@ pub const Builder = struct {
     pub const addExt = @import("spv_builder_core.zig").addExt;
     pub const addInterface = @import("spv_builder_core.zig").addInterface;
     pub const emitInst = @import("spv_builder_core.zig").emitInst;
+    pub const emitInstSplit = @import("spv_builder_core.zig").emitInstSplit;
     pub const emitInstStr = @import("spv_builder_core.zig").emitInstStr;
     pub const decorate = @import("spv_builder_core.zig").decorate;
     pub const memberDecorate = @import("spv_builder_core.zig").memberDecorate;
@@ -200,6 +201,7 @@ pub const Builder = struct {
     pub const workgroupElemPtr = @import("spv_builder_memory.zig").workgroupElemPtr;
     pub const loadWorkgroup = @import("spv_builder_memory.zig").loadWorkgroup;
     pub const storeWorkgroup = @import("spv_builder_memory.zig").storeWorkgroup;
+    pub const atomicAddWorkgroup = @import("spv_builder_memory.zig").atomicAddWorkgroup;
     pub const workgroupBarrier = @import("spv_builder_memory.zig").workgroupBarrier;
     pub const subgroupBarrier = @import("spv_builder_memory.zig").subgroupBarrier;
     // Function-scope local variables emitted at the top of the entry block
@@ -280,6 +282,7 @@ pub const Builder = struct {
     pub const fEq = @import("spv_builder_arithmetic.zig").fEq;
     pub const fNe = @import("spv_builder_arithmetic.zig").fNe;
     pub const fGt = @import("spv_builder_arithmetic.zig").fGt;
+    pub const isNan = @import("spv_builder_arithmetic.zig").isNan;
     pub const fGe = @import("spv_builder_arithmetic.zig").fGe;
     pub const fLt = @import("spv_builder_arithmetic.zig").fLt;
     pub const fLe = @import("spv_builder_arithmetic.zig").fLe;
@@ -328,6 +331,7 @@ pub const Builder = struct {
     // GroupNonUniform subgroup operations
     pub const subgroupFAdd = @import("spv_builder_subgroups.zig").subgroupFAdd;
     pub const subgroupIAdd = @import("spv_builder_subgroups.zig").subgroupIAdd;
+    pub const subgroupExclusiveIAdd = @import("spv_builder_subgroups.zig").subgroupExclusiveIAdd;
     pub const subgroupFMax = @import("spv_builder_subgroups.zig").subgroupFMax;
     pub const subgroupFMin = @import("spv_builder_subgroups.zig").subgroupFMin;
     pub const subgroupUMax = @import("spv_builder_subgroups.zig").subgroupUMax;
@@ -409,6 +413,7 @@ pub fn validateModule(words: []const u32) !void {
                 if (!need_label) return error.UnterminatedBlock;
                 in_func = false;
             } else if (op == Op.label) {
+                if (wc != 2) return error.TruncatedInstruction;
                 if (!need_label) return error.MissingTerminatorBeforeLabel;
                 if (inst[1] == 0 or inst[1] >= bound) return error.IdOutOfBound;
                 need_label = false;
@@ -428,4 +433,86 @@ pub fn validateModule(words: []const u32) !void {
         pos += wc;
     }
     if (in_func or !has_entry or !has_mem_model) return error.IncompleteModule;
+}
+
+test "validateModule rejects malformed OpLabel word counts without OOB panic" {
+    const opWord = struct {
+        fn make(wc: u32, op: u16) u32 {
+            return (wc << 16) | @as(u32, op);
+        }
+    }.make;
+
+    const truncated_label = [_]u32{
+        MAGIC,
+        VERSION_1_5,
+        0,
+        16,
+        0,
+        opWord(3, Op.memory_model),
+        0,
+        1,
+        opWord(4, Op.entry_point),
+        5,
+        1,
+        0,
+        opWord(5, Op.function),
+        2,
+        1,
+        0,
+        3,
+        opWord(1, Op.label),
+        opWord(1, Op.function_end),
+    };
+    try std.testing.expectError(error.TruncatedInstruction, validateModule(&truncated_label));
+
+    const oversized_label = [_]u32{
+        MAGIC,
+        VERSION_1_5,
+        0,
+        16,
+        0,
+        opWord(3, Op.memory_model),
+        0,
+        1,
+        opWord(4, Op.entry_point),
+        5,
+        1,
+        0,
+        opWord(5, Op.function),
+        2,
+        1,
+        0,
+        3,
+        opWord(3, Op.label),
+        4,
+        5,
+        opWord(1, Op.ret),
+        opWord(1, Op.function_end),
+    };
+    try std.testing.expectError(error.TruncatedInstruction, validateModule(&oversized_label));
+
+    const valid_module = [_]u32{
+        MAGIC,
+        VERSION_1_5,
+        0,
+        16,
+        0,
+        opWord(3, Op.memory_model),
+        0,
+        1,
+        opWord(4, Op.entry_point),
+        5,
+        1,
+        0,
+        opWord(5, Op.function),
+        2,
+        1,
+        0,
+        3,
+        opWord(2, Op.label),
+        4,
+        opWord(1, Op.ret),
+        opWord(1, Op.function_end),
+    };
+    try validateModule(&valid_module);
 }

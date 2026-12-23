@@ -2,15 +2,18 @@
 pub const replay_glue = @import("owner").flashnext_replay.glue_source;
 const owner = @import("owner");
 pub const checkpoint = owner.checkpoint_host;
+pub const bf16_round = owner.bf16_round;
 pub const Checkpoint = checkpoint.Checkpoint;
 pub const safetensors = owner.safetensors;
 pub const quant = owner.quant;
 pub const exl3_format = owner.exl3_format;
 pub const exl3_load = owner.exl3_load;
 pub const exl3_ngram = owner.exl3_ngram;
+pub const json_typed = owner.json_typed;
 pub const exl3_projection = owner.exl3_projection;
 pub const weight_only = owner.weight_only;
 pub const weight_only_metal_adapter = owner.weight_only_metal_adapter;
+pub const weight_only_wide = owner.weight_only_wide;
 pub const hc_activation = owner.hc_activation;
 pub const hc_activation_metal_adapter = owner.hc_activation_metal_adapter;
 pub const hc_pointwise = owner.hc_pointwise;
@@ -27,3 +30,4 @@ pub const tfq6_moe_layout = owner.tfq6_moe_layout;
 
 pub const exlr8 = owner.exlr8;
 pub const bf16_topk = owner.bf16_topk;
+pub const draft_metadata = owner.draft_metadata;

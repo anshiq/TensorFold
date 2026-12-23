@@ -21,6 +21,9 @@ pub const Methods = struct {
         const root = parsed.value.object;
         const tc = if (root.get("text_config")) |v| (if (v == .object) v.object else return error.InvalidConfig) else root;
 
+        // Route Mistral 5 / NemoChonk params.json and config.json payloads to the dedicated parser.
+        if (@import("config_mistral5.zig").matches(tc)) return @import("config_mistral5.zig").parse(tc);
+
         const num_layers = try getUsize(tc, "num_hidden_layers");
         if (num_layers == 0) return error.InvalidConfig;
         if (num_layers > max_layers) return error.TooManyLayers;
@@ -134,6 +137,8 @@ pub const Methods = struct {
             if (tc.get("rope_theta")) |t| rope_theta = asF64(t);
             if (tc.get("partial_rotary_factor")) |p| partial_rotary = asF64(p);
         }
+        // past 0..1 falls back to full rotation, as rope_dims does; model_init casts gdim * this / 2 to a pair count
+        if (!(global_partial_rotary >= 0 and global_partial_rotary <= 1)) global_partial_rotary = 1.0;
         if (tc.get("rope_scaling")) |rs| {
             if (rs == .object) {
                 parseRopeScaling(rs.object, &rope_type, &rope_factor, &rope_low_freq_factor, &rope_high_freq_factor, &rope_orig_max_pos, &rope_beta_fast, &rope_beta_slow, &rope_mscale_cfg, &rope_mscale_all_dim);
@@ -337,7 +342,7 @@ pub const Methods = struct {
             .rms_eps = rms_eps,
             .rope_dims = if (is_mla) qk_rope_head_dim else blk: {
                 const rd = @as(f64, @floatFromInt(head_dim)) * partial_rotary;
-                break :blk if (rd >= 0.0 and rd < 1.8446744073709552e19) @intFromFloat(@round(rd)) else head_dim;
+                break :blk if (rd >= 0.0 and rd <= @as(f64, @floatFromInt(head_dim))) @intFromFloat(@round(rd)) else head_dim;
             },
             .rope_theta = rope_theta,
             .use_rope = !is_nemotron,
@@ -412,6 +417,8 @@ pub const Methods = struct {
                 cfg.layer_is_sliding[li] = true;
             }
         }
+        // Attention narrows a sliding layer's window to u32 (model_layer_attn, model_ergo_forward): refuse wider.
+        if (sw_val > std.math.maxInt(u32) and std.mem.indexOfScalar(bool, cfg.layer_is_sliding[0..num_layers], true) != null) return error.InvalidConfig;
 
         if (moe_style == .swiglu_softmax) {
             const first_k_dense = getUsizeOr(tc, "first_k_dense_replace", getUsizeOr(tc, "num_dense_layers", 0));
@@ -562,7 +569,7 @@ pub const Methods = struct {
             if (cfg.eos_count == 0) addEos(&cfg, 2);
         } else if (is_gemma) {
             if (cfg.eos_count == 0) addEos(&cfg, 1);
-            if (cfg.vocab_size > 106) addEos(&cfg, 106); // Gemma <end_of_turn>
+            if (cfg.vocab_size > 107 or !is_gemma2 and cfg.vocab_size > 106) addEos(&cfg, if (is_gemma2) 107 else 106);
         } else if (is_deepseek_v2 or is_deepseek_v3) {
             if (cfg.eos_count == 0) addEos(&cfg, 1);
         } else if (is_glm) {

@@ -41,13 +41,13 @@ pub fn health(srv: *Server, conn: *Conn, a: Allocator) !void {
             if (!status.healthy) {
                 code = 503;
                 bare = "{\"status\": \"unavailable\"}";
-                if (status.failure) |why| {
+                if (!keyed) if (status.failure) |why| {
                     const o = try json.newObject(a);
                     try o.put(a, "status", .{ .string = "unavailable" });
                     try o.put(a, "error", .{ .string = why });
                     body = .{ .object = o };
                     bare = null;
-                }
+                };
             } else if (keyed) bare = "{\"status\": \"ok\"}" else {
                 body = try openHealth(srv, a, false);
                 code = if (std.mem.eql(u8, body.?.strField("status") orelse "", "ok")) 200 else 503;
@@ -106,8 +106,10 @@ pub fn openHealth(srv: *Server, a: Allocator, reset_peak: bool) !Value {
     }
     try o.put(a, "memory", .{ .object = memory });
     try o.put(a, "live", try live.snapshot(a, status));
+    if (try @import("serve_capacity.zig").object(a, info_early, srv.config.queue_depth)) |c| try o.put(a, "capacity", c);
     // --allow-switch: the compact switch object is additive to this detailed body; keyed health stays {"status": "ok"}
     if (srv.switch_state) |sw| try o.put(a, "switch", try @import("model_switch.zig").object(a, sw));
+    if (srv.tier_residency_status) |tr| try @import("tier_residency_health.zig").attach(a, o, tr);
     const ident = srv.config.identity;
     for ([_][2][]const u8{
         .{ "version", ident.version },
@@ -199,6 +201,8 @@ test "the scrape reads an engine live only when it is healthy and the ledger sna
 fn ledgerCounts(status: *api.Status, snap: api.load_ledger.Snapshot) void {
     const r = snap.requests orelse return;
     status.running = r.running;
+    status.prefilling = r.prefilling;
+    status.decoding = r.decoding;
     status.waiting = r.waiting;
     status.preemptions = r.requeued + r.yields;
 }
@@ -206,8 +210,8 @@ fn ledgerCounts(status: *api.Status, snap: api.load_ledger.Snapshot) void {
 /// The fallback body's counts, never a zero: none when the ledger is parked or the parked stub (`stub`) answered.
 fn parkedView(snap: api.load_ledger.Snapshot, status: api.Status, stub: bool) @import("metrics.zig").Metrics.Parked {
     const hide = snap.parked or stub;
-    const r = snap.requests orelse return .{ .parked = hide, .running = status.running, .waiting = status.waiting, .generation = status.generation_tokens };
-    return .{ .parked = hide, .running = r.running, .waiting = r.waiting, .generation = status.generation_tokens };
+    const r = snap.requests orelse return .{ .parked = hide, .running = status.running, .prefilling = status.prefilling, .decoding = status.decoding, .waiting = status.waiting, .generation = status.generation_tokens };
+    return .{ .parked = hide, .running = r.running, .prefilling = r.prefilling, .decoding = r.decoding, .waiting = r.waiting, .generation = status.generation_tokens };
 }
 
 test "the fallback body hides engine counts the parked stub answered, also while the ledger is not yet parked" {
@@ -220,6 +224,7 @@ pub fn dashboard(srv: *Server, conn: *Conn, a: Allocator) void {
     if (!srv.config.dashboard) return routes.unknown(conn, a);
     conn.startResponse(200, null) catch return;
     conn.addHeader("Content-Type", "text/html; charset=utf-8") catch return;
+    @import("page_headers.zig").add(conn, "frame-ancestors 'none'") catch return;
     var len: [24]u8 = undefined;
     conn.addHeader("Content-Length", std.fmt.bufPrint(&len, "{d}", .{dashboard_page.len}) catch return) catch return;
     conn.finish(dashboard_page) catch {};
@@ -463,12 +468,12 @@ test "model discovery keeps an unquoted reasoning effort that the actual rendere
     }
 }
 
-test "model discovery exposes engine capability booleans for every served name" {
+test "model discovery exposes flags and omits a disabled anchor for every served name" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const info: api.Info = .{ .structures = true, .greedy_only = true, .logprobs = false, .penalties = false };
-    for ([_][]const u8{ "primary", "alias" }) |id| {
+    for ([_]bool{ false, true }) |anchor| for ([_][]const u8{ "primary", "alias" }) |id| {
+        const info: api.Info = .{ .structures = true, .greedy_only = true, .logprobs = false, .penalties = false, .prefill_anchor = anchor };
         const entry = try modelValue(a, id, info, 0, null, .{});
         const flags = entry.get("capabilities") orelse return error.TestExpectedCapabilities;
         try std.testing.expect(flags.get("structures").?.bool);
@@ -477,9 +482,11 @@ test "model discovery exposes engine capability booleans for every served name" 
         try std.testing.expect(!flags.get("penalties").?.bool);
         try std.testing.expect(!flags.get("vision").?.bool);
         inline for (@typeInfo(api.Info).@"struct".field_names) |name| if (@FieldType(api.Info, name) == bool) {
-            try std.testing.expectEqual(@field(info, name), flags.get(name).?.bool);
+            if (comptime std.mem.eql(u8, name, "prefill_anchor")) {
+                if (anchor) try std.testing.expect(flags.get(name).?.bool) else try std.testing.expect(flags.get(name) == null);
+            } else try std.testing.expectEqual(@field(info, name), flags.get(name).?.bool);
         };
-    }
+    };
 }
 
 test "model discovery capability and logprob admission use one loaded flag" {
@@ -507,19 +514,53 @@ test "model discovery publishes the thinking facts last in its one capabilities 
     defer arena.deinit();
     const a = arena.allocator();
     const entry_keys = [_][]const u8{ "id", "object", "created", "owned_by", "capabilities", "context_length", "max_model_len", "input_types" };
-    for ([_][2]bool{ .{ false, false }, .{ true, false }, .{ false, true }, .{ true, true } }) |facts| {
-        const info: api.Info = .{ .context_window = 8, .thinking_switch = facts[0], .thinking_applicable = facts[1] };
+    for ([_]bool{ false, true }) |anchor| for ([_][2]bool{ .{ false, false }, .{ true, false }, .{ false, true }, .{ true, true } }) |facts| {
+        const info: api.Info = .{ .context_window = 8, .thinking_switch = facts[0], .thinking_applicable = facts[1], .prefill_anchor = anchor };
         const entry = try modelValue(a, "model", info, 0, null, .{});
         try std.testing.expectEqual(entry_keys.len, entry.object.count());
         for (entry_keys, entry.object.keys()) |want, got| try std.testing.expectEqualStrings(want, got);
         const flags = entry.get("capabilities").?.object;
         const names = @typeInfo(api.Info.Capability).@"enum".field_names;
-        try std.testing.expectEqual(names.len, flags.count());
-        for (names, flags.keys()) |want, got| try std.testing.expectEqualStrings(want, got);
-        try std.testing.expectEqualStrings("rerank", flags.keys()[names.len - 3]);
-        try std.testing.expectEqualStrings("thinking_switch", flags.keys()[names.len - 2]);
-        try std.testing.expectEqualStrings("thinking_applicable", flags.keys()[names.len - 1]);
+        try std.testing.expectEqual(names.len - @intFromBool(!anchor), flags.count());
+        var at: usize = 0;
+        for (names) |want| {
+            if (!anchor and std.mem.eql(u8, want, "prefill_anchor")) continue;
+            try std.testing.expectEqualStrings(want, flags.keys()[at]);
+            at += 1;
+        }
+        try std.testing.expectEqualStrings("rerank", flags.keys()[flags.count() - 3]);
+        try std.testing.expectEqualStrings("thinking_switch", flags.keys()[flags.count() - 2]);
+        try std.testing.expectEqualStrings("thinking_applicable", flags.keys()[flags.count() - 1]);
         try std.testing.expectEqual(info.capability(.thinking_switch), flags.get("thinking_switch").?.bool);
         try std.testing.expectEqual(info.capability(.thinking_applicable), flags.get("thinking_applicable").?.bool);
+    };
+}
+
+test "security: keyed unavailable health suppresses status.failure while unkeyed preserves it" {
+    const auth = @import("auth.zig");
+    const ht = @import("health_test.zig");
+    const listener = @import("listener.zig");
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var problem: []const u8 = "";
+    var keys = try auth.Store.init(std.testing.allocator, &.{ht.key}, "", null, false, &problem);
+    defer keys.deinit();
+    for ([_]bool{ true, false }) |keyed| {
+        var engine: ht.Idle = .{ .healthy = false, .failure = "internal backend fault" };
+        var text: ht.Bytes = .{};
+        const srv = try Server.init(std.testing.allocator, std.testing.io, engine.engine(), text.text(), .{ .served_name = "m", .model_ids = &.{"m"} }, if (keyed) &keys else null);
+        defer srv.deinit();
+        const lis = try listener.Listener.open(.{ .ip4 = .loopback(0) });
+        defer lis.close();
+        var stop: std.atomic.Value(bool) = .init(false);
+        const accept = try std.Thread.spawn(.{}, Server.serve, .{ srv, lis, &stop });
+        defer ht.quiesce(srv, &stop, accept);
+        for ([_][]const u8{ ht.health_open, ht.health_keyed }) |req| {
+            const reply = try ht.exchange(a, lis.port(), req);
+            try std.testing.expect(std.mem.startsWith(u8, reply, "HTTP/1.1 503 "));
+            const body = try ht.bodyOf(reply);
+            if (keyed) try std.testing.expectEqualStrings("{\"status\": \"unavailable\"}", body) else try std.testing.expect(std.mem.indexOf(u8, body, "internal backend fault") != null);
+        }
     }
 }

@@ -1,5 +1,4 @@
 //! The engines a native server opens on HIP: the GPU, its policy, the tensor-parallel group, round loop and lane host.
-
 const std = @import("std");
 const hip = @import("hip");
 const api = @import("engine_api");
@@ -28,11 +27,12 @@ pub const std_options: std.Options = .{ .signal_stack_size = null };
 /// The serve flags past the common ones this backend takes (server/cli.zig lists and parses them).
 pub const serves: []const []const u8 = &.{ "--tp", "--policy", "--mtp-drafts", "--mtp-confidence", "--checkpoint-slots", "--fsr-route-trace", "--backend=rocm" };
 pub const families: []const api.Family = fam.list(registry);
+pub const fit = @import("fit_hip.zig"); // `tensorfold fit` and `serve --auto-fit`: the capability gate and pools
 
-/// The GPU family gate entries name ("rdna2" for gfx103x, "rdna3" for gfx11 / gfx12); null without a usable GPU.
+/// Native gate labels preserve RDNA identities and name CDNA3 separately; null without a usable GPU.
 pub fn chip(a: Allocator) ?[]const u8 {
     const caps = hip.Device.capsOf(0) orelse return null;
-    return a.dupe(u8, if (caps.generation == .rdna2) "rdna2" else "rdna3") catch null;
+    return a.dupe(u8, @import("hip_chip.zig").name(caps.generation)) catch null;
 }
 
 /// A flag or a resource the engine cannot take: `problem` says why.
@@ -55,7 +55,7 @@ fn matrixRefused(comptime F: type, policy: hip.Policy, caps: hip.Caps) ?[]const 
         .wmma11 => null,
         // a family whose products are all BF16 dense ones has gfx12 tiles; the MLX affine tiles have none yet
         .wmma12 => if (@hasDecl(F, "matrix_wmma12") and F.matrix_wmma12) null else "the gfx12 matrix-core tiles (RDNA4's WMMA layout) are not implemented yet for this family",
-        .none => "this GPU has no matrix cores",
+        .none => if (caps.generation == .cdna3) "CDNA3 matrix kernels are not implemented" else "this GPU has no matrix cores",
     };
 }
 
@@ -95,6 +95,7 @@ const kv8_refusal = "--kv-cache fp8 keeps fp8 caches on CUDA; the HIP engines ke
 /// The cache flags this backend cannot honour, refused on every rank before a family loads.
 fn cacheRefused(o: api.Open) ?[]const u8 {
     if (o.loops != null) return "--loops sets Dory's recurrent passes, served on CUDA: the HIP engines run no looped model";
+    if (o.hcCascadeRefusal()) |why| return why;
     return if (o.kv8) kv8_refusal else null;
 }
 
@@ -125,6 +126,7 @@ fn ready(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.Open
     policy.mtp.confidence = fam.confidenceFloor(F, o, rdna3_5Alone(caps, o.tp), policy.mtp.confidence);
     if (o.keep) |n| policy.slots = @intCast(@min(n, 1 << 16));
     if (matrixRefused(F, policy, caps)) |why| return refuse(a, problem, "matrix=on: {s}; matrix=auto runs the dot2 tiles", .{why});
+    if (fam.kvRefused(F, policy, o.tp)) |why| return refuse(a, problem, "{s}", .{why});
     const group: ?hip.collective.Group = if (o.tp > 1) try join(a, gpa, io, o, caps, &policy, problem) else null;
     errdefer if (group) |g| g.close(gpa);
     const policy_line = try std.fmt.allocPrint(gpa, "{f}", .{policy});
@@ -336,7 +338,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
         .reasoning = reasoning(F),
         .vision = offer.vision,
         .ocr = offer.ocr,
-        .prompt_cache = offer.cache != null,
+        .prompt_cache = fam.keepsPrompts(offer),
         .prompt_cache_capacity = offer.cache_capacity,
         .warm_turns = offer.warm_turns,
         .thinking_budget = offer.thinking_budget orelse true,
@@ -387,9 +389,9 @@ test "a HIP family declares replies without reasoning with `pub const reasoning 
     }));
 }
 
-test "text-only Nemotron has no offer; Flash Next, GLM-OCR, Qwen3, Qwen3.5, dots.mocr and Parse offer through Loaded" {
+test "Nemotron, Flash Next, GLM-OCR, Qwen3, Qwen3.5, dots.mocr and Parse offer through Loaded" {
     const NemotronLoaded = @typeInfo(@typeInfo(@TypeOf(nemotron.native.open)).@"fn".return_type.?).error_union.payload;
-    try std.testing.expect(!@hasField(NemotronLoaded, "offer"));
+    try std.testing.expect(@FieldType(NemotronLoaded, "offer") == serve.Offer);
     try std.testing.expect(@FieldType(flashnext.native.Loaded, "offer") == serve.Offer);
     try std.testing.expect(@FieldType(glm_ocr.native.Loaded, "offer") == serve.Offer);
     inline for (.{ "vision", "cache", "cache_capacity" }) |old| try std.testing.expect(!@hasField(glm_ocr.native.Loaded, old));
@@ -401,10 +403,6 @@ test "text-only Nemotron has no offer; Flash Next, GLM-OCR, Qwen3, Qwen3.5, dots
     try std.testing.expect(!@hasDecl(dots.native, "attach") and !@hasDecl(dots.native, "openVision"));
     try std.testing.expect(@FieldType(parse.Loaded, "offer") == serve.Offer and !@hasField(parse.Loaded, "vision") and !@hasField(parse.Loaded, "cache"));
     try std.testing.expect(@hasDecl(parse, "refusal") and !@hasDecl(parse, "flagRefused"));
-}
-
-test {
-    _ = fam;
 }
 
 test "every registered family is listed for capabilities" {
@@ -560,17 +558,20 @@ test "matrix=on runs only where the matrix-core tiles exist; auto runs everywher
     // the families on MLX affine tiles keep the gfx12 refusal; qwen3's BF16 dense products have the WMMA tile
     inline for (.{ qwen35.native, qwen35.native_moe, flashnext.native, nemotron.native }) |F| try std.testing.expect(matrixRefused(F, on, hip.Caps.of("gfx1201").?) != null);
     try std.testing.expect(matrixRefused(qwen3.native, on, hip.Caps.of("gfx1201").?) == null);
+    try std.testing.expect(std.mem.indexOf(u8, matrixRefused(qwen35.native, on, hip.Caps.of("gfx942").?).?, "not implemented") != null);
     try std.testing.expect(matrixRefused(qwen3.native, on, hip.Caps.of("gfx1030").?) != null);
     inline for (.{ qwen35.native, qwen3.native }) |F| try std.testing.expect(matrixRefused(F, on, hip.Caps.of("gfx1100").?) == null);
     try std.testing.expect(matrixRefused(qwen35.native, on, hip.Caps.of("gfx1030").?) != null);
     const auto: hip.Policy = .{};
-    for ([_][]const u8{ "gfx1030", "gfx1100", "gfx1151", "gfx1200", "gfx1201" }) |name| try std.testing.expect(matrixRefused(qwen35.native, auto, hip.Caps.of(name).?) == null);
+    for ([_][]const u8{ "gfx1030", "gfx1100", "gfx1151", "gfx1200", "gfx1201", "gfx942" }) |name| try std.testing.expect(matrixRefused(qwen35.native, auto, hip.Caps.of(name).?) == null);
 }
 test {
     _ = @import("draft_sources_hip_test.zig");
     _ = @import("mtp_drafts_hip_test.zig");
     _ = @import("hip_confidence_test.zig");
     _ = hip_drafter;
+    _ = fam;
+    _ = fit;
 }
 test "slide admission: hip refuses before checkpoint or device access" {
     try @import("slide_open_test.zig").check(open, "HIP", &.{ "qwen3_5", "qwen3_5_moe", "qwen4_exp", "nemotron_h" });

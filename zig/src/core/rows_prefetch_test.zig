@@ -202,14 +202,9 @@ test "prefetch: an unfinished asynchronous seed has no state or reader after reo
         defer gate.release.store(true, .release);
         x.r.file_io = gate.io();
         _ = try request(a, &x.s, &x.f, turn1, 1400);
-        // `step` streams on its caller, so the stage runs beside the held writer; the drain abandons it mid-stream.
-        const stager = try std.Thread.spawn(.{}, struct {
-            fn run(r: *rows.Rows) void {
-                _ = rows.write.step(r);
-            }
-        }.run, .{x.r});
-        defer stager.join();
-        defer gate.release.store(true, .release); // frees the worker before the join above unwinds
+        // One zero-budget slice hands file 0 to the held writer; drain then abandons the unfinished seed at deadline.
+        try t.expect(rows.write.stepBudget(x.r, 0));
+        try t.expect(x.r.sliced.active != null);
         try fixture.Gate.wait(&gate.entered);
         try t.expectEqual(@as(usize, 1), x.r.worker.?.pending());
         const left = rows.write.drain(x.r, rows.write.nowNs() + 20 * std.time.ns_per_ms);
@@ -289,7 +284,7 @@ test "prefetch: streamed restores retain checked shared blocks only in the admit
     defer plan.deinit(gpa);
     var expected: u64 = 0;
     for (plan.pieces) |piece| {
-        if (cache.get(x.r.gpa, piece.name, piece.kind) != null) continue;
+        if (cache.has(x.r.gpa, piece.name, piece.kind)) continue;
         var name_buf: [1200]u8 = undefined;
         const path = try rows.file.path(&name_buf, x.r.dir, &rows.chain.hex(piece.name), prefetch.ext(piece.kind), false);
         var opened = try rows.file.open(path, piece.kind, piece.name);

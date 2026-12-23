@@ -69,7 +69,7 @@ pub const Model = struct {
     pub fn load(a: std.mem.Allocator, io: std.Io, target: *Target, dir: []const u8, mode: Mode, target_dir: ?[]const u8) !*Model {
         const path = try std.fs.path.join(a, &.{ dir, "config.json" });
         defer a.free(path);
-        const text = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20));
+        const text = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20));
         defer a.free(text);
         const s = try config.parse(a, text);
         try config.bind(s, target.config.hidden, target.config.vocab, target.config.layers);
@@ -269,7 +269,7 @@ pub const Model = struct {
             };
         }
         const c: dt.Candidates = .{ .words = std.mem.sliceAsBytes(&words), .projected = std.mem.asBytes(&logits), .topk = 16, .rank = 0, .predecessor = &.{}, .successor = &.{}, .sampling = sampling, .position = position, .table = true, .layout = .{ .words = 32, .ids = 0, .logits = 16 } };
-        const n = dt.grow(64, c, pending, 15, want, tokens[0..want], parents[0..want], scores[0..want]);
+        const n = try dt.grow(64, c, pending, 15, want, tokens[0..want], parents[0..want], scores[0..want]);
         dt.pathScores(parents[0..n], scores[0..n]); // Tree.scores are paths: lanes' `local` subtracts the parent's
         const out_tokens = try m.allocator.dupe(u32, tokens[0..n]);
         errdefer m.allocator.free(out_tokens);

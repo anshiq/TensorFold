@@ -71,6 +71,10 @@ fn fitAdmission(a: std.mem.Allocator, c: *const fl.config.Config, left: u64, o: 
 }
 
 pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !?api.Opened {
+    if (o.moe_top_k != null) {
+        problem.* = "--moe-top-k: the MiniMax-M3 Metal path cannot serve a routed width yet (CUDA only)";
+        return null;
+    }
     if (try o.slideRefusal(a, "Macs")) |why| {
         problem.* = why;
         return null;
@@ -113,7 +117,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
     // refusals that return null free what they hold themselves: errdefer runs only for errors
     var ram: u64 = 0;
     var len: usize = @sizeOf(u64);
-    if (std.c.sysctlbyname("hw.memsize", &ram, &len, null, 0) != 0) ram = 0;
+    if (@import("sys").sysctlByName("hw.memsize", &ram, &len, null, 0) != 0) ram = 0;
     const text: ?[]const u8 = if (std.c.getenv("MINIMAX_LOAD_LIMIT_GB")) |v| std.mem.span(v) else null;
     const c = &model.config; // the decode window's and the prompt chunk's buffers
     const tower: u64 = if (model.vision) |v| v.bytes() else 0;
@@ -254,9 +258,11 @@ test "MiniMax admission: window allocation includes the extra position and defau
     var why: []const u8 = "";
     const auto: api.Open = .{ .dir = "", .model_type = "minimax_m3_vl", .lanes = 3 };
     const exact: api.Open = .{ .dir = "", .model_type = "minimax_m3_vl", .lanes = 3, .lanes_fixed = true };
-    const three = (try fitAdmission(a, &c, 3 * short, auto, 128, .{}, &why)).?;
-    try std.testing.expectEqual(@as(u32, 2), three.lanes);
-    try std.testing.expect((try fitAdmission(a, &c, 3 * short, exact, 128, .{}, &why)) == null);
+    // Position 129 starts a second block. Budget two such caches and the second lane's pool byte.
+    const room = 2 * fl.state.cacheBytes(&c, 129) + 1;
+    const fitted = (try fitAdmission(a, &c, room, auto, 128, .{}, &why)).?;
+    try std.testing.expectEqual(@as(u32, 2), fitted.lanes);
+    try std.testing.expect((try fitAdmission(a, &c, room, exact, 128, .{}, &why)) == null);
     defer a.free(why);
     try std.testing.expectEqual(@as(usize, 127), longestWindow(&c, short, 128, .{}));
 }

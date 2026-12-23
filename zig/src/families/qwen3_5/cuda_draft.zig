@@ -93,6 +93,8 @@ pub const Draft = struct {
     landing: tree.Landing = .{},
     trace: ?*trace.Trace = null, // TF_Q35_DFLASH_TRACE, read once at open; no data is copied unless set
     absorb_batch: bool = false, // TF_Q35_DFLASH_ABSORB_BATCH, read once at open
+    direct_absorb: bool = false,
+    direct_absorb_reported: bool = false,
     /// One level of a hold (a hold drafts every level at once; timed at load, over the block's levels).
     step_ms: f64 = 1.0,
     /// The target's window ms by rows (cuda_native.zig times them), for the round loop's prices.
@@ -381,8 +383,8 @@ pub const Draft = struct {
         return d.candidates(rows);
     }
 
-    pub fn select(d: *Draft, ctx: *Ctx, pending: u32, rows: usize) void {
-        tree.chain(d.candidates(rows), pending, ctx.held[0..rows]);
+    pub fn select(d: *Draft, ctx: *Ctx, pending: u32, rows: usize) !void {
+        try tree.chain(d.candidates(rows), pending, ctx.held[0..rows]);
     }
 
     pub fn selectLanes(d: *Draft, ctx: *Ctx, pending: u32, rows: usize, shape: *const lanes.shape.Shape) !void {

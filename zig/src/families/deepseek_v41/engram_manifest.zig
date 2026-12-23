@@ -132,7 +132,6 @@ pub const Manifest = struct {
     /// Parses a manifest's bytes; the caller deinit's the result.
     pub fn parse(a: Allocator, text: []const u8) !Manifest {
         const arena_p = try a.create(std.heap.ArenaAllocator);
-        errdefer a.destroy(arena_p);
         arena_p.* = std.heap.ArenaAllocator.init(a);
         const al = arena_p.allocator();
         var m = Manifest{ .root = a, .arena = arena_p };
@@ -197,6 +196,7 @@ fn parseTable(al: Allocator, v: std.json.Value) !Table {
     const layer = num(o.get("layer")) orelse return error.EngramManifestBad;
     if (layer > std.math.maxInt(u32)) return error.EngramManifestBad;
     const file = str(o.get("file")) orelse return error.EngramManifestBad;
+    if (!isPlainFilename(file)) return error.EngramManifestBad;
     const hex = str(o.get("sha256")) orelse return error.EngramManifestBad;
     var sha: [32]u8 = undefined;
     _ = std.fmt.hexToBytes(&sha, hex) catch return error.EngramManifestBad;
@@ -347,15 +347,16 @@ fn checkText(a: Allocator, io: Io, release_dir: []const u8, tables_dir: []const 
     if (m.tables.len == 0 or m.sources.len != m.tables.len * 2 or m.samples.len == 0) return error.EngramManifestBad;
     var pack = try Pack.open(a, io, release_dir);
     defer pack.deinit();
+    var tdir = std.Io.Dir.cwd().openDir(io, tables_dir, .{}) catch return error.EngramShardCorrupt;
+    defer tdir.close(io);
     var got: Checked = .{ .samples = 0, .bytes = 0 };
     for (m.tables, 0..) |t, ti| {
         const w = m.sources[ti * 2];
         const s = m.sources[ti * 2 + 1];
-        try sourceMatches(a, io, &pack, w);
-        try sourceMatches(a, io, &pack, s);
-        const tpath = try std.fs.path.join(a, &.{ tables_dir, t.file });
-        defer a.free(tpath);
-        const f = std.Io.Dir.cwd().openFile(io, tpath, .{}) catch return error.EngramShardCorrupt;
+        const w_in = try sourceMatches(a, io, &pack, w);
+        const s_in = try sourceMatches(a, io, &pack, s);
+        if (!isPlainFilename(t.file)) return error.EngramManifestBad;
+        const f = openTableNoFollow(io, tdir, t.file) catch return error.EngramShardCorrupt;
         defer f.close(io);
         const size = try f.length(io);
         if (size != t.size) return error.EngramShardCorrupt;
@@ -363,6 +364,19 @@ fn checkText(a: Allocator, io: Io, release_dir: []const u8, tables_dir: []const 
         if (try f.readPositionalAll(io, &hb, 0) != 48) return error.EngramShardCorrupt;
         const h = er.Header.parse(&hb, size) catch return error.EngramShardCorrupt;
         if (h.layer != t.layer or h.lo != t.lo or h.hi != t.hi or h.total != t.total) return error.EngramShardCorrupt;
+        // The manifest's recorded shape must match the shard's row count, as it does when the pack is consulted.
+        if (w.shape.len == 0 or w.shape[0] != t.total or s.shape.len == 0 or s.shape[0] != t.total)
+            return error.EngramShardCorrupt;
+        if (w_in != s_in) return error.EngramSourceMismatch;
+        if (!w_in) {
+            // External tables: size, header, layer and range hold, and full still hashes the shard.
+            if (full) {
+                const whole = try shaOf(f, io);
+                if (!std.mem.eql(u8, &whole, &t.sha)) return error.EngramShardCorrupt;
+                got.bytes += t.size;
+            }
+            continue;
+        }
         const wi = pack.get(w.name).?;
         const si = pack.get(s.name).?;
         // a shard's rows are the release table's: its total must be the tensor's row count, so global reads stay inside
@@ -406,8 +420,9 @@ pub fn shardOf(name: []const u8) ?struct { layer: u32, rank: u32, world: u32 } {
 }
 
 /// One recorded source tensor against its release pack: file, dtype, shape, offset and length still match.
-fn sourceMatches(a: Allocator, io: Io, p: *const Pack, s: Source) !void {
-    const i = p.get(s.name) orelse return error.EngramSourceMismatch;
+fn sourceMatches(a: Allocator, io: Io, p: *const Pack, s: Source) !bool {
+    // A quantized checkpoint omits the Engram embed tables, so the release tensor is not in the pack.
+    const i = p.get(s.name) orelse return false;
     if (!std.mem.eql(u8, dtypeName(i.dtype), s.dtype) or !std.mem.eql(usize, i.dims(), s.shape) or !std.mem.eql(u8, p.files.items[i.file], s.file) or i.start != s.offset or i.nbytes != s.length) return error.EngramSourceMismatch;
     const spath = try std.fs.path.join(a, &.{ p.dir, s.file });
     defer a.free(spath);
@@ -415,6 +430,25 @@ fn sourceMatches(a: Allocator, io: Io, p: *const Pack, s: Source) !void {
     defer f.close(io);
     const len = try f.length(io);
     if (len < i.start + i.nbytes) return error.EngramSourceMismatch;
+    return true;
+}
+
+/// Strict plain filename check for manifest tables (no separators, traversal, or absolute paths).
+pub fn isPlainFilename(name: []const u8) bool {
+    if (name.len == 0 or std.fs.path.isAbsolute(name)) return false;
+    if (std.mem.eql(u8, name, ".") or std.mem.indexOf(u8, name, "..") != null) return false;
+    for (name) |ch| {
+        if (ch == '/' or ch == '\\' or ch == ':' or ch < 0x20 or ch == 0x7f) return false;
+    }
+    return true;
+}
+
+fn openTableNoFollow(io: Io, dir: std.Io.Dir, name: []const u8) !Io.File {
+    const f = try dir.openFile(io, name, .{ .follow_symlinks = false, .allow_directory = false });
+    errdefer f.close(io);
+    const st = try f.stat(io);
+    if (st.kind != .file) return error.EngramShardCorrupt;
+    return f;
 }
 
 fn lessName(_: void, x: []const u8, y: []const u8) bool {

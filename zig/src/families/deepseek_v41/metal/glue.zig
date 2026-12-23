@@ -1,7 +1,7 @@
 //! Launch encoders of the phase-1 glue (glue_tmp.metal), the MoE route and the index top-512.
 const std = @import("std");
 const mtl = @import("metal");
-const mvk = @import("mv.zig");
+const mvk = @import("exl3_proj").metal_mv;
 
 pub const Ref = struct { buf: mtl.Buffer, off: usize = 0 };
 const tg = 256;
@@ -71,7 +71,7 @@ pub fn checkRope(heads: u32, head: u32, positions: u32) !void {
     if (head < 64 or head % 2 != 0) return error.BadRopeShape;
 }
 
-/// A bf16-weight matvec (mv.zig): x [rows][k] bf16, w [n][k] bf16, y [rows][n] in fp32 or bf16.
+/// A bf16-weight matvec (core/metal_mv.zig): x [rows][k] bf16, w [n][k] bf16, y [rows][n] in fp32 or bf16.
 pub fn mv(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: Ref, y: Ref, rows: u32, k: u32, n: u32, f32_out: bool) !void {
     if (rows == 0) return;
     const call = mvk.Call{ .k = k, .n = n, .rows = rows, .out = if (f32_out) .f32 else .bf16 };
@@ -143,9 +143,10 @@ pub fn hcmean(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, y: Ref, rows: 
 }
 
 /// The MoE route: logits [rows][E] fp32, bias [E] (bias_vl beside it), image [rows] bytes; picks and weights [rows][k].
-pub const Route = struct { logits: Ref, bias: Ref, bias_vl: Ref, image: Ref, picks: Ref, weights: Ref };
+pub const Route = struct { logits: Ref, bias: Ref, bias_vl: Ref, image: Ref, picks: Ref, weights: Ref, guard: ?@import("non_bos_guard.zig").Selection = null };
 
 pub fn route(pipe: mtl.Pipeline, e: mtl.ComputeEncoder, r: Route, rows: u32, topk: u32, scale: f32) void {
+    if (r.guard != null) return @import("non_bos_guard.zig").encode(pipe, e, r, rows, topk, scale);
     e.setPipeline(pipe);
     bind(e, &.{ r.logits, r.bias, r.bias_vl, r.image });
     e.setValue(extern struct { rows: i32, topk: i32, scale: f32, eps: f32 }{ .rows = @intCast(rows), .topk = @intCast(topk), .scale = scale, .eps = 1e-20 }, 4);

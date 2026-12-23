@@ -2,7 +2,7 @@
 const std = @import("std");
 const cuda = @import("cuda");
 const be = @import("cuda_backend.zig");
-const cfg = @import("cuda_config.zig");
+const cfg = @import("config_base.zig").WithWidths(@import("cuda_widths.zig"));
 const fwd = @import("cuda_forward.zig");
 const snap = @import("cuda_snap.zig");
 const lanes = @import("lanes");
@@ -83,6 +83,7 @@ fn model(m: *fwd.Model, k: []u64, v: []u64) void {
     m.layers = 6; // layer 5 is global
     m.context = 4096;
     m.paged = false;
+    m.v_only = false;
     m.kc = k;
     m.vc = v;
 }

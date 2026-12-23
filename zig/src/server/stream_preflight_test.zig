@@ -1,4 +1,4 @@
-//! Context-window refusals stay streamed; other refusals preserve their HTTP status before admission.
+//! Refusals before a stream opens keep their HTTP status; translated routes stream a context-window one.
 const std = @import("std");
 const api = @import("engine_api");
 const server = @import("root.zig");
@@ -54,8 +54,8 @@ pub const TestText = struct {
 };
 
 /// An 8-token window whose engine answers "hi" at once.
-const HiEngine = struct {
-    fn engine(e: *@This()) api.Engine {
+pub const HiEngine = struct {
+    pub fn engine(e: *@This()) api.Engine {
         return .{ .ctx = e, .vtable = &.{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory } };
     }
 
@@ -136,6 +136,7 @@ const Seen = struct {
     calls: usize = 0, // the tool calls the stream started, or the whole reply's tool calls
     arguments: [2048]u8 = undefined,
     arguments_len: usize = 0,
+    last_at: usize = 0, // where the last call's arguments start in ``arguments``
     finish: ?enum { stop, length, tool_calls } = null, // the reply's or the stream's last finish_reason
     refusal: [160]u8 = undefined, // a whole reply's error message
     refusal_len: usize = 0,
@@ -145,7 +146,8 @@ const Seen = struct {
         c.finish = std.meta.stringToEnum(@TypeOf(c.finish.?), f);
     }
 
-    fn keepArguments(c: *Seen, call: json.Value) void {
+    fn keepArguments(c: *Seen, call: json.Value, opens: bool) void {
+        if (opens) c.last_at = c.arguments_len;
         const f = call.get("function") orelse return;
         const args = f.strField("arguments") orelse return;
         const n = @min(args.len, c.arguments.len - c.arguments_len);
@@ -188,7 +190,7 @@ const Seen = struct {
             if (d.get("content")) |t| c.keep(t);
             if (d.get("tool_calls")) |t| if (t == .array) for (t.array) |call| {
                 if (call.get("id") != null) c.calls += 1;
-                c.keepArguments(call);
+                c.keepArguments(call, call.get("id") != null);
             };
         };
         if (c.events != 1) return;
@@ -209,7 +211,7 @@ const Seen = struct {
             if (m.get("content")) |t| c.keep(t);
             if (m.get("tool_calls")) |t| if (t == .array) {
                 c.calls += t.array.len;
-                for (t.array) |call| c.keepArguments(call);
+                for (t.array) |call| c.keepArguments(call, true);
             };
         };
         const err = payload.get("error") orelse return;
@@ -232,7 +234,7 @@ pub const NoHistory = struct {
 };
 
 /// `body` through `route`'s translation and the chat handler, as the route runs it; the preparing count after it.
-fn send(route: Route, body: []const u8) !Seen {
+pub fn send(route: Route, body: []const u8) !Seen {
     return sendTo(route, body, .{});
 }
 
@@ -267,7 +269,8 @@ fn sendWithBudget(engine: api.Engine, route: Route, body: []const u8, start: See
     };
     var conn: Conn = .{ .fd = -1, .peer = "", .buf = &.{}, .gpa = a };
     var seen = start;
-    openai.run(srv, a, seen.out(), .{ .conn = &conn }, route != .completions, chat);
+    const own = route == .chat or route == .completions; // Messages and Responses run as their translators run them
+    openai.runNamed(srv, a, seen.out(), .{ .conn = &conn }, route != .completions, chat, null, true, false, own);
     seen.preparing = srv.preparing.load(.acquire);
     return seen;
 }
@@ -304,7 +307,7 @@ test "repetition factor reaches chat, completions, Messages and Responses engine
     }
 }
 
-fn expectContextInStream(seen: Seen, role: bool) !void {
+pub fn expectContextInStream(seen: Seen, role: bool) !void {
     try std.testing.expect(seen.opened);
     try std.testing.expectEqual(role, seen.role_first);
     try std.testing.expect(seen.context_code);
@@ -313,13 +316,21 @@ fn expectContextInStream(seen: Seen, role: bool) !void {
     try std.testing.expectEqual(@as(i64, 0), seen.preparing);
 }
 
-test "a streamed chat over the window reports context_length_exceeded after the role chunk" {
-    try expectContextInStream(try send(.chat, "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stream\":true,\"max_tokens\":100}"), true);
+pub fn expectContextHttp(seen: Seen) !void {
+    try std.testing.expect(!seen.opened);
+    try std.testing.expectEqual(@as(usize, 0), seen.events);
+    try std.testing.expectEqual(@as(?u16, 400), seen.status);
+    try std.testing.expect(seen.context_code);
+    try std.testing.expectEqual(@as(i64, 0), seen.preparing);
 }
 
-test "a streamed chat with tools over the window reports the context error with no role chunk" {
-    try expectContextInStream(try send(.chat, "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stream\":true,\"max_tokens\":100," ++
-        "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\"}}}]}"), false);
+test "a streamed chat over the window answers HTTP 400 context_length_exceeded before any stream" {
+    try expectContextHttp(try send(.chat, "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stream\":true,\"max_tokens\":100}"));
+}
+
+test "a streamed chat with tools over the window answers HTTP 400 before any stream" {
+    try expectContextHttp(try send(.chat, "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stream\":true,\"max_tokens\":100," ++
+        "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\"}}}]}"));
 }
 
 test "a streamed Messages request over the window reports the context error in the stream" {
@@ -328,23 +339,6 @@ test "a streamed Messages request over the window reports the context error in t
 
 test "a streamed Responses request over the window reports the context error in the stream" {
     try expectContextInStream(try send(.responses, "{\"model\":\"test-model\",\"input\":\"x\",\"stream\":true,\"max_output_tokens\":100}"), true);
-}
-
-test "a streamed chat over the window answers HTTP 400 on TF_CONTEXT_LENGTH_HTTP" {
-    const name = "TF_CONTEXT_LENGTH_HTTP";
-    const saved = if (std.c.getenv(name)) |v| try std.testing.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
-    defer {
-        _ = if (saved) |v| @import("sys").env.setenv(name, v, 1) else @import("sys").env.unsetenv(name);
-        if (saved) |v| std.testing.allocator.free(v);
-    }
-    try std.testing.expectEqual(@as(c_int, 0), @import("sys").env.setenv(name, "1", 1));
-
-    const seen = try send(.chat, "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stream\":true,\"max_tokens\":100}");
-    try std.testing.expect(!seen.opened);
-    try std.testing.expectEqual(@as(usize, 0), seen.events);
-    try std.testing.expectEqual(@as(?u16, 400), seen.status);
-    try std.testing.expect(seen.context_code);
-    try std.testing.expectEqual(@as(i64, 0), seen.preparing);
 }
 
 test "a valid streamed chat still opens with the role chunk and gives the preparing count back" {

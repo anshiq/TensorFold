@@ -1,5 +1,8 @@
 //! Validated config.json and model.safetensors loader for incoai/Inkling-2-Mini-DFlash2.
 const std = @import("std");
+const dm = @import("core").draft_metadata;
+const target_config = @import("../config.zig");
+const drafter_meta = @import("../drafter_metadata.zig");
 const ck = @import("../../../core/checkpoint_metal.zig");
 const Model = @import("model.zig").Model;
 
@@ -54,16 +57,18 @@ pub const Config = struct {
         const readInt = struct {
             fn of(o: std.json.ObjectMap, k: []const u8) !u32 {
                 const v = o.get(k) orelse return error.BadDFlash2Config;
-                if (v != .integer or v.integer <= 0) return error.BadDFlash2Config;
+                if (v != .integer or v.integer <= 0 or v.integer > std.math.maxInt(u32)) return error.BadDFlash2Config;
                 return @intCast(v.integer);
             }
             fn flt(o: std.json.ObjectMap, k: []const u8) !f32 {
                 const v = o.get(k) orelse return error.BadDFlash2Config;
-                return switch (v) {
+                const out: f32 = switch (v) {
                     .integer => |i| @floatFromInt(i),
                     .float => |f| @floatCast(f),
-                    else => error.BadDFlash2Config,
+                    else => return error.BadDFlash2Config,
                 };
+                if (!std.math.isFinite(out)) return error.BadDFlash2Config;
+                return out;
             }
         };
         const theta: f32 = if (root.get("rope_parameters")) |rp| blk: {
@@ -91,7 +96,7 @@ pub const Config = struct {
         const taps_v = dc.get("target_layer_ids") orelse return error.BadDFlash2Config;
         if (taps_v != .array or taps_v.array.items.len != taps_n) return error.UnsupportedDFlash2Config;
         for (taps_v.array.items, &c.taps) |item, *dst| {
-            if (item != .integer or item.integer < 0) return error.BadDFlash2Config;
+            if (item != .integer or item.integer < 0 or item.integer > std.math.maxInt(u32)) return error.BadDFlash2Config;
             dst.* = @intCast(item.integer);
         }
         if ((try readInt.of(root, "head_dim")) != head_dim or
@@ -112,7 +117,7 @@ pub fn isDFlash2Dir(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
     if (std.mem.endsWith(u8, dir, ".safetensors")) return false;
     const path = std.fs.path.join(gpa, &.{ dir, "config.json" }) catch return false;
     defer gpa.free(path);
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20)) catch return false;
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20)) catch return false;
     defer gpa.free(bytes);
     var doc = std.json.parseFromSlice(std.json.Value, gpa, bytes, .{}) catch return false;
     defer doc.deinit();
@@ -218,12 +223,36 @@ fn loadLayer(c: *const ck.Checkpoint, i: usize) !Layer {
     };
 }
 
-pub fn load(gpa: std.mem.Allocator, io: std.Io, target: *const Model, dir: []const u8) !Loaded {
+pub const Validated = struct {
+    config: Config,
+    resolved: dm.ResolvedMetadata,
+};
+
+/// Validates DFlash2 config and tokenizer identity against an Inkling 2 target before opening Metal shards.
+pub fn validateBeforeLoad(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    target_cfg: *const target_config.Config,
+    target_dir: ?[]const u8,
+    dir: []const u8,
+    diag: ?*dm.Diagnostic,
+) !Validated {
     const cfg_path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
     defer gpa.free(cfg_path);
-    const cfg_text = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(1 << 20));
+    const cfg_text = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(64 << 20));
     defer gpa.free(cfg_text);
+    const resolved = try drafter_meta.validateDFlash2Json(gpa, io, target_cfg, target_dir, dir, cfg_text, diag);
     const config = try Config.parse(gpa, cfg_text);
+    return .{ .config = config, .resolved = resolved };
+}
+
+pub fn loadForTarget(gpa: std.mem.Allocator, io: std.Io, target: *const Model, target_dir: ?[]const u8, dir: []const u8) !Loaded {
+    var diag: dm.Diagnostic = .{};
+    const validated = validateBeforeLoad(gpa, io, &target.config, target_dir, dir, &diag) catch |err| {
+        if (diag.len > 0) std.log.err("inkling2 Metal DFlash2 metadata refused ({s}): {s}", .{ @errorName(err), diag.text() });
+        return err;
+    };
+    const config = validated.config;
     var checkpoint = ck.Checkpoint.init(gpa);
     errdefer checkpoint.deinit();
     const path = try std.fmt.allocPrintSentinel(gpa, "{s}/model.safetensors", .{dir}, 0);
@@ -236,7 +265,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, target: *const Model, dir: []con
     var layers: [layers_n]Layer = undefined;
     for (&layers, 0..) |*l, i| l.* = try loadLayer(c, i);
     const weights: Weights = .{
-        .fc = try get(c, "fc.weight", &.{ hidden, taps_n * hidden }),
+        .fc = try get(c, "fc.weight", &.{ hidden, validated.resolved.input_encoder_width }),
         .hidden_norm = try get(c, "hidden_norm.weight", &.{hidden}),
         .norm = try get(c, "norm.weight", &.{hidden}),
         .hidden_proj = try get(c, "candidate_selector.hidden_projection.weight", &.{ rank, hidden }),
@@ -245,6 +274,10 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, target: *const Model, dir: []con
         .layers = layers,
     };
     return .{ .checkpoint = checkpoint, .config = config, .weights = weights };
+}
+
+pub fn load(gpa: std.mem.Allocator, io: std.Io, target: *const Model, dir: []const u8) !Loaded {
+    return loadForTarget(gpa, io, target, null, dir);
 }
 
 test "DFlash2 config parser accepts Inkling-2-Mini-DFlash2 and refuses mismatched shapes" {
@@ -260,4 +293,31 @@ test "DFlash2 config parser accepts Inkling-2-Mini-DFlash2 and refuses mismatche
     try std.testing.expectEqual(@as(u32, 200056), c.mask);
     try std.testing.expectEqual(@as(u32, 16), c.top_k);
     try std.testing.expectEqual(@as(f32, 30.0), c.softcap);
+}
+
+test "DFlash2 config parser rejects u32-overflowing integers and non-finite floats" {
+    const cases = [_][]const u8{
+        \\{"architectures":["DFlash2DraftModel"],"head_dim":128,"hidden_size":2304,"intermediate_size":6912,
+        \\"num_attention_heads":32,"num_hidden_layers":4294967296,"num_key_value_heads":8,"rms_norm_eps":1e-6,
+        \\"rope_parameters":{"rope_theta":10000.0},"sliding_window":2048,"vocab_size":201024,
+        \\"dflash_config":{"block_size":8,"conv_group_size":16,"conv_kernel_size":2,"final_logit_softcapping":30.0,
+        \\"mask_token_id":200056,"selector_rank":256,"selector_softcap_mode":"after_correction",
+        \\"selector_top_k":16,"target_layer_ids":[5,23,41,48]}}
+        ,
+        \\{"architectures":["DFlash2DraftModel"],"head_dim":128,"hidden_size":2304,"intermediate_size":6912,
+        \\"num_attention_heads":32,"num_hidden_layers":5,"num_key_value_heads":8,"rms_norm_eps":1e-6,
+        \\"rope_parameters":{"rope_theta":10000.0},"sliding_window":2048,"vocab_size":201024,
+        \\"dflash_config":{"block_size":8,"conv_group_size":16,"conv_kernel_size":2,"final_logit_softcapping":30.0,
+        \\"mask_token_id":200056,"selector_rank":256,"selector_softcap_mode":"after_correction",
+        \\"selector_top_k":16,"target_layer_ids":[5,23,41,4294967296]}}
+        ,
+        \\{"architectures":["DFlash2DraftModel"],"head_dim":128,"hidden_size":2304,"intermediate_size":6912,
+        \\"num_attention_heads":32,"num_hidden_layers":5,"num_key_value_heads":8,"rms_norm_eps":1e308,
+        \\"rope_parameters":{"rope_theta":10000.0},"sliding_window":2048,"vocab_size":201024,
+        \\"dflash_config":{"block_size":8,"conv_group_size":16,"conv_kernel_size":2,"final_logit_softcapping":30.0,
+        \\"mask_token_id":200056,"selector_rank":256,"selector_softcap_mode":"after_correction",
+        \\"selector_top_k":16,"target_layer_ids":[5,23,41,48]}}
+        ,
+    };
+    for (cases) |bad| try std.testing.expectError(error.BadDFlash2Config, Config.parse(std.testing.allocator, bad));
 }

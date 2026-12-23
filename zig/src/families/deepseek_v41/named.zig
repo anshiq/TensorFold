@@ -118,6 +118,7 @@ pub const Builder = struct {
     pack: *const Pack,
     out: std.ArrayList(Named) = .empty,
     metadata_only: bool = false,
+    readers: usize = 0,
 
     pub fn deinit(b: *Builder) void {
         for (b.out.items) |n| {
@@ -142,16 +143,28 @@ pub const Builder = struct {
         return d;
     }
 
+    fn take(slot: *[]align(16) u8) []align(16) u8 {
+        const bytes = slot.*;
+        slot.* = &.{};
+        return bytes;
+    }
+
     /// A group's part as `<base>.trellis`, `.suh`, `.svh`; a release group's as `<base>.w` and (FP8) `<base>.s`.
     fn group(b: *Builder, base: []const u8, g: plan.GroupPlan) !void {
         if (g.form != .exl3) return b.releaseGroup(base, g.form);
-        var img: stage.GroupImage = if (b.metadata_only) .{ .trellis = &.{}, .suh = &.{}, .svh = &.{} } else try stage.group(b.gpa, b.io, b.pack, g);
+        var img: stage.GroupImage = if (b.metadata_only)
+            .{ .trellis = &.{}, .suh = &.{}, .svh = &.{} }
+        else
+            try stage.group(b.gpa, b.io, b.pack, g);
         defer img.deinit(b.gpa);
         const p = g.form.exl3.part.group;
         var nb: [160]u8 = undefined;
-        try b.put(try std.fmt.bufPrint(&nb, "{s}.trellis", .{base}), .i16, &.{ p.k_tiles, p.n_tiles, p.words }, try b.copy(img.trellis));
-        try b.put(try std.fmt.bufPrint(&nb, "{s}.suh", .{base}), .f16, &.{p.k()}, try b.copy(img.suh));
-        try b.put(try std.fmt.bufPrint(&nb, "{s}.svh", .{base}), .f16, &.{p.n()}, try b.copy(img.svh));
+        const tr = if (b.metadata_only) try b.copy(&.{}) else take(&img.trellis);
+        try b.put(try std.fmt.bufPrint(&nb, "{s}.trellis", .{base}), .i16, &.{ p.k_tiles, p.n_tiles, p.words }, tr);
+        const suh = if (b.metadata_only) try b.copy(&.{}) else take(&img.suh);
+        try b.put(try std.fmt.bufPrint(&nb, "{s}.suh", .{base}), .f16, &.{p.k()}, suh);
+        const svh = if (b.metadata_only) try b.copy(&.{}) else take(&img.svh);
+        try b.put(try std.fmt.bufPrint(&nb, "{s}.svh", .{base}), .f16, &.{p.n()}, svh);
     }
 
     /// A release group: FP8 codes [rows][cols] u8 and block scales [rows/32][cols/32] u8, or BF16 [rows][cols].
@@ -160,12 +173,58 @@ pub const Builder = struct {
         var img: sr.GroupImage = if (b.metadata_only) .{ .w = &.{}, .s = &.{} } else try sr.group(b.gpa, b.io, b.pack, form);
         defer if (!b.metadata_only) img.deinit(b.gpa);
         var nb: [160]u8 = undefined;
+        const mxfp4 = @import("named_mxfp4.zig");
         switch (form) {
             .fp8_block => |f| {
-                try b.put(try std.fmt.bufPrint(&nb, "{s}.w", .{base}), .u8, &.{ f.rows.len, f.cols.len }, try b.copy(img.w));
-                try b.put(try std.fmt.bufPrint(&nb, "{s}.s", .{base}), .u8, &.{ f.rows.len / 32, f.cols.len / 32 }, try b.copy(img.s));
+                if (try mxfp4.shouldDenseMxfp4(base, f.rows.len, f.cols.len)) {
+                    if (b.metadata_only) {
+                        try b.put(try std.fmt.bufPrint(&nb, "{s}.w", .{base}), .u8, &.{ f.rows.len, f.cols.len / 2 }, try b.copy(&.{}));
+                        try b.put(try std.fmt.bufPrint(&nb, "{s}.s", .{base}), .u8, &.{ f.rows.len, f.cols.len / 32 }, try b.copy(&.{}));
+                    } else {
+                        const q = try mxfp4.quantFp8BlockToMxfp4(b.gpa, img.w, img.s, f.rows.len, f.cols.len);
+                        var s_owned = true;
+                        errdefer if (s_owned) b.gpa.free(q.s);
+                        try b.put(try std.fmt.bufPrint(&nb, "{s}.w", .{base}), .u8, &.{ f.rows.len, f.cols.len / 2 }, q.w);
+                        s_owned = false;
+                        try b.put(try std.fmt.bufPrint(&nb, "{s}.s", .{base}), .u8, &.{ f.rows.len, f.cols.len / 32 }, q.s);
+                    }
+                } else {
+                    try b.put(try std.fmt.bufPrint(&nb, "{s}.w", .{base}), .u8, &.{ f.rows.len, f.cols.len }, try b.copy(img.w));
+                    try b.put(try std.fmt.bufPrint(&nb, "{s}.s", .{base}), .u8, &.{ f.rows.len / 32, f.cols.len / 32 }, try b.copy(img.s));
+                }
             },
-            .bf16 => |f| try b.put(try std.fmt.bufPrint(&nb, "{s}.w", .{base}), .bf16, &.{ f.rows.len, f.cols.len }, try b.copy(img.w)),
+            .bf16 => |f| {
+                const hm = if (std.mem.eql(u8, base, "head") and f.rows.len % 32 == 0 and f.cols.len % 32 == 0) try mxfp4.headMode() else mxfp4.HeadMode.bf16;
+                switch (hm) {
+                    .mxfp4 => {
+                        if (b.metadata_only) {
+                            try b.put(try std.fmt.bufPrint(&nb, "{s}.w", .{base}), .u8, &.{ f.rows.len, f.cols.len / 2 }, try b.copy(&.{}));
+                            try b.put(try std.fmt.bufPrint(&nb, "{s}.s", .{base}), .u8, &.{ f.rows.len, f.cols.len / 32 }, try b.copy(&.{}));
+                        } else {
+                            const q = try mxfp4.quantBf16ToMxfp4(b.gpa, img.w, f.rows.len, f.cols.len);
+                            var s_owned = true;
+                            errdefer if (s_owned) b.gpa.free(q.s);
+                            try b.put(try std.fmt.bufPrint(&nb, "{s}.w", .{base}), .u8, &.{ f.rows.len, f.cols.len / 2 }, q.w);
+                            s_owned = false;
+                            try b.put(try std.fmt.bufPrint(&nb, "{s}.s", .{base}), .u8, &.{ f.rows.len, f.cols.len / 32 }, q.s);
+                        }
+                    },
+                    .fp8 => {
+                        if (b.metadata_only) {
+                            try b.put(try std.fmt.bufPrint(&nb, "{s}.w", .{base}), .u8, &.{ f.rows.len, f.cols.len }, try b.copy(&.{}));
+                            try b.put(try std.fmt.bufPrint(&nb, "{s}.s", .{base}), .u8, &.{ f.rows.len / 32, f.cols.len / 32 }, try b.copy(&.{}));
+                        } else {
+                            const q = try mxfp4.quantBf16ToFp8Block(b.gpa, img.w, f.rows.len, f.cols.len);
+                            var s_owned = true;
+                            errdefer if (s_owned) b.gpa.free(q.s);
+                            try b.put(try std.fmt.bufPrint(&nb, "{s}.w", .{base}), .u8, &.{ f.rows.len, f.cols.len }, q.w);
+                            s_owned = false;
+                            try b.put(try std.fmt.bufPrint(&nb, "{s}.s", .{base}), .u8, &.{ f.rows.len / 32, f.cols.len / 32 }, q.s);
+                        }
+                    },
+                    .bf16 => try b.put(try std.fmt.bufPrint(&nb, "{s}.w", .{base}), .bf16, &.{ f.rows.len, f.cols.len }, try b.copy(img.w)),
+                }
+            },
             .exl3 => unreachable,
         }
     }
@@ -183,16 +242,24 @@ pub const Builder = struct {
 
     /// A routed projection: `.trellis` [E, kt, nt, words] (stack) or `.data` (ragged), `.suh` [E, K], `.svh` [E, N].
     fn experts(b: *Builder, base: []const u8, x: *const plan.ExpertsPlan) !void {
-        var img: stage.ExpertsImage = if (b.metadata_only) .{ .trellis = &.{}, .suh = &.{}, .svh = &.{}, .k2 = &.{}, .offsets = &.{} } else try stage.experts(b.gpa, b.io, b.pack, x);
+        var img: stage.ExpertsImage = if (b.metadata_only)
+            .{ .trellis = &.{}, .suh = &.{}, .svh = &.{}, .k2 = &.{}, .offsets = &.{} }
+        else
+            try stage.expertsWithThreads(b.gpa, b.io, b.pack, x, b.readers);
         defer img.deinit(b.gpa);
         const l = &x.form.exl3.layout;
         const e = l.count();
         var nb: [160]u8 = undefined;
+        const tr = if (b.metadata_only) try b.copy(&.{}) else take(&img.trellis);
         if (l.kind == .stack) {
-            try b.put(try std.fmt.bufPrint(&nb, "{s}.trellis", .{base}), .i16, &.{ e, l.k_tiles, l.n_tiles, l.words[0] }, try b.copy(img.trellis));
-        } else try b.put(try std.fmt.bufPrint(&nb, "{s}.data", .{base}), .i16, &.{@intCast(l.elements)}, try b.copy(img.trellis));
-        try b.put(try std.fmt.bufPrint(&nb, "{s}.suh", .{base}), .f16, &.{ e, 16 * @as(usize, l.k_tiles) }, try b.copy(img.suh));
-        try b.put(try std.fmt.bufPrint(&nb, "{s}.svh", .{base}), .f16, &.{ e, 16 * @as(usize, l.n_tiles) }, try b.copy(img.svh));
+            try b.put(try std.fmt.bufPrint(&nb, "{s}.trellis", .{base}), .i16, &.{ e, l.k_tiles, l.n_tiles, l.words[0] }, tr);
+        } else {
+            try b.put(try std.fmt.bufPrint(&nb, "{s}.data", .{base}), .i16, &.{@intCast(l.elements)}, tr);
+        }
+        const suh = if (b.metadata_only) try b.copy(&.{}) else take(&img.suh);
+        try b.put(try std.fmt.bufPrint(&nb, "{s}.suh", .{base}), .f16, &.{ e, 16 * @as(usize, l.k_tiles) }, suh);
+        const svh = if (b.metadata_only) try b.copy(&.{}) else take(&img.svh);
+        try b.put(try std.fmt.bufPrint(&nb, "{s}.svh", .{base}), .f16, &.{ e, 16 * @as(usize, l.n_tiles) }, svh);
     }
 
     /// The rank's slice of a native tensor, as stored.
@@ -268,7 +335,11 @@ pub const Builder = struct {
         if (pending != null) return error.EngramHalf;
         for (&l.experts, [_][]const u8{ "w1", "w2", "w3" }) |*x, w| {
             const base = try std.fmt.bufPrint(&nb, "L{d}.moe.{s}", .{ l.index, w });
-            if (x.form == .mxfp4) try b.releaseExperts(base, l.prefix, x) else try b.experts(base, x);
+            switch (x.form) {
+                .mxfp4 => try b.releaseExperts(base, l.prefix, x),
+                .exl3 => try b.experts(base, x),
+                .tfq6 => {},
+            }
         }
     }
 

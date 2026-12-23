@@ -7,6 +7,10 @@ const aot = cuda.aot;
 /// The shape set the lane backend serves: Flash Next's, or qwen4_moe's in a -Dflashnext-qwen4-moe build.
 const served = if (cuda.kernels.flashnext_qwen4_moe) flashnext_geom.qwen4_moe else flashnext_geom.flashnext;
 
+/// The served shape set, which the device tests size their rows by.
+pub const shape = served;
+pub const shapes = flashnext_geom;
+pub const head_screen = @import("cuda_head_screen.zig");
 /// The TF_FLASHNEXT_* startup check; the tool mains take it here, as a file belongs to one module
 pub const env_validate = @import("env_validate.zig");
 pub const embed = @import("cuda_embed.zig");
@@ -20,6 +24,7 @@ pub const modelopt_experts = @import("cuda_modelopt_experts.zig").NS(served);
 pub const moe_native = @import("cuda_moe_native.zig").NS(served);
 /// A prompt pass's expert exchange at --tp 2, which the two-rank device test runs against the all-reduce.
 pub const moe_exchange = @import("cuda_moe_exchange.zig").NS(served);
+pub const tp_plan = @import("cuda_tp_plan.zig").NS(served);
 pub const hc = @import("cuda_hc.zig");
 pub const draft_affine = @import("cuda_draft_affine.zig");
 pub const qmm = @import("cuda_qmm.zig");
@@ -27,11 +32,13 @@ pub const qmm = @import("cuda_qmm.zig");
 pub const batch_state = @import("cuda_batch_state.zig").NS(served);
 pub const batch_gdn_lanes = @import("cuda_batch_gdn_lanes.zig").NS(served);
 pub const tile_kernels = @import("cuda_tile_kernels.zig");
+pub const pdl = @import("cuda_pdl.zig"); // TF_FLASHNEXT_PDL and the sm_90 rule its launches take
 pub const cuda_scale_index = @import("cuda_scale_index.zig");
 /// The prompt tiles' launches, the fused BF16 read-out's among them, which flashnext-readout-fused compares.
 pub const tiles = @import("cuda_tiles.zig").NS(served);
 pub const readout_fused = @import("readout_fused.zig");
 pub const gdn = @import("cuda_gdn.zig").NS(served);
+pub const gdn_vsplit_contract = @import("cuda_gdn_vsplit_contract.zig");
 pub const mlp = @import("cuda_mlp.zig");
 pub const moe = @import("cuda_moe.zig");
 pub const attn = @import("cuda_attn.zig");
@@ -124,6 +131,10 @@ pub const Tri = struct {
     pub fn lanesGlue(t: Tri) ?*const Glue {
         inline for (.{ "_attn_prep", "_pool", "_scores", "_chunks", "_merge" }) |name| if (t.glue(name) == null) return null;
         return t.own;
+    }
+
+    pub fn pleConvLanesFn(t: Tri) ?cuda.Function {
+        return if (t.glue("_ple_conv")) |g| g.f.ple_conv_lanes else null;
     }
 
     /// Fusing chunks and merge requires both operations to belong to our glue.
@@ -502,6 +513,7 @@ test {
     _ = @import("cuda_rank_memory.zig").NS(served);
     _ = @import("cuda_rank_wire.zig");
     _ = @import("cuda_moe_exchange.zig").NS(served);
+    _ = @import("cuda_tp4_test.zig").NS(served);
     _ = @import("cuda_modelopt_experts.zig").NS(served);
     _ = @import("cuda_modelopt_threads.zig").NS(served);
     _ = row_path;
@@ -527,11 +539,12 @@ test "rmsnorm block is the next power of two at or above the group" {
 }
 
 pub const fn_back = @import("cuda_fn_back.zig");
-
 pub const gradient_gate = @import("cuda_gradient_gate.zig");
 test {
     _ = gradient_gate;
     _ = @import("rope_yarn_core_test.zig");
+    _ = @import("cuda_score.zig").NS(served).CapabilityCases(native.Cuda);
+    _ = @import("cuda_routed_plan_test.zig");
 }
 
 test "prompt tiles retain per-operation ownership" {
@@ -584,9 +597,4 @@ test "a captured entry takes the whole layer's heads only" {
     try std.testing.expectError(error.RowShape, t.attnPrep(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1e-6, 1, 0, .half, .{}));
     try std.testing.expectError(error.RowShape, t.attnChunks(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, .half, 1, true, .{}));
     try std.testing.expectError(error.RowShape, t.attnMerge(0, 0, 0, 0, 0, 0, 0, 1, .half, true));
-}
-
-test {
-    _ = @import("cuda_score.zig").NS(served).CapabilityCases(native.Cuda);
-    _ = @import("cuda_routed_plan_test.zig");
 }

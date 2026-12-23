@@ -7,11 +7,121 @@ const single = @import("pull_file.zig");
 const exlr8_pull = @import("pull_exlr8.zig");
 const TestClient = @import("pull_test_client.zig").Client;
 pub const FakeHub = @import("pull_fake_hub.zig").FakeHub;
+const exlr8 = @import("exlr8");
 
-fn testEnv(a: Allocator, endpoint_url: []const u8) !std.process.Environ.Map {
+pub fn testEnv(a: Allocator, endpoint_url: []const u8) !std.process.Environ.Map {
     var env: std.process.Environ.Map = .{ .array_hash_map = .empty, .allocator = a };
     try env.put("HF_ENDPOINT", endpoint_url);
     return env;
+}
+
+const Exlr8Hub = struct {
+    fake: FakeHub,
+    manifest: ?[]const u8,
+    manifest_size: usize,
+    manifest_oid: [40]u8,
+    manifest_requests: std.atomic.Value(u32) = .init(0),
+    bulk_requests: std.atomic.Value(u32) = .init(0),
+
+    const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1";
+    const prefix = "/Org/Flash/resolve/" ++ sha ++ "/";
+    const manifest_path = "manifests/exlr8-manifest-bit262.json";
+
+    fn route(fake: *FakeHub, conn: std.Io.net.Stream, head: []const u8) ?bool {
+        const self: *Exlr8Hub = @fieldParentPtr("fake", fake);
+        var fields = std.mem.tokenizeScalar(u8, head, ' ');
+        _ = fields.next();
+        const path = fields.next() orelse return false;
+        if (std.mem.startsWith(u8, path, "/api/models/Org/Flash/tree/" ++ sha ++ "?")) {
+            var manifest_buf: [192]u8 = undefined;
+            const manifest_entry = if (self.manifest != null) std.fmt.bufPrint(&manifest_buf,
+                \\,{{"type":"file","path":"{s}","size":{d},"oid":"{s}"}}
+            , .{ manifest_path, self.manifest_size, self.manifest_oid }) catch return false else "";
+            var tree_buf: [512]u8 = undefined;
+            fake.respond(conn, std.fmt.bufPrint(&tree_buf,
+                \\[
+                \\  {{"type":"file","path":"weights.safetensors","size":{d},"lfs":{{"oid":"{s}"}}}}
+                \\  {s}
+                \\]
+            , .{ fake.weights.len, fake.weights_sha_hex, manifest_entry }) catch return false);
+            return true;
+        }
+        if (std.mem.eql(u8, path, prefix ++ manifest_path)) {
+            _ = self.manifest_requests.fetchAdd(1, .monotonic);
+            fake.respond(conn, self.manifest orelse return false);
+            return true;
+        }
+        if (std.mem.startsWith(u8, path, prefix)) _ = self.bulk_requests.fetchAdd(1, .monotonic);
+        return null; // The shared fake serves the whole-file HEAD and ranged GET.
+    }
+};
+
+test "EXLR8 node pull checks the selected profile before any bulk file request" {
+    var client_io: TestClient = undefined;
+    client_io.init();
+    defer client_io.deinit();
+    var arena = std.heap.ArenaAllocator.init(client_io.allocator());
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = client_io.io();
+    const v2 = try std.fmt.allocPrint(a,
+        \\{{"format":"exlr8-v2-manifest","name":"bit262","set_id":"{s}","layers":{{}}}}
+    , .{std.fmt.bytesToHex(exlr8.node.setId(&.{}), .lower)});
+    const cases = [_]struct {
+        manifest: ?[]const u8,
+        size: ?usize = null,
+        wrong_oid: bool = false,
+        diagnostic: ?[]const u8,
+        manifest_requests: u32,
+    }{
+        .{ .manifest = "{\"format\":\"exlr8-v4-manifest\"}", .diagnostic = "requires exlr8-v2-manifest", .manifest_requests = 1 },
+        .{ .manifest = "{\"format\":\"exlr8-v2-manifest\",\"name\":\"bit262\",\"layers\":[]}", .diagnostic = "BadExlr8Manifest", .manifest_requests = 1 },
+        .{ .manifest = null, .diagnostic = "no " ++ Exlr8Hub.manifest_path, .manifest_requests = 0 },
+        .{ .manifest = v2, .size = (64 << 20) + 1, .diagnostic = "manifest exceeds", .manifest_requests = 0 },
+        .{ .manifest = v2, .wrong_oid = true, .diagnostic = "ShaMismatch", .manifest_requests = 2 },
+        .{ .manifest = v2, .diagnostic = null, .manifest_requests = 1 },
+    };
+    for (cases, 0..) |case, i| {
+        const body: []const u8 = case.manifest orelse "";
+        const root = try std.fmt.allocPrint(a, ".tf-pull-exlr8-preflight-{d}-{d}", .{ std.Io.Clock.awake.now(io).toNanoseconds(), i });
+        defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+        var server: Exlr8Hub = .{
+            .fake = try FakeHub.open(),
+            .manifest = case.manifest,
+            .manifest_size = case.size orelse body.len,
+            .manifest_oid = FakeHub.gitHex(if (case.wrong_oid) "" else body),
+        };
+        server.fake.route = Exlr8Hub.route;
+        server.fake.start();
+        defer server.fake.stopServer();
+        const env = try testEnv(a, try server.fake.endpoint(a));
+        var out: std.Io.Writer.Allocating = .init(a);
+        var err_out: std.Io.Writer.Allocating = .init(a);
+        const status = try exlr8_pull.run(a, io, &out.writer, &err_out.writer, &env, "Org/Flash", .{ .profile = "bit262", .node = .{}, .dir = root });
+
+        if (case.diagnostic) |diagnostic| {
+            try std.testing.expectEqual(@as(u32, 0), server.bulk_requests.load(.monotonic));
+            try std.testing.expectEqual(@as(u8, 1), status);
+            try std.testing.expect(std.mem.indexOf(u8, err_out.written(), diagnostic) != null);
+            try std.testing.expectError(error.NotAnExlr8Node, exlr8.node.Record.read(io, a, root));
+            const manifest = try std.fs.path.join(a, &.{ root, Exlr8Hub.manifest_path });
+            try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, manifest, .{}));
+        } else {
+            try std.testing.expectEqualStrings("", err_out.written());
+            try std.testing.expectEqual(@as(u8, 0), status);
+            try std.testing.expectEqual(@as(u32, 2), server.bulk_requests.load(.monotonic));
+            try std.testing.expectEqualSlices(u8, server.fake.weights, try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ root, "weights.safetensors" }), a, .limited(1 << 20)));
+            const record = try exlr8.node.Record.read(io, a, root);
+            try std.testing.expectEqualStrings("bit262", record.profile);
+            try std.testing.expectEqualStrings(Exlr8Hub.sha, record.revision);
+            try std.testing.expectEqual(@as(u32, 2), record.whole_files);
+
+            // A verified cached manifest and weights can be reused without another file request.
+            try std.testing.expectEqual(@as(u8, 0), try exlr8_pull.run(a, io, &out.writer, &err_out.writer, &env, "Org/Flash", .{ .profile = "bit262", .node = .{}, .dir = root }));
+            try std.testing.expectEqual(@as(u32, 2), server.bulk_requests.load(.monotonic));
+        }
+        try std.testing.expectEqual(case.manifest_requests, server.manifest_requests.load(.monotonic));
+    }
 }
 
 test "pull downloads, verifies, retries a cut body, resumes and refuses a family Zig cannot serve" {
@@ -77,6 +187,19 @@ test "pull downloads, verifies, retries a cut body, resumes and refuses a family
     try std.testing.expectEqual(@as(u32, 2), fake_hub.weight_requests.load(.monotonic));
     const resumed = try std.Io.Dir.cwd().readFileAlloc(io, weights_link, a, .limited(1 << 20));
     try std.testing.expectEqualSlices(u8, FakeHub.weights_body, resumed);
+
+    // A stop before publishing leaves a complete staged blob. Only verified bytes can skip the GET.
+    const partial = try std.fmt.allocPrint(a, "{s}.incomplete", .{blob_path});
+    const corrupt = try a.dupe(u8, FakeHub.weights_body);
+    corrupt[corrupt.len - 1] ^= 1;
+    for ([_][]const u8{ FakeHub.weights_body, corrupt }, [_]u32{ 2, 3 }) |bytes, expected_gets| {
+        try std.Io.Dir.cwd().deleteFile(io, blob_path);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = partial, .data = bytes });
+        try std.testing.expectEqual(@as(u8, 0), try pull.run(a, io, &out3.writer, &err_out.writer, &env, root, "Org/Flash"));
+        try std.testing.expectEqual(expected_gets, fake_hub.weight_requests.load(.monotonic));
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, partial, .{}));
+        try std.testing.expectEqualSlices(u8, FakeHub.weights_body, try std.Io.Dir.cwd().readFileAlloc(io, weights_link, a, .limited(1 << 20)));
+    }
 
     // A family Zig cannot serve is refused with the 0.6 line, after the config check only.
     var refused_out: std.Io.Writer.Allocating = .init(a);
@@ -242,11 +365,13 @@ test "security: a hub response cannot write beyond the manifest file size" {
     var client = @import("pull_http.zig").client(a, io);
     defer client.deinit();
     var out: std.Io.Writer.Allocating = .init(a);
-    try std.testing.expectError(error.SizeMismatch, single.downloadRetrying(a, io, &client, .{}, &out.writer, url, dir, .{
+    const overflow_entry: single.Entry = .{
         .path = "overflow.bin",
         .size = 8,
-    }));
-    const partial = try std.fs.path.join(a, &.{ dir, "overflow.bin.incomplete" });
+        .git_sha1 = @splat(0xaa),
+    };
+    try std.testing.expectError(error.SizeMismatch, single.downloadRetrying(a, io, &client, .{}, &out.writer, url, dir, overflow_entry));
+    const partial = try std.fmt.allocPrint(a, "{s}.incomplete", .{try std.fs.path.join(a, &.{ dir, try single.blobName(a, overflow_entry) })});
     const written = single.fileStat(io, partial) catch |err| switch (err) {
         error.FileNotFound => 0,
         else => return err,
@@ -304,6 +429,16 @@ test "security: a hub tree path TensorFold reserves is refused, naming the path 
     // the planted name is not linked into the snapshot
     const planted = try std.fs.path.join(a, &.{ root, "models--Org--Reserved/snapshots/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee5/.tensorfold-save-pending" });
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, planted, .{}));
+
+    var out_u: std.Io.Writer.Allocating = .init(a);
+    var err_u: std.Io.Writer.Allocating = .init(a);
+    try std.testing.expectEqual(@as(u8, 1), try pull.run(a, io, &out_u.writer, &err_u.writer, &env, root, "Org/ReservedUnicode"));
+    try std.testing.expect(std.mem.indexOf(u8, err_u.written(), "reserves") != null);
+
+    var out_a: std.Io.Writer.Allocating = .init(a);
+    var err_a: std.Io.Writer.Allocating = .init(a);
+    try std.testing.expectEqual(@as(u8, 1), try pull.run(a, io, &out_a.writer, &err_a.writer, &env, root, "Org/AliasConfig"));
+    try std.testing.expect(std.mem.indexOf(u8, err_a.written(), "unsafe file path") != null);
 }
 
 test "pull refuses cache mutation while rm holds the cache directory" {
@@ -326,4 +461,106 @@ test "pull refuses cache mutation while rm holds the cache directory" {
     try std.testing.expect(std.mem.indexOf(u8, err.written(), "cache") != null);
     try std.testing.expect(std.mem.indexOf(u8, err.written(), "Busy") != null);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, try std.fs.path.join(a, &.{ root, "models--Org--Flash" }), .{}));
+}
+
+const ParamsHub = struct {
+    fake: FakeHub,
+    params_body: []const u8,
+    params_oid: [40]u8,
+    tekken_body: []const u8 = "{}",
+    tekken_oid: [40]u8,
+    bulk_requests: std.atomic.Value(u32) = .init(0),
+
+    const sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2";
+    const prefix = "/Org/NemoParams/resolve/" ++ sha ++ "/";
+
+    fn route(fake: *FakeHub, conn: std.Io.net.Stream, head: []const u8) ?bool {
+        const self: *ParamsHub = @fieldParentPtr("fake", fake);
+        var fields = std.mem.tokenizeScalar(u8, head, ' ');
+        _ = fields.next();
+        const path = fields.next() orelse return false;
+        if (std.mem.eql(u8, path, "/api/models/Org/NemoParams/revision/main")) {
+            fake.respond(conn, "{\"sha\":\"" ++ sha ++ "\"}");
+            return true;
+        }
+        if (std.mem.startsWith(u8, path, "/api/models/Org/NemoParams/tree/" ++ sha ++ "?")) {
+            var buf: [1024]u8 = undefined;
+            fake.respond(conn, std.fmt.bufPrint(&buf,
+                \\[
+                \\  {{"type":"file","path":"params.json","size":{d},"oid":"{s}"}},
+                \\  {{"type":"file","path":"tekken.json","size":{d},"oid":"{s}"}},
+                \\  {{"type":"file","path":"consolidated-00001.safetensors","size":{d},"lfs":{{"oid":"{s}"}}}}
+                \\]
+            , .{
+                self.params_body.len, self.params_oid,
+                self.tekken_body.len, self.tekken_oid,
+                fake.weights.len,     fake.weights_sha_hex,
+            }) catch return false);
+            return true;
+        }
+        if (std.mem.eql(u8, path, prefix ++ "params.json")) {
+            fake.respond(conn, self.params_body);
+            return true;
+        }
+        if (std.mem.eql(u8, path, prefix ++ "tekken.json")) {
+            fake.respond(conn, self.tekken_body);
+            return true;
+        }
+        if (std.mem.startsWith(u8, path, prefix)) {
+            _ = self.bulk_requests.fetchAdd(1, .monotonic);
+            fake.respond(conn, fake.weights);
+            return true;
+        }
+        return null;
+    }
+};
+
+test "pull admits raw Mistral 5 params.json checkpoints without config.json and refuses non-Mistral params.json" {
+    var client_io: TestClient = undefined;
+    client_io.init();
+    defer client_io.deinit();
+    var arena = std.heap.ArenaAllocator.init(client_io.allocator());
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = client_io.io();
+
+    const hub = @import("hub.zig");
+    const m5_params = "{\"dim\":4096,\"hybrid_layer_pattern\":\"M-M*E\",\"gdp\":{\"n_qk_heads\":32}}";
+    const has_m5 = hub.family("mistral_large5") != null;
+    const cases = [_]struct { body: []const u8, conv: bool = false, ok: bool, expect_err: ?[]const u8 }{
+        .{ .body = m5_params, .ok = has_m5, .expect_err = if (has_m5) null else "model_type mistral_large5" },
+        .{ .body = m5_params, .conv = true, .ok = true, .expect_err = null },
+        .{ .body = "{\"dim\":4096}", .ok = false, .expect_err = "not a supported Mistral 5" },
+        .{ .body = "not-json", .ok = false, .expect_err = "params.json must be a JSON object" },
+    };
+    for (cases, 0..) |case, i| {
+        const root = try std.fmt.allocPrint(a, ".tf-pull-params-{d}-{d}", .{ std.Io.Clock.awake.now(io).toNanoseconds(), i });
+        defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+        var server: ParamsHub = .{
+            .fake = FakeHub.open() catch return error.SkipZigTest,
+            .params_body = case.body,
+            .params_oid = FakeHub.gitHex(case.body),
+            .tekken_oid = FakeHub.gitHex("{}"),
+        };
+        server.fake.route = ParamsHub.route;
+        server.fake.start();
+        defer server.fake.stopServer();
+        const env = try testEnv(a, try server.fake.endpoint(a));
+        var out: std.Io.Writer.Allocating = .init(a);
+        var err_out: std.Io.Writer.Allocating = .init(a);
+        const rc = if (case.conv)
+            try pull.runForConversion(a, io, &out.writer, &err_out.writer, &env, root, "Org/NemoParams")
+        else
+            try pull.run(a, io, &out.writer, &err_out.writer, &env, root, "Org/NemoParams");
+        if (case.ok) {
+            try std.testing.expectEqual(@as(u8, 0), rc);
+            try std.testing.expect(std.mem.indexOf(u8, out.written(), "mistral_large5") != null);
+            const snap_params = try std.fs.path.join(a, &.{ root, "models--Org--NemoParams/snapshots/" ++ ParamsHub.sha ++ "/params.json" });
+            try std.Io.Dir.cwd().access(io, snap_params, .{});
+        } else {
+            try std.testing.expectEqual(@as(u8, 1), rc);
+            try std.testing.expect(std.mem.indexOf(u8, err_out.written(), case.expect_err.?) != null);
+            try std.testing.expectEqual(@as(u32, 0), server.bulk_requests.load(.monotonic));
+        }
+    }
 }

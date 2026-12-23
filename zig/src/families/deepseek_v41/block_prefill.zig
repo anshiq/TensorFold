@@ -70,10 +70,20 @@ pub const Seg = struct {
     short: bool = false,
     /// CED replay's passes (`emitReplay`, ced.zig); `.whole`: a full segment
     part: Part = .whole,
+    /// a decoder pass's first visible position, every row (TF_DSV41_PREFILL=cone's); null: the pass's first row
+    lo: ?i64 = null,
     multi: ?[]const Span = null, // a multi-segment run: core and compressor a segment at a time (glue "pf_seg")
     sent_attn: bool = false, // TF_DSV41_PF_OVERLAP: the partial already went out in pieces; no whole exchange
     sent_moe: bool = false,
     pend: i64 = 0, // TF_DSV41_PF_OVERLAP_SITE: the last exchange's k side pieces (marks 1..k); 0: none pending
+    pdl: bool = false,
+
+    /// Whether prefill attention Triton kernels request PDL (opt-in, off by default): `e.o.pdl` if present, or `s.pdl`.
+    pub fn pdlEnabled(s: *const Seg) bool {
+        const O = @TypeOf(s.e.o);
+        if (@hasField(O, "pdl")) return s.e.o.pdl or s.pdl;
+        return s.pdl;
+    }
 
     // -- TF_DSV41_PF_OVERLAP: the exchanges in row pieces, overlapped with their producers' next piece -------------
 
@@ -304,8 +314,8 @@ pub const Seg = struct {
             }
             try s.leave(n);
         } else if (s.part == .decoder) {
-            // decoder replay: every row's window starts at R0 (ctx.lo); the entering rows come from the stash
-            try e.glue("positions", &.{ try pos(e), try e.buf("w.pos64", .{}, .i64, &.{n}), try e.buf("w.lo", .{}, .i32, &.{n}), .{ .i = e.start } });
+            // decoder replay: each row's window from R0 (ctx.lo; a cone pass's: s.lo), the entering rows from the stash
+            try e.glue("positions", &.{ try pos(e), try e.buf("w.pos64", .{}, .i64, &.{n}), try e.buf("w.lo", .{}, .i32, &.{n}), .{ .i = s.lo orelse e.start } });
             const st = try stashArgs(e);
             try e.glue("ced_load", &st);
         } else if (s.multi != null) {
@@ -373,7 +383,7 @@ pub const Seg = struct {
 /// The CED stash glue's tensors: the run's streams, normed input and coefficients, then the ring's roles.
 pub fn stashArgs(e: *E) ![10]Arg {
     const D: i64 = e.cfg.hidden;
-    const R: i64 = ced.ring;
+    const R: i64 = e.o.stash_rows;
     const c = try Seg.coefs(e, e.coef);
     const x = try e.streams();
     const r0 = e.row0;
@@ -402,6 +412,7 @@ pub const planRuns = block_prefill_emit.planRuns;
 pub const Part = enum { whole, encoder, decoder };
 
 pub const emitReplay = block_prefill_emit.emitReplay;
+pub const emitCone = block_prefill_emit.emitCone;
 pub const emitPrefill = block_prefill_emit.emitPrefill;
 pub const tbo_min = block_prefill_emit.tbo_min;
 pub const own_scratch = block_prefill_emit.own_scratch;
@@ -411,3 +422,16 @@ pub const Keep = block_prefill_emit.Keep;
 pub const ownCalls = block_prefill_emit.ownCalls;
 pub const ownCallsKeep = block_prefill_emit.ownCallsKeep;
 pub const emitTbo = block_prefill_emit.emitTbo;
+
+test "prefill overlap keeps main rank eligibility and opt-in PDL defaults off" {
+    const cfg: Config = .{};
+    var w: block.Widths = .{};
+    for ([_]struct { world: u32, want: i64 }{ .{ .world = 1, .want = 1 }, .{ .world = 2, .want = 4 }, .{ .world = 4, .want = 1 } }) |case| {
+        var e: E = .{ .a = std.testing.allocator, .cfg = &cfg, .w = &w, .o = .{ .world = case.world, .branches = true, .pf_overlap = 4 }, .n = 2048, .start = 0 };
+        var seg: Seg = .{ .e = &e, .staged = false, .ring = 256 };
+        try std.testing.expectEqual(case.want, seg.pieces());
+        try std.testing.expect(!seg.pdlEnabled());
+        seg.pdl = true;
+        try std.testing.expect(seg.pdlEnabled());
+    }
+}

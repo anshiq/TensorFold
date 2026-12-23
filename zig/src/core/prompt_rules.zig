@@ -2,6 +2,7 @@
 pub const Rules = struct {
     /// Tokens past the position a state read (Flash Next's MTP head keys row at-1 with token at: 1).
     lookahead: u32 = 0,
+    edit_cache: ?bool = null,
     /// Prompt kernels that change arithmetic with a chunk's rows: resume and keep only at the request's chunk starts.
     planned: bool = false,
     /// A planned family's own zero-anchored chunk rows, its starts when a request names none (0: none).
@@ -20,6 +21,8 @@ pub const Rules = struct {
     warm: enum { off, on, waits } = .off,
     /// A warm pass keeps its end only where `usable` resumes it; its marks still keep (false: any end, as before).
     warm_usable: bool = false,
+    /// Planned stores may resume arbitrary kept endpoints only when device-qualified.
+    any_endpoint: bool = false,
     /// A paged store (prompt_radix.zig): the tokens a page holds, where its marks and resumes sit (0: not paged).
     page: u32 = 0,
     /// Keep the prompt's last page for a later turn whose history it did not name (unpaged: last chunk, none named).
@@ -38,4 +41,20 @@ pub const Rules = struct {
     intermediate_min: u32 = 32768,
     /// Message starts a request keeps states at, latest first; the rewind moves to its message's start (0: off).
     message_starts: u8 = 0,
+    /// Reserve part of the message-start cap for the earliest eligible starts after the head (0: latest only).
+    head_message_starts: u8 = 0,
+    /// Minimum surviving tail tokens after the last deleted span for zero-RoPE KV splice (0: off; Inkling2: 1027).
+    splice_min_tail: u32 = 0,
+    /// Opt-in 0-length hole parity gate: route exact prefix hits through copy-on-write splice([at/2, at/2)).
+    splice_zero_test: bool = false,
+    /// Lossless KV compression for RAM and disk prompt cache (default off; TF_KV_COMPRESS_LOSSLESS=1 opts in).
+    lossless_compress: bool = false,
+    /// Token IDs that open a reasoning block (e.g. `<think>`, `[THINK]`) for pre-reasoning prefix anchoring.
+    reasoning_open_tokens: []const u32 = &.{},
+    /// True when the chat template preserves `0..history` as an exact prefix after stripping prior reasoning.
+    reasoning_strip_preserves_prefix: bool = false,
+    /// Minimum marginal new prefill tokens before paying an interior split+copy (0 uses `min_gap`).
+    min_interior_split_gain: u32 = 0,
+    /// Linear split+copy cost weight in permille of anchor position (50 = 5% of anchor; 0 disables linear deferral).
+    split_copy_cost_permille: u16 = 50,
 };

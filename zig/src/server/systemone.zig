@@ -35,6 +35,7 @@ const Question = struct {
 const Code = struct { text: []const u8, id: u32 };
 
 pub fn post(srv: *Server, conn: *Conn, a: Allocator) void {
+    if (@import("nemotron_systemone.zig").serves(srv)) return @import("nemotron_systemone.zig").post(srv, conn, a);
     // a readout engine (Clef's joint schema head) answers through its head, not through option tokens
     if (srv.info.readouts != null) return @import("clef_systemone.zig").post(srv, conn, a);
     if (srv.engine.vtable.score == null) { // an engine that does not decide serves no such path
@@ -43,7 +44,7 @@ pub fn post(srv: *Server, conn: *Conn, a: Allocator) void {
     }
     var cx: Cx = .{ .a = a };
     const payload = blk: {
-        const raw = http_body.readJson(conn, &cx) catch break :blk null;
+        const raw = http_body.readJsonMax(conn, &cx, srv.picturesBodyLimit(http_body.limit)) catch break :blk null;
         if (raw != .object) {
             _ = cx.refuse("request body must be an object") catch {};
             break :blk null;
@@ -78,7 +79,7 @@ pub fn reply(srv: *Server, cx: *Cx, body: Value) errors.Refused!Value {
     var f: Format = .{ .srv = srv, .cx = cx, .one = .init(cx.a) };
     // with pictures the head and the state are encoded apart, the pictures' tokens between them (the processor's ids)
     const head = if (seen.urls.len > 0) try f.encode(bos ++ im_start ++ "user\n") else &.{};
-    const trunk = if (seen.urls.len > 0) try std.mem.concat(cx.a, u32, &.{ head, try f.encode(try prefix(cx.a, seen.state, false)) }) else try f.encode(try prefix(cx.a, seen.state, true));
+    const trunk = if (seen.urls.len > 0) try std.mem.concat(cx.a, u32, &.{ head, try f.encode(try prefix(cx, seen.state, false)) }) else try f.encode(try prefix(cx, seen.state, true));
     const codes = try cx.a.alloc([]const Code, questions.len);
     const branches = try cx.a.alloc([]const u32, questions.len);
     for (questions, codes, branches) |q, *c, *b| {
@@ -292,10 +293,70 @@ fn pool(a: Allocator, i: usize) Allocator.Error!?[]const u8 {
     return null;
 }
 
-fn prefix(a: Allocator, state: Value, head: bool) Allocator.Error![]const u8 {
-    var out: std.Io.Writer.Allocating = .init(a);
+pub const max_prefix_bytes: usize = http_body.limit;
+
+fn prefix(cx: *Cx, state: Value, head: bool) errors.Refused![]const u8 {
+    const exact = measurePrefix(state, head, max_prefix_bytes) catch
+        return cx.fail(.context_length, "formatted decision state exceeds the {d}-byte limit", .{max_prefix_bytes});
+    var out: std.Io.Writer.Allocating = try .initCapacity(cx.a, exact);
     writePrefix(&out.writer, state, head) catch return error.OutOfMemory;
     return out.toOwnedSlice();
+}
+
+fn addBytes(total: *usize, n: usize, limit: usize) error{StateTooLarge}!void {
+    if (n > limit - total.*) return error.StateTooLarge;
+    total.* += n;
+}
+
+fn jsonStringBytes(s: []const u8) usize {
+    var n: usize = 2;
+    for (s) |c| n += switch (c) {
+        '"', '\\', '\n', '\r', '\t', 8, 12 => 2,
+        else => if (c < 0x20) 6 else 1,
+    };
+    return n;
+}
+
+fn measurePrefix(state: Value, head: bool, limit: usize) error{StateTooLarge}!usize {
+    var total: usize = 0;
+    if (head) try addBytes(&total, (bos ++ im_start ++ "user\n").len, limit);
+    if (state == .null) return total;
+    if (state == .string) try addBytes(&total, state.string.len, limit) else try measureIndented(state, 0, &total, limit);
+    try addBytes(&total, "\n\n\nQUESTION:\n".len, limit);
+    return total;
+}
+
+fn measureIndented(v: Value, level: usize, total: *usize, limit: usize) error{StateTooLarge}!void {
+    switch (v) {
+        .array => |items| {
+            if (items.len == 0) return addBytes(total, 2, limit);
+            try addBytes(total, 1, limit);
+            for (items, 0..) |item, i| {
+                try addBytes(total, (if (i > 0) @as(usize, 2) else 1) + 2 * (level + 1), limit);
+                try measureIndented(item, level + 1, total, limit);
+            }
+            try addBytes(total, 2 + 2 * level, limit);
+        },
+        .object => |obj| {
+            if (obj.count() == 0) return addBytes(total, 2, limit);
+            try addBytes(total, 1, limit);
+            for (obj.keys(), obj.values(), 0..) |k, item, i| {
+                try addBytes(total, (if (i > 0) @as(usize, 2) else 1) + 2 * (level + 1), limit);
+                try addBytes(total, jsonStringBytes(k), limit);
+                try addBytes(total, 2, limit);
+                try measureIndented(item, level + 1, total, limit);
+            }
+            try addBytes(total, 2 + 2 * level, limit);
+        },
+        .string => |s| try addBytes(total, jsonStringBytes(s), limit),
+        .int => |t| try addBytes(total, t.len, limit),
+        else => {
+            var buf: [48]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&buf);
+            json.write(&w, v, .{ .ascii = false }) catch return error.StateTooLarge;
+            try addBytes(total, w.buffered().len, limit);
+        },
+    }
 }
 
 fn writePrefix(w: *std.Io.Writer, state: Value, head: bool) std.Io.Writer.Error!void {
@@ -390,12 +451,18 @@ fn scoreAll(srv: *Server, cx: *Cx, trunk: api.Decision, branches: []const []cons
     const logits = try cx.a.alloc(f64, labels.items.len);
     @memset(logits, 0);
     if (srv.engine.vtable.decide != null) {
+        const img_limits = srv.imageLimits(null);
         var d = trunk;
         d.arena = cx.a;
+        d.max_image_bytes = img_limits.bytes.each;
+        d.max_request_bytes = img_limits.bytes.total;
+        d.max_request_pixels = img_limits.request_pixels;
         d.branches = branches;
         d.counts = counts;
         d.labels = labels.items;
         d.logits = logits;
+        const limit_scope = @import("sys").picture_limits.enter(img_limits.scopedLimits());
+        defer limit_scope.deinit();
         srv.engine.decide(&d) catch |e| switch (e) {
             error.Refused => return cx.refuse(d.problem),
             else => return cx.fail(.server, "decision scoring failed", .{}),

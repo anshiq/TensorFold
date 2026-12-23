@@ -34,15 +34,37 @@ pub const Options = struct {
     carve: ?*cuda.Carveout = null,
 };
 
-/// TF_DSV41_POOL_TOKENS / TF_DSV41_KV_SPLIT / TF_DSV41_KV_SPLIT_UNION_MIB (null: no pool, the contiguous slot).
+/// TF_DSV41_KV_SPLIT: defaults on for TP > 1 unless piece-runs/TBO opt out; explicit 1 on TP = 1 refuses.
+pub fn splitFromEnv(world: u32) !bool {
+    const e = @import("sys").environment;
+    const raw = e.rawText("TF_DSV41_KV_SPLIT");
+    if (raw != null and std.mem.trim(u8, raw.?, " \t\r\n").len > 0) {
+        const split = try e.read(bool, "TF_DSV41_KV_SPLIT", false);
+        if (split and world < 2) return error.SplitNeedsTp;
+        return split;
+    }
+    if (world < 2) return false;
+    const piece_runs = e.read(bool, "TF_DSV41_PIECE_RUNS", false) catch false;
+    const pf_tbo = e.read(bool, "TF_DSV41_PF_TBO", false) catch false;
+    return !piece_runs and !pf_tbo;
+}
+
+/// Rounds explicit pool token count up to a multiple of `unit`, failing cleanly on u64 overflow.
+pub fn roundPoolTokens(tokens: u64, unit: u64) !u64 {
+    if (unit == 0) return error.InvalidEnvironment;
+    const pages = std.math.divCeil(u64, tokens, unit) catch return error.InvalidEnvironment;
+    return std.math.mul(u64, pages, unit) catch return error.InvalidEnvironment;
+}
+
+/// TF_DSV41_POOL_TOKENS / TF_DSV41_KV_SPLIT / TF_DSV41_KV_SPLIT_UNION_MIB (null: unset or 0, no explicit pool).
 pub fn optionsFromEnv(capacity: u64, world: u32) !?Options {
     const tokens = (try @import("sys").environment.read(?u64, "TF_DSV41_POOL_TOKENS", null)) orelse return null;
-    const split = try @import("sys").environment.read(bool, "TF_DSV41_KV_SPLIT", false);
-    if (split and world < 2) return error.SplitNeedsTp;
+    if (tokens == 0) return null;
+    const split = try splitFromEnv(world);
     const mib = try @import("sys").environment.read(u64, "TF_DSV41_KV_SPLIT_UNION_MIB", 128);
     // pool settings: rounded up to whole pages of every residue
-    const unit: u64 = 256 * @as(u64, world);
-    return .{ .tokens = (tokens + unit - 1) / unit * unit, .split = split, .capacity = capacity, .union_cap = mib << 20 };
+    const unit: u64 = 256 * @as(u64, if (split) world else 1);
+    return .{ .tokens = try roundPoolTokens(tokens, unit), .split = split, .capacity = capacity, .union_cap = mib << 20 };
 }
 
 /// TF_CUDA_CARVEOUT=1 from the card or a lending daemon: the pool's family tensors go there first; null off.
@@ -177,24 +199,30 @@ pub const Kv = struct {
     lens: ?cuda.DeviceBuffer = null,
     /// TF_DSV41_KV_SPLIT_DEDUP's map and scratch (kv/split.zig Dedup)
     dedup: ?cuda.DeviceBuffer = null,
+    /// Every rank's selections for packed exchanges (kv/split.zig Agree)
+    agree: ?cuda.DeviceBuffer = null,
     /// TF_DSV41_KV_SPLIT_HISTORY: a union that fits the cap sends the slot's owned rows (kv/split.zig HistArgs)
     hist: bool = false,
     stats: Stats = .{},
     /// the last union's row blocks when it took several (empty: one block); longpf.zig exchanges them block by block
     blocks: std.ArrayList(kv.split.Block) = .empty,
     block_phys: std.ArrayList(u32) = .empty,
-    union_at: struct { comp: u64 = 0, send: u64 = 0, recv: u64 = 0 } = .{},
+    union_at: UnionBuffers = .{},
     /// a union's pinned staging: the selection read back, the tokens and rows sent up (reused after the next drain)
     pin_sel: ?cuda.HostBuffer = null,
     pin_up: ?cuda.HostBuffer = null,
 
-    pub const Stats = struct { dense: u64 = 0, unions: u64 = 0, union_rows_max: u64 = 0, bytes: u64 = 0 };
+    pub const Stats = struct { dense: u64 = 0, unions: u64 = 0, union_rows_max: u64 = 0, bytes: u64 = 0, union_padding_saved: u64 = 0 };
+    const UnionBuffers = struct { comp: u64 = 0, send: u64 = 0, recv: u64 = 0, selection_agreed: bool = false };
 
     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, ctx: *const cuda.Context, cfg: *const Config, o: Options, runner: *run.Runner, comm: tp.collective.Collective) !*Kv {
         const world: u32 = @intCast(comm.world());
         const k = try gpa.create(Kv);
         errdefer gpa.destroy(k);
         k.* = .{ .gpa = gpa, .layout = try kv.Layout.fromConfig(cfg, .{ .split = o.split and world > 1 }), .pool = undefined, .dev = undefined, .slot = undefined, .opts = o, .world = world, .rank = @intCast(comm.rank()), .comm = comm, .runner = runner };
+        errdefer if (k.lens) |*b| b.free();
+        errdefer if (k.dedup) |*b| b.free();
+        errdefer if (k.agree) |*b| b.free();
         k.pool = try poolOf(gpa, &k.layout, o.tokens, k.rank, world);
         errdefer k.pool.deinit();
         k.slots = try gpa.alloc(*sessions.Slot, @max(o.slots, 1));
@@ -203,6 +231,7 @@ pub const Kv = struct {
         k.slot = k.slots[0];
         k.dev = try kv.DevicePool.init(gpa, d, ctx, &k.pool, runner.stream, @intCast(k.slots.len), k.slot.max_pages, o.carve);
         errdefer k.dev.deinit();
+        k.dev.skip_clean_sync = try kv.device.skipCleanSyncOn();
         if (o.carve != null and !quiet) k.logCarved();
         k.ops = .{ .r = runner };
         if (k.layout.opts.split) {
@@ -210,15 +239,26 @@ pub const Kv = struct {
             // the compact mode's transport agreement happens here, once, outside any graph
             k.x = try kv.split.Exchange.init(comm, k.ops.kernels(), try kv.split.compactMode());
             if ((try kv.split.dedupOn())) try k.initDedup(d, cfg.index_topk);
-            if ((try kv.split.historyOn())) {
-                if (runner.kernels.ops.kv_hist == null) {
-                    std.log.err("[tensorfold] TF_DSV41_KV_SPLIT_HISTORY=1: the kvsplit fatbin has no history kernels (rebuild it)", .{});
+            if (k.x.compact != .off) try k.initAgree(d, cfg.index_topk);
+            if (try kv.split.historyOn()) {
+                if (runner.kernels.ops.kv_hist != null) {
+                    k.hist = true;
+                } else if (kv.split.historyExplicit()) {
+                    if (!quiet) std.log.err("[tensorfold] TF_DSV41_KV_SPLIT_HISTORY=1: kvsplit lacks history kernels", .{});
                     return error.MissingKernel;
                 }
-                k.hist = true;
             }
         }
         return k;
+    }
+
+    /// Every rank's selection of a row window (64 rows, the row graphs' cap; a larger window exchanges dense).
+    fn initAgree(k: *Kv, d: *const cuda.Driver, topk: u32) !void {
+        const entries = 64 * @as(u64, topk);
+        const buf = try cuda.DeviceBuffer.alloc(d, @intCast(4 * entries * k.world));
+        k.agree = buf;
+        k.x.agree = .{ .buf = buf.ptr, .entries = entries };
+        if (k.rank == 0) std.log.info("[tensorfold] split KV agree: rank 0's selection packed ({d} KiB)", .{buf.len >> 10});
     }
 
     /// The dedup scratch: a key map over every slot's rows (ratio 1), INT_MAX; entries for 64 rows (wider: no dedup).
@@ -261,6 +301,7 @@ pub const Kv = struct {
         if (k.phys) |*b| b.free();
         if (k.lens) |*b| b.free();
         if (k.dedup) |*b| b.free();
+        if (k.agree) |*b| b.free();
         if (k.pin_sel) |*b| b.free();
         if (k.pin_up) |*b| b.free();
         k.dev.deinit();
@@ -382,10 +423,17 @@ pub const Kv = struct {
             const m = kv.split.historyRows(k.slot.len, a.psh, k.world);
             if (m > 0 and m <= k.opts.union_cap / ((@as(u64, k.world) + 1) * block.Pool.row_bytes)) return k.historyOf(r, a, n, kk, m);
         }
-        // the drain also ends the last union's async uploads, so its pinned staging is free again
+        const entries = n * kk;
+        const selected = try r.tensorAddr(a.sel);
+        const gathered = try k.x.gatherUnionSelection(selected, entries, r.stream.handle);
+        // the drain completes the selection gather and the last union's async uploads
         try r.stream.synchronize();
-        const sel = (try pinned(r.d, &k.pin_sel, n * kk * 4)).slice(i32)[0 .. n * kk];
-        try cuda.DeviceBuffer.download(.{ .d = r.d, .ptr = try r.tensorAddr(a.sel), .len = sel.len * 4 }, 0, std.mem.sliceAsBytes(sel));
+        if (gathered != null) try k.comm.check();
+        const read_entries = if (gathered != null) entries * k.world else entries;
+        const readback = (try pinned(r.d, &k.pin_sel, 4 * read_entries)).slice(i32)[0..read_entries];
+        try cuda.DeviceBuffer.download(.{ .d = r.d, .ptr = gathered orelse selected, .len = 4 * read_entries }, 0, std.mem.sliceAsBytes(readback));
+        const sel = if (gathered != null) try kv.split.agreedUnionSelection(readback, entries) else readback;
+        const buf: UnionBuffers = .{ .comp = a.comp, .send = a.send, .recv = a.recv, .selection_agreed = gathered != null };
         const table = try k.gpa.alloc(u32, k.slot.max_pages);
         defer k.gpa.free(table);
         for (table, 0..) |*t, i| t.* = k.slot.localTableAt(@intCast(i));
@@ -395,22 +443,23 @@ pub const Kv = struct {
             blocks.deinit(k.gpa);
         }
         try kv.split.planUnion(k.gpa, .{ .sel = sel, .k = kk, .table = table, .psh = a.psh, .world = k.world, .rank = k.rank, .row_bytes = block.Pool.row_bytes, .cap = k.opts.union_cap }, &blocks);
-        if (blocks.items.len != 1) return k.keepBlocks(r, a.comp, a.send, a.recv, a.tok, kk, &blocks);
+        if (blocks.items.len != 1) return k.keepBlocks(r, buf, a.tok, kk, &blocks);
         const b = blocks.items[0];
-        if (k.phys == null or k.phys.?.len < 4 * b.phys.len) {
+        const lengths = k.x.unionLengths(b, block.Pool.row_bytes, buf.selection_agreed);
+        const phys_words = b.phys.len + if (lengths != null) @as(usize, k.world) else 0;
+        if (k.phys == null or k.phys.?.len < 4 * phys_words) {
             if (k.phys) |*p| p.free();
             k.phys = null;
-            k.phys = try cuda.DeviceBuffer.alloc(r.d, @max(4 * b.phys.len, 256));
+            k.phys = try cuda.DeviceBuffer.alloc(r.d, @max(4 * phys_words, 256));
         }
-        const up = (try pinned(r.d, &k.pin_up, 4 * (b.phys.len + b.tokens.len))).slice(u32);
+        const up = (try pinned(r.d, &k.pin_up, 4 * (phys_words + b.tokens.len))).slice(u32);
         @memcpy(up[0..b.phys.len], b.phys);
-        @memcpy(up[b.phys.len..][0..b.tokens.len], std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(b.tokens)));
-        try cuda.DeviceBuffer.uploadAsync(k.phys.?, 0, std.mem.sliceAsBytes(up[0..b.phys.len]), r.stream.handle);
-        try cuda.DeviceBuffer.uploadAsync(.{ .d = r.d, .ptr = a.tok, .len = 4 * b.tokens.len }, 0, std.mem.sliceAsBytes(up[b.phys.len..][0..b.tokens.len]), r.stream.handle);
-        try k.x.unionBlock(a.comp, block.Pool.row_bytes, k.phys.?.ptr, b.m, a.send, a.recv, r.stream.handle);
-        k.stats.unions += 1;
-        k.stats.union_rows_max = @max(k.stats.union_rows_max, @as(u64, b.m) * k.world);
-        k.stats.bytes += @as(u64, b.m) * block.Pool.row_bytes * k.world;
+        if (lengths) |l| @memcpy(up[b.phys.len..phys_words], l.lengths[0..k.world]);
+        const token_words = up[phys_words..][0..b.tokens.len];
+        @memcpy(token_words, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(b.tokens)));
+        try cuda.DeviceBuffer.uploadAsync(k.phys.?, 0, std.mem.sliceAsBytes(up[0..phys_words]), r.stream.handle);
+        try cuda.DeviceBuffer.uploadAsync(.{ .d = r.d, .ptr = a.tok, .len = 4 * b.tokens.len }, 0, std.mem.sliceAsBytes(token_words), r.stream.handle);
+        try k.sendUnion(r, buf, b, k.phys.?.ptr, lengths);
     }
 
     /// The union by history (TF_DSV41_KV_SPLIT_HISTORY): no selection read back, no plan, no drain; M rows an owner.
@@ -431,9 +480,7 @@ pub const Kv = struct {
             .tok = a.tok,
         };
         try k.x.history(h, a.recv, r.stream.handle);
-        k.stats.unions += 1;
-        k.stats.union_rows_max = @max(k.stats.union_rows_max, @as(u64, m) * k.world);
-        k.stats.bytes += @as(u64, m) * block.Pool.row_bytes * k.world;
+        k.recordUnion(m, null);
     }
 
     /// A pinned staging buffer of at least `len` bytes (grown, never shrunk).
@@ -451,10 +498,11 @@ pub const Kv = struct {
     }
 
     /// A union of several row blocks: every block's rows and tokens uploaded once; exchanges wait for `fetchBlock`.
-    fn keepBlocks(k: *Kv, r: *run.Runner, comp: u64, send: u64, recv: u64, tok: u64, kk: u32, blocks: *std.ArrayList(kv.split.Block)) !void {
+    fn keepBlocks(k: *Kv, r: *run.Runner, buf: UnionBuffers, tok: u64, kk: u32, blocks: *std.ArrayList(kv.split.Block)) !void {
         k.block_phys.clearRetainingCapacity();
         for (blocks.items) |b| {
             try k.block_phys.appendSlice(k.gpa, b.phys);
+            if (k.x.unionLengths(b, block.Pool.row_bytes, buf.selection_agreed)) |l| try k.block_phys.appendSlice(k.gpa, l.lengths[0..k.world]);
             try cuda.DeviceBuffer.upload(.{ .d = r.d, .ptr = tok + 4 * @as(u64, b.a) * kk, .len = 4 * b.tokens.len }, 0, std.mem.sliceAsBytes(b.tokens));
         }
         const bytes = 4 * k.block_phys.items.len;
@@ -464,19 +512,36 @@ pub const Kv = struct {
             k.phys = try cuda.DeviceBuffer.alloc(r.d, @max(bytes, 256));
         }
         try cuda.DeviceBuffer.upload(k.phys.?, 0, std.mem.sliceAsBytes(k.block_phys.items));
-        k.union_at = .{ .comp = comp, .send = send, .recv = recv };
+        k.union_at = buf;
         std.mem.swap(std.ArrayList(kv.split.Block), &k.blocks, blocks);
     }
 
     /// Block j of the kept union: its rows from their owners into the receive buffer (on the compute stream).
     pub fn fetchBlock(k: *Kv, r: *run.Runner, j: usize) !void {
         var off: u64 = 0;
-        for (k.blocks.items[0..j]) |b| off += b.phys.len;
+        for (k.blocks.items[0..j]) |b| off += b.phys.len + if (k.x.unionLengths(b, block.Pool.row_bytes, k.union_at.selection_agreed) != null) @as(u64, k.world) else 0;
         const b = k.blocks.items[j];
-        try k.x.unionBlock(k.union_at.comp, block.Pool.row_bytes, k.phys.?.ptr + 4 * off, b.m, k.union_at.send, k.union_at.recv, r.stream.handle);
+        const lengths = k.x.unionLengths(b, block.Pool.row_bytes, k.union_at.selection_agreed);
+        try k.sendUnion(r, k.union_at, b, k.phys.?.ptr + 4 * off, lengths);
+    }
+
+    fn sendUnion(k: *Kv, r: *run.Runner, buf: UnionBuffers, b: kv.split.Block, phys: u64, lengths: ?kv.split.UnionLengths) !void {
+        if (lengths != null) {
+            try k.x.unionBlockCompact(buf.comp, block.Pool.row_bytes, phys, b, phys + 4 * b.phys.len, buf.send, buf.recv, r.stream.handle);
+        } else {
+            try k.x.unionBlock(buf.comp, block.Pool.row_bytes, phys, b.m, buf.send, buf.recv, r.stream.handle);
+        }
+        k.recordUnion(b.m, lengths);
+    }
+
+    fn recordUnion(k: *Kv, m: u32, lengths: ?kv.split.UnionLengths) void {
+        const rows = @as(u64, m) * k.world;
+        const padded = rows * block.Pool.row_bytes;
+        const actual = if (lengths) |l| l.bytes else padded;
         k.stats.unions += 1;
-        k.stats.union_rows_max = @max(k.stats.union_rows_max, @as(u64, b.m) * k.world);
-        k.stats.bytes += @as(u64, b.m) * block.Pool.row_bytes * k.world;
+        k.stats.union_rows_max = @max(k.stats.union_rows_max, rows);
+        k.stats.bytes += actual;
+        k.stats.union_padding_saved += padded - actual;
     }
 };
 

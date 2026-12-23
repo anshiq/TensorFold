@@ -4,7 +4,7 @@ const mtl = @import("metal");
 const sources = @import("kernel_sources");
 const x3 = @import("exl3_projection.zig");
 
-pub const dispatch = @import("exl3_fast_dispatch.zig");
+pub const dispatch = @import("core").exl3_fast_dispatch;
 pub const encode = @import("exl3_fast_encode.zig");
 
 pub const View = x3.View;
@@ -14,10 +14,10 @@ pub const Experts = x3.Experts;
 pub const ExpertDescriptor = x3.ExpertDescriptor;
 pub const format = x3.format;
 
-/// Bytes required for the 5-bucket indirect MoE dispatch plan (`TfMoePlan` in `exl3_fast_moe.metal`).
-pub const moe_plan_bytes: usize = 5504;
+/// Bytes required for the 6-bucket indirect MoE dispatch plan (`TfMoePlan` in `exl3_fast_moe.metal`).
+pub const moe_plan_bytes: usize = 18560;
 /// Maximum slot rows supported by `tf_exl3_fast_moe_plan`.
-pub const moe_plan_max_rows: usize = 224;
+pub const moe_plan_max_rows: usize = 768;
 
 pub const FastArgs = extern struct {
     k: u32,
@@ -95,16 +95,20 @@ pub const Pipelines = struct {
     narrow: [4][5]mtl.Pipeline,
     batched: [4]mtl.Pipeline,
     routed_narrow: mtl.Pipeline,
+    routed_narrow32: mtl.Pipeline,
     gateup_routes: mtl.Pipeline,
     moe_plan: mtl.Pipeline,
-    moe_buckets: [5]mtl.Pipeline,
-    moe128_buckets: [5]mtl.Pipeline,
+    moe_buckets: [6]mtl.Pipeline,
+    moe_multi_plan: mtl.Pipeline,
+    moe_multi_buckets: [5]mtl.Pipeline,
+    moe128_buckets: [6]mtl.Pipeline,
     moe128_direct: mtl.Pipeline,
     sgmm_prefill_16: mtl.Pipeline,
     sgmm_prefill_32: mtl.Pipeline,
     sgmm_prefill_64: mtl.Pipeline,
     rot_swiglu_prerotate: mtl.Pipeline,
     rot_combine: mtl.Pipeline,
+    rot_combpost: mtl.Pipeline,
     codebook_table: mtl.Buffer,
     prefer_moe128: bool,
     narrow_n: u32,
@@ -136,19 +140,26 @@ pub const Pipelines = struct {
         const batched_names = [4][:0]const u8{
             "tf_exl3_fast_batched_r2", "tf_exl3_fast_batched_r4", "tf_exl3_fast_batched_r5", "tf_exl3_fast_batched_r6",
         };
-        const moe_names = [5][:0]const u8{
-            "tf_exl3_fast_moe_h6_r1", "tf_exl3_fast_moe_h6_r4", "tf_exl3_fast_moe_h5_r4", "tf_exl3_fast_moe_h8_r4", "tf_exl3_fast_moe_other",
+        const moe_names = [6][:0]const u8{
+            "tf_exl3_fast_moe_h6_r1", "tf_exl3_fast_moe_h6_r4", "tf_exl3_fast_moe_h5_r4",
+            "tf_exl3_fast_moe_h8_r4", "tf_exl3_fast_moe_h4_r4", "tf_exl3_fast_moe_other",
         };
-        const moe128_names = [5][:0]const u8{
-            "tf_exl3_fast_moe128_h6_r1", "tf_exl3_fast_moe128_h6_r4", "tf_exl3_fast_moe128_h5_r4", "tf_exl3_fast_moe128_h8_r4", "tf_exl3_fast_moe128_other",
+        const moe128_names = [6][:0]const u8{
+            "tf_exl3_fast_moe128_h6_r1", "tf_exl3_fast_moe128_h6_r4", "tf_exl3_fast_moe128_h5_r4",
+            "tf_exl3_fast_moe128_h8_r4", "tf_exl3_fast_moe128_h4_r4", "tf_exl3_fast_moe128_other",
+        };
+        const moe_multi_names = [5][:0]const u8{
+            "tf_exl3_fast_moe_multi_r1_32", "tf_exl3_fast_moe_multi_h6_r4",
+            "tf_exl3_fast_moe_multi_h5_r4", "tf_exl3_fast_moe_multi_h8_r4",
+            "tf_exl3_fast_moe_multi_other",
         };
 
-        var loaded: [72]mtl.Pipeline = undefined;
+        var loaded: [80]mtl.Pipeline = undefined;
         var count: usize = 0;
         errdefer for (loaded[0..count]) |pipe| pipe.deinit();
 
         const one = struct {
-            fn f(dev: mtl.Device, l: mtl.Library, name: [:0]const u8, arr: *[72]mtl.Pipeline, n: *usize) !mtl.Pipeline {
+            fn f(dev: mtl.Device, l: mtl.Library, name: [:0]const u8, arr: *[80]mtl.Pipeline, n: *usize) !mtl.Pipeline {
                 const pipe = try mtl.Pipeline.init(dev, l, name, false);
                 arr[n.*] = pipe;
                 n.* += 1;
@@ -168,16 +179,20 @@ pub const Pipelines = struct {
         }
         for (0..4) |bi| p.batched[bi] = try one(device, lib, batched_names[bi], &loaded, &count);
         p.routed_narrow = try one(device, lib, "tf_exl3_fast_routed_narrow", &loaded, &count);
+        p.routed_narrow32 = try one(device, lib, "tf_exl3_fast_routed_narrow32", &loaded, &count);
         p.gateup_routes = try one(device, lib, "tf_exl3_fast_gateup_routes", &loaded, &count);
         p.moe_plan = try one(device, lib, "tf_exl3_fast_moe_plan", &loaded, &count);
-        for (0..5) |bi| p.moe_buckets[bi] = try one(device, lib, moe_names[bi], &loaded, &count);
-        for (0..5) |bi| p.moe128_buckets[bi] = try one(device, lib, moe128_names[bi], &loaded, &count);
+        for (0..6) |bi| p.moe_buckets[bi] = try one(device, lib, moe_names[bi], &loaded, &count);
+        p.moe_multi_plan = try one(device, lib, "tf_exl3_fast_moe_multi_plan", &loaded, &count);
+        for (0..5) |bi| p.moe_multi_buckets[bi] = try one(device, lib, moe_multi_names[bi], &loaded, &count);
+        for (0..6) |bi| p.moe128_buckets[bi] = try one(device, lib, moe128_names[bi], &loaded, &count);
         p.moe128_direct = try one(device, lib, "tf_exl3_fast_moe128_direct", &loaded, &count);
         p.sgmm_prefill_16 = try one(device, lib, "tf_exl3_sgmm_prefill_16", &loaded, &count);
         p.sgmm_prefill_32 = try one(device, lib, "tf_exl3_sgmm_prefill_32", &loaded, &count);
         p.sgmm_prefill_64 = try one(device, lib, "tf_exl3_sgmm_prefill_64", &loaded, &count);
         p.rot_swiglu_prerotate = try one(device, lib, "tf_exl3_rot_swiglu_prerotate", &loaded, &count);
         p.rot_combine = try one(device, lib, "tf_exl3_rot_combine", &loaded, &count);
+        p.rot_combpost = try one(device, lib, "tf_exl3_rot_combpost", &loaded, &count);
         p.codebook_table = try populateCodebookTable(device);
         const dev_name = std.mem.span(device.name());
         p.prefer_moe128 = dispatch.preferMoe128(dev_name, device.generation(), opts.moe128);
@@ -197,16 +212,20 @@ pub const Pipelines = struct {
         }
         for (0..4) |bi| p.batched[bi].deinit();
         p.routed_narrow.deinit();
+        p.routed_narrow32.deinit();
         p.gateup_routes.deinit();
         p.moe_plan.deinit();
-        for (0..5) |bi| p.moe_buckets[bi].deinit();
-        for (0..5) |bi| p.moe128_buckets[bi].deinit();
+        for (0..6) |bi| p.moe_buckets[bi].deinit();
+        p.moe_multi_plan.deinit();
+        for (0..5) |bi| p.moe_multi_buckets[bi].deinit();
+        for (0..6) |bi| p.moe128_buckets[bi].deinit();
         p.moe128_direct.deinit();
         p.sgmm_prefill_16.deinit();
         p.sgmm_prefill_32.deinit();
         p.sgmm_prefill_64.deinit();
         p.rot_swiglu_prerotate.deinit();
         p.rot_combine.deinit();
+        p.rot_combpost.deinit();
         p.codebook_table.deinit();
     }
 };
@@ -266,7 +285,7 @@ pub fn moeScratchBytes(hidden: usize, expert_width: usize, slots: usize) !usize 
 
 test "exl3_fast dispatch and scratch accounting" {
     _ = dispatch;
-    try std.testing.expectEqual(@as(usize, 5504), moe_plan_bytes);
+    try std.testing.expectEqual(@as(usize, 18560), moe_plan_bytes);
     const s = try moeScratchBytes(5120, 2304, 18 * 6);
     try std.testing.expect(s >= 18 * 12 * 5120 * 2 + 18 * 12 * 2304 * 4 + moe_plan_bytes);
     const d = try scratchBytes(5120, 512, 4, 4);

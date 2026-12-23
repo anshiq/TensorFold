@@ -15,10 +15,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         /// The most lanes one pooled call takes: its parts and their histories sit on the gather's own stack.
         pub const max_lanes: usize = 64;
 
-        /// TF_FLASHNEXT_GATHER_EARLY=1: a shared pass gathers every lane's rows in one pool call.
+        /// TF_FLASHNEXT_GATHER_EARLY (default 1; 0 disables): a shared pass gathers every lane's rows in one pool call.
         pub fn gatherEarly() bool {
             // the startup check refused every malformed value already, so a plain default stands here
-            return @import("sys").environment.read(bool, "TF_FLASHNEXT_GATHER_EARLY", false) catch false;
+            return @import("sys").environment.read(bool, "TF_FLASHNEXT_GATHER_EARLY", true) catch true;
         }
 
         /// The switch and the lane bound: one lane, or 65 and more, keeps the pass's own `rows` call a stream.
@@ -112,7 +112,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             \\ "split_ngram_parts":2,"ple_embed_dim":2560,"eos_token_id":99}}
         ;
 
-        const Kind = enum { nvfp4, mlx };
+        pub const Kind = enum { nvfp4, mlx };
 
         const Fill = union(enum) { nibbles: usize, byte: u8, words: usize, bf16: u16 };
 
@@ -192,7 +192,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             try data.appendSlice(a, &b);
         }
 
-        fn load(tmp: *std.testing.TmpDir, kind: Kind) !ple.Ngram {
+        /// The fixture's table opened as the engine opens one (cuda_ple_next.zig's tests read it too).
+        pub fn load(tmp: *std.testing.TmpDir, kind: Kind) !ple.Ngram {
             try fixture(tmp.dir, kind);
             const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
             defer a.free(path);

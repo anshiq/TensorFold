@@ -8,7 +8,7 @@ const pages = @import("cuda_snapshot_pages.zig");
 const State = st_mod.State;
 const window_rows = st_mod.window_rows;
 
-/// The image's first bytes: the format, the position, the head's rows, both ring bases, the KDA copy bits, the layout.
+/// The image's first bytes: its KDA form, position, head rows, ring bases, copy bits, layout, owner and cuts digest.
 pub const Words = struct {
     at: u64,
     mtp_len: u64,
@@ -19,8 +19,9 @@ pub const Words = struct {
     layout: Layout = .unsplit,
     form: Form = .whole,
     owner: u64 = no_owner, // the rank holding its latent rows alone (split layouts); unsplit: no_owner
+    below: u64 = 0, // cuda_prompt_cuts.below of the pass that kept it: a resume must cut the same chunks below `at`
 
-    pub const count = 9;
+    pub const count = 10;
     pub const bytes: u64 = count * 8;
     pub const Form = enum(u64) { whole = 1, live_half = 2 };
 
@@ -39,7 +40,7 @@ pub const Words = struct {
     pub const no_owner: u64 = std.math.maxInt(u64);
 
     pub fn encode(w: Words) [count]u64 {
-        return .{ @backingInt(w.form), w.at, w.mtp_len, w.base, w.mtp_base, w.cur, w.world, @backingInt(w.layout), w.owner };
+        return .{ @backingInt(w.form), w.at, w.mtp_len, w.base, w.mtp_base, w.cur, w.world, @backingInt(w.layout), w.owner, w.below };
     }
 
     /// Words read back, refused by name unless this format at `at`, written by `world` ranks in this server's `layout`.
@@ -54,7 +55,7 @@ pub const Words = struct {
         const l: Layout = @fromBackingInt(@intCast(x[7]));
         if (l != layout) return error.DiskLayout;
         if (if (l == .unsplit) x[8] != no_owner else x[8] >= world) return error.DiskLayout;
-        return .{ .form = form, .at = x[1], .mtp_len = x[2], .base = x[3], .mtp_base = x[4], .cur = x[5], .world = x[6], .layout = l, .owner = x[8] };
+        return .{ .form = form, .at = x[1], .mtp_len = x[2], .base = x[3], .mtp_base = x[4], .cur = x[5], .world = x[6], .layout = l, .owner = x[8], .below = x[9] };
     }
 };
 
@@ -65,8 +66,8 @@ pub fn formNow() Words.Form {
 /// A part as the rows store takes it: `row` bytes for each `per` tokens from position 0, or the state's own (row 0).
 pub const Part = struct { bytes: u64, row: u32 = 0, per: u32 = 1 };
 
-/// `len` image bytes from `img`: the words, `lease` bytes into the state's lease, or zeros the lease does not hold.
-pub const Seg = struct { img: u64, len: u64, from: union(enum) { words, lease: u64, zeros } };
+/// `len` image bytes from `img`: the words, `lease` bytes into the state's lease, `live` device bytes, or zeros.
+pub const Seg = struct { img: u64, len: u64, from: union(enum) { words, lease: u64, live: u64, zeros } };
 
 /// What a rank's kept state holds, read from a sequence of the engine (its addresses are not used past here).
 pub const Shape = struct {
@@ -101,7 +102,7 @@ pub const Shape = struct {
         const dead = if (form == .live_half) try std.math.mul(u64, st.kda_layers, st.rec_layer) else 0;
         if (dead > 0 and (st.rec < base or st.rec > st.proj or dead > (st.proj - st.rec) / 2))
             return error.SnapshotShape;
-        const fp8 = st.mtp_caches.ls != 0;
+        const fp8 = st.kv8;
         var keyless: std.StaticBitSet(config.max_layers) = .empty;
         for (st.caches, 0..) |x, j| if (x.pk_rows == 0) keyless.set(j);
         return .{
@@ -147,14 +148,14 @@ fn keeps(sh: Shape, j: usize) bool {
     return !sh.keyless.isSet(j);
 }
 
-/// The longest state an image holds: the capacity's whole pools (`parts` takes no other position).
+/// The longest state an image holds: the capacity (`parts` takes every position from 1 to it).
 pub fn longest(sh: Shape) u32 {
-    return sh.capacity - sh.capacity % sh.pool;
+    return sh.capacity;
 }
 
-/// The image at `at` (a chunk start): the words, the prefix, each DSA layer's rows, the head's caches, the tail.
+/// The image at `at`, whole pools or not: the words, the prefix, each DSA layer's rows, the head's caches, the tail.
 pub fn parts(sh: Shape, at: u32, out: *std.ArrayList(Part), a: std.mem.Allocator) !void {
-    if (at == 0 or at % sh.pool != 0 or at > sh.capacity) return error.SnapshotShape;
+    if (at == 0 or at > sh.capacity) return error.SnapshotShape;
     try out.appendSlice(a, &.{ .{ .bytes = Words.bytes }, .{ .bytes = sh.prefix } });
     const pooled: u64 = at / sh.pool;
     for (0..sh.layers) |j| {
@@ -180,6 +181,45 @@ pub fn segments(sh: Shape, at: u32, mtp_len: u64, out: *std.ArrayList(Seg), a: s
     try out.append(a, .{ .img = img, .len = f, .from = .{ .lease = 0 } });
     img += f;
     lease += f;
+    if (sh.head) for (cache(sh, sh.headRows(at), true), cache(sh, mtp_len, true)) |full, held| {
+        if (held > 0) try out.append(a, .{ .img = img, .len = held, .from = .{ .lease = lease } });
+        if (full > held) try out.append(a, .{ .img = img + held, .len = full - held, .from = .zeros });
+        img += full;
+        lease += held;
+    };
+    if (sh.tail > 0) try out.append(a, .{ .img = img, .len = sh.tail, .from = .{ .lease = lease } });
+}
+
+/// The image's segments for a resident snapshot: small parts from its lease, latent rows/scales from `st`.
+pub fn segmentsResident(sh: Shape, st: *const State, at: u32, mtp_len: u64, out: *std.ArrayList(Seg), a: std.mem.Allocator) !void {
+    if (sh.head and mtp_len > sh.headRows(at)) return error.SnapshotShape;
+    if (st.table != 0 or st.caches.len != sh.layers) return error.SnapshotShape;
+    var img: u64 = Words.bytes;
+    var lease: u64 = 0;
+    try out.append(a, .{ .img = 0, .len = Words.bytes, .from = .words });
+    if (sh.prefix > 0) {
+        try out.append(a, .{ .img = img, .len = sh.prefix, .from = .{ .lease = lease } });
+        img += sh.prefix;
+        lease += sh.prefix;
+    }
+    for (0..sh.layers) |j| {
+        const c = cache(sh, at, keeps(sh, j));
+        if (c[0] > 0) {
+            try out.append(a, .{ .img = img, .len = c[0], .from = .{ .live = st.caches[j].lc } });
+            img += c[0];
+        }
+        if (c[1] > 0) {
+            if (st.caches[j].ls == 0) return error.SnapshotShape;
+            try out.append(a, .{ .img = img, .len = c[1], .from = .{ .live = st.caches[j].ls } });
+            img += c[1];
+        }
+        const rest = c[2] + c[3] + c[4];
+        if (rest > 0) {
+            try out.append(a, .{ .img = img, .len = rest, .from = .{ .lease = lease } });
+            img += rest;
+            lease += rest;
+        }
+    }
     if (sh.head) for (cache(sh, sh.headRows(at), true), cache(sh, mtp_len, true)) |full, held| {
         if (held > 0) try out.append(a, .{ .img = img, .len = held, .from = .{ .lease = lease } });
         if (full > held) try out.append(a, .{ .img = img + held, .len = full - held, .from = .zeros });
@@ -312,6 +352,10 @@ pub const Copy = struct {
                 },
                 .zeros => if (out) @memset(h, 0),
                 .lease => |at| try c.leased(at + (lo - s.img), h, out),
+                .live => |dev| {
+                    if (!out) return error.SnapshotShape;
+                    try cuda.memory.download(c.d, dev + (lo - s.img), h);
+                },
             }
         }
     }
@@ -325,7 +369,7 @@ pub const Copy = struct {
             const hi = @min(end, s.img + s.len);
             if (lo >= hi) continue;
             const at = switch (s.from) {
-                .words => return error.SnapshotShape, // the words go with the seal, from the host
+                .words, .live => return error.SnapshotShape, // words go with seal; live resident slots are read-only
                 .zeros => continue,
                 .lease => |x| x + (lo - s.img),
             };

@@ -469,3 +469,78 @@ test "GLM window contract: eh reference parallel rows preserve FP64 bytes and th
 test "GLM window contract: fixture parallel reference preserves every variant map and thread failure bytes" {
     try @import("tests/contract/glm_rows_fixture.zig").checkParallelReference();
 }
+
+test "GLM window contract: qmv and qmvp entries share one template across all 15 shapes" {
+    var qmv_count: usize = 0;
+    var qmvp_count: usize = 0;
+    for (sources.glm.all, 0..) |kernel, i| {
+        const is_qmv = std.mem.startsWith(u8, kernel.key, "qmv_");
+        const is_qmvp = std.mem.startsWith(u8, kernel.key, "qmvp_");
+        if (!is_qmv and !is_qmvp) continue;
+        if (is_qmv) qmv_count += 1 else qmvp_count += 1;
+        try std.testing.expectEqual(@as(usize, 1), kernel.functions.len);
+        const fn_name = kernel.functions[0];
+        for (sources.glm.all[i + 1 ..]) |other| {
+            try std.testing.expect(!std.mem.eql(u8, fn_name, other.functions[0]));
+        }
+        try std.testing.expect(std.mem.indexOf(u8, kernel.source, "template <int K, int N, int RPS, typename OUT_T>") != null);
+        var needle_buf: [256]u8 = undefined;
+        const host_needle = try std.fmt.bufPrint(&needle_buf, "[[host_name(\"{s}\")]]", .{fn_name});
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, kernel.source, host_needle));
+        const out_needle = if (is_qmvp) ", 4, float>)" else ", 4, bfloat16_t>)";
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, kernel.source, out_needle));
+    }
+    try std.testing.expectEqual(@as(usize, 12), qmv_count);
+    try std.testing.expectEqual(@as(usize, 3), qmvp_count);
+}
+
+test "GLM window contract: moe_gateup and moe_down entries share two templates across all 6 shapes" {
+    var gateup_count: usize = 0;
+    var down_count: usize = 0;
+    for (sources.glm.all, 0..) |kernel, i| {
+        const is_gu = std.mem.startsWith(u8, kernel.key, "moe_gateup_");
+        const is_dn = std.mem.startsWith(u8, kernel.key, "moe_down_");
+        if (!is_gu and !is_dn) continue;
+        if (is_gu) gateup_count += 1 else down_count += 1;
+        try std.testing.expectEqual(@as(usize, 1), kernel.functions.len);
+        const fn_name = kernel.functions[0];
+        for (sources.glm.all[i + 1 ..]) |other| {
+            try std.testing.expect(!std.mem.eql(u8, fn_name, other.functions[0]));
+        }
+        var needle_buf: [256]u8 = undefined;
+        const host_needle = try std.fmt.bufPrint(&needle_buf, "[[host_name(\"{s}\")]]", .{fn_name});
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, kernel.source, host_needle));
+        if (is_gu) {
+            try std.testing.expect(std.mem.indexOf(u8, kernel.source, "[[kernel]] void tf_glm5_fused_moe_gateup(") != null);
+        } else {
+            try std.testing.expect(std.mem.indexOf(u8, kernel.source, "SLB, typename OUT_T>") != null);
+            const out_needle = if (std.mem.eql(u8, kernel.key, "moe_down_2h")) ", 8, float>)" else ", 8, bfloat16_t>)";
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, kernel.source, out_needle));
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 3), gateup_count);
+    try std.testing.expectEqual(@as(usize, 3), down_count);
+}
+
+test "GLM window contract: gemv_t and gemv_scores entries share two templates across all 5 tilings" {
+    var gemv_t_count: usize = 0;
+    var gemv_scores_count: usize = 0;
+    for (sources.glm.all, 0..) |kernel, i| {
+        const is_t = std.mem.startsWith(u8, kernel.key, "gemv_t_");
+        const is_s = std.mem.startsWith(u8, kernel.key, "gemv_scores");
+        if (!is_t and !is_s) continue;
+        if (is_t) gemv_t_count += 1 else gemv_scores_count += 1;
+        try std.testing.expectEqual(@as(usize, 1), kernel.functions.len);
+        const fn_name = kernel.functions[0];
+        for (sources.glm.all[i + 1 ..]) |other| {
+            try std.testing.expect(!std.mem.eql(u8, fn_name, other.functions[0]));
+        }
+        var needle_buf: [256]u8 = undefined;
+        const host_needle = try std.fmt.bufPrint(&needle_buf, "[[host_name(\"{s}\")]]", .{fn_name});
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, kernel.source, host_needle));
+        const sym = if (is_t) "[[kernel]] void tf_glm5_gemv_t_rows(" else "[[kernel]] void tf_glm5_gemv_rows(";
+        try std.testing.expect(std.mem.indexOf(u8, kernel.source, sym) != null);
+    }
+    try std.testing.expectEqual(@as(usize, 2), gemv_t_count);
+    try std.testing.expectEqual(@as(usize, 3), gemv_scores_count);
+}

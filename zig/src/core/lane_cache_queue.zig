@@ -3,6 +3,8 @@ const std = @import("std");
 const pc = @import("prompt_cache.zig");
 const LaneHost = @import("lane_host.zig").LaneHost;
 const Job = LaneHost.Job;
+const media = @import("cache_media.zig");
+const warm = @import("lane_host_warm.zig");
 
 const reserve = @import("prompt_cache_reserve.zig");
 /// Under test: this many of the next protection copies fail as an allocation would (lane_cache_lookup_fail_test.zig).
@@ -11,16 +13,22 @@ const Snapshot = struct {
     entries: std.ArrayList(*const pc.Entry) = .empty,
     promised: reserve.Room = .{},
     replacement: ?u32 = null,
+    warming: ?*const Job = null,
+    at: u32 = 0,
 
-    fn init(h: *LaneHost, current: *Job, replacement: ?u32) !Snapshot {
+    fn init(h: *LaneHost, current: *Job, replacement: ?u32, at: u32) !Snapshot {
         if (@import("builtin").is_test and fail_snapshots > 0) { // a test's injected copy failure
             fail_snapshots -= 1;
             return error.OutOfMemory;
         }
-        var out: Snapshot = .{ .replacement = replacement };
-        errdefer out.entries.deinit(h.gpa);
         h.lock();
         defer h.unlock();
+        return initLocked(h, current, replacement, at);
+    }
+
+    fn initLocked(h: *LaneHost, current: *Job, replacement: ?u32, at: u32) !Snapshot {
+        var out: Snapshot = .{ .replacement = replacement, .warming = if (warm.isWarm(current)) current else null, .at = at };
+        errdefer out.entries.deinit(h.gpa);
         for (h.queued.items) |job| try out.protect(h, current, job);
         for (h.admitted.items) |job| {
             try out.protect(h, current, job);
@@ -33,6 +41,7 @@ const Snapshot = struct {
     }
 
     fn protect(out: *Snapshot, h: *LaneHost, current: *Job, job: *Job) !void {
+        if (warm.isWarm(job)) return; // idle-only warm passes wait behind foreground work and never pin cached states
         if (job.lent) |serial| if (job != current) { // the very state it resumes at its first call, however long another
             for (h.cache.?.entries.items) |e| if (e.serial == serial and !e.expired) {
                 if (std.mem.indexOfScalar(*const pc.Entry, out.entries.items, e) == null) try out.entries.append(h.gpa, e);
@@ -40,7 +49,7 @@ const Snapshot = struct {
             };
         };
         for (h.cache.?.by_position.items) |e| if (!e.expired and
-            h.cache.?.usable(e.at, job.request.chunks) and extends(current, job, e))
+            @import("prompt_cache_splice.zig").usableEntry(h.cache.?, e, job.request.chunks) and extends(current, job, e))
         {
             if (out.replacement) |at| if (at > e.at and takesPrefix(h, current, job, at)) continue;
             if (std.mem.indexOfScalar(*const pc.Entry, out.entries.items, e) == null) try out.entries.append(h.gpa, e);
@@ -50,6 +59,8 @@ const Snapshot = struct {
 
     fn needed(ptr: *anyopaque, e: *const pc.Entry) bool {
         const snapshot: *const Snapshot = @ptrCast(@alignCast(ptr));
+        // Idle work may deepen its own turn, but cannot displace another retained request.
+        if (snapshot.warming) |job| if (!replaceable(job, e, snapshot.at)) return true;
         return std.mem.indexOfScalar(*const pc.Entry, snapshot.entries.items, e) != null;
     }
 
@@ -58,9 +69,30 @@ const Snapshot = struct {
     }
 };
 
+fn replaceable(job: *const Job, e: *const pc.Entry, at: u32) bool {
+    const r = job.request;
+    const key = job.cacheKey();
+    return e.at < at and e.salt == r.cacheSalt() and e.image_frame == job.frame and
+        (e.last.len <= r.bornLen() or std.mem.eql(u32, e.last, key)) and
+        @import("prompt_cache_policy.zig").own(e, null, key) and
+        @import("cache_modes.zig").equal(e.decode_spans, job.host.spans(r), e.at) and
+        media.equal(e.images, r.images, r.audios, @intCast(e.tokens.len));
+}
+
+/// Check read-ahead feasibility with the admission guard while the caller holds the host lock.
+pub fn prefetchChoice(h: *LaneHost, job: *Job, key: []const u32) ?usize {
+    const store = h.cache orelse return null;
+    var snapshot = Snapshot.initLocked(h, job, null, @intCast(job.request.prompt.len)) catch return null;
+    defer snapshot.entries.deinit(h.gpa);
+    const before = store.reservation_guard;
+    store.reservation_guard = snapshot.guard();
+    defer store.reservation_guard = before;
+    return @import("rows_prefetch.zig").choose(store, key, job.request.chunks, h.spans(job.request));
+}
+
 pub fn lookup(h: *LaneHost, job: *Job) !pc.Lookup {
     const store = h.cache.?;
-    var snapshot = try Snapshot.init(h, job, null);
+    var snapshot = try Snapshot.init(h, job, null, @intCast(job.request.prompt.len));
     defer snapshot.entries.deinit(h.gpa);
     const before = store.reservation_guard;
     store.reservation_guard = snapshot.guard();
@@ -74,9 +106,17 @@ pub fn lookup(h: *LaneHost, job: *Job) !pc.Lookup {
     const previous_messages = store.message_starts;
     store.message_starts = r.message_starts;
     defer store.message_starts = previous_messages;
+    const previous_reasoning_at = store.reasoning_open_at;
+    store.reasoning_open_at = r.reasoning_open_at;
+    defer store.reasoning_open_at = previous_reasoning_at;
+    const previous_reasoning_tok = store.reasoning_open_token;
+    store.reasoning_open_token = r.reasoning_open_token;
+    defer store.reasoning_open_token = previous_reasoning_tok;
     const previous_gen = store.request_gen;
     defer store.request_gen = previous_gen;
-    const out = try store.lookupUserFrame(h.gpa, job.cacheKey(), r.bornLen(), r.history_len, r.rewind_len, r.user_end, r.shared_prefixes, r.chunks, h.spans(r), r.images, job.frame);
+    const query = try media.query(h.gpa, r.images, r.audios);
+    defer media.release(h.gpa, query, r.audios);
+    const out = try store.lookupUserFrame(h.gpa, job.cacheKey(), r.bornLen(), r.history_len, r.rewind_len, r.user_end, r.shared_prefixes, r.chunks, h.spans(r), query, job.frame);
     if (job.request_gen == 0) job.request_gen = store.next_request | (if (r.isWarmContinuation()) pc.Store.continuation_bit else 0);
     return out;
 }
@@ -109,7 +149,8 @@ fn takesPrefix(h: *const LaneHost, current: *const Job, next: *const Job, at: u3
     store.salt = r.cacheSalt();
     defer store.salt = previous_salt;
     if (next.started or r.background or r.promptOnly() or r.prompt_logprobs != null or r.untaught or
-        r.images.len != 0 or current.request.images.len != 0 or !store.usable(at, r.chunks)) return false;
+        r.images.len != 0 or current.request.images.len != 0 or r.audios.len != 0 or
+        current.request.audios.len != 0 or !store.usable(at, r.chunks)) return false;
     if (store.find(next.cacheKey(), r.chunks, h.spans(r))) |e| if (e.at >= at) return false;
     return store.wouldServe(next.cacheKey(), r.chunks, h.spans(r), current.cacheKey(), h.spans(current.request), at);
 }
@@ -127,7 +168,7 @@ fn keepAt(h: *LaneHost, job: *Job, stream: *anyopaque, at: u32, cancelled: bool,
     const previous_gen = store.request_gen;
     store.request_gen = job.request_gen;
     defer store.request_gen = previous_gen;
-    var snapshot = Snapshot.init(h, job, if (handoff) at else null) catch {
+    var snapshot = Snapshot.init(h, job, if (handoff) at else null, at) catch {
         job.cache_promise = .{};
         store.counts.failed += 1;
         pc.note("keeping {d} tokens failed (OutOfMemory); queue protection could not be copied", .{at});
@@ -140,10 +181,11 @@ fn keepAt(h: *LaneHost, job: *Job, stream: *anyopaque, at: u32, cancelled: bool,
     const keep_others = store.keep_others;
     store.keep_others = keep_others or handoff;
     defer store.keep_others = keep_others;
-    const planned = cancelled or handoff or std.mem.indexOfScalar(u32, job.marks, at) != null;
-    if (cancelled) {
+    const planned = cancelled or handoff or std.mem.indexOfScalar(u32, job.marks, at) != null or
+        (warm.isWarm(job) and at == job.request.prompt.len);
+    if (cancelled or warm.isWarm(job)) {
         const bytes = store.family.vtable.bytes(store.family.ptr, at);
-        const can = reserve.evictable(store, null, job.cacheKey());
+        const can = reserve.evictable(store, null, job.cacheKey(), .after_fence);
         const held = store.held +| if (store.family.vtable.trim == null) store.spare() else 0;
         if (bytes > store.budget -| snapshot.promised.bytes or
             held -| can.bytes +| bytes > store.budget -| snapshot.promised.bytes or
@@ -159,7 +201,13 @@ fn keepAt(h: *LaneHost, job: *Job, stream: *anyopaque, at: u32, cancelled: bool,
     const held = store.held;
     const slots = store.entries.items.len;
     const serials = store.serials;
-    _ = store.keepBornFrame(job.cacheKey(), job.request.bornLen(), at, stream, job.request.chunks, h.spans(job.request), job.request.images, job.frame);
+    const query = media.query(h.gpa, job.request.images, job.request.audios) catch {
+        job.cache_promise = .{};
+        store.counts.failed += 1;
+        return;
+    };
+    defer media.release(h.gpa, query, job.request.audios);
+    _ = store.keepBornFrame(job.cacheKey(), job.request.bornLen(), at, stream, job.request.chunks, h.spans(job.request), query, job.frame);
     if (store.confidential_keep) store.confine(serials, job.request.keep_s);
     if (!planned) return;
     job.cache_promise.bytes -|= store.held -| held;
@@ -170,11 +218,11 @@ fn keepAt(h: *LaneHost, job: *Job, stream: *anyopaque, at: u32, cancelled: bool,
 fn extends(current: *const Job, job: *const Job, e: *const pc.Entry) bool {
     const r = job.request;
     if (e.salt != r.cacheSalt()) return false;
-    if (job == current or r.promptOnly() or r.prompt_logprobs != null or r.untaught) return false;
+    if (job == current or warm.isWarm(job) or r.promptOnly() or r.prompt_logprobs != null or r.untaught) return false;
     if (job.started and job.entry == null and job.lent == null) return false; // a lent state stays protected
     const key = job.cacheKey();
     if (e.at >= key.len or e.tokens.len == 0 or e.tokens.len > key.len) return false;
-    if (!@import("cache_images.zig").equal(e.images, r.images, @intCast(e.tokens.len))) return false;
+    if (!media.equal(e.images, r.images, r.audios, @intCast(e.tokens.len))) return false;
     if (!@import("cache_modes.zig").equal(e.decode_spans, job.host.spans(r), e.at)) return false;
     // A queued image job has not prepared its frame key yet; compare the same first word without allocating it.
     const frame = if (r.images.len > 0) if (job.host.frame_key) |f| f(r.images) else 0 else 0;
@@ -184,6 +232,20 @@ fn extends(current: *const Job, job: *const Job, e: *const pc.Entry) bool {
         return e.tokens[0] == first and std.mem.eql(u32, e.tokens[1..], key[1..e.tokens.len]);
     }
     return std.mem.eql(u32, e.tokens, key[0..e.tokens.len]);
+}
+
+test "media prefix: queued audio cannot extend a text-only state with colliding words" {
+    const api = @import("engine_api.zig");
+    const words = [_]u32{ 1, 2, 3, 4, 5, 6 };
+    const request: api.Request = .{ .prompt = &words, .cache_key = &words, .max_tokens = 1, .audios = &.{.{ .samples = &.{1}, .at = 2, .tokens = 1, .hash = 17 }} };
+    var h: LaneHost = undefined;
+    h.frame_key = null;
+    h.decoded_rows = false;
+    var current: Job = .{ .host = &h, .id = 1, .request = &request, .sink = undefined };
+    var queued: Job = .{ .host = &h, .id = 2, .request = &request, .sink = undefined };
+    var prefix = [_]u32{ 1, 2, 3 };
+    const e: pc.Entry = .{ .tokens = &prefix, .at = 3, .saved = undefined, .bytes = 1, .born = 3, .used = 1, .last = &prefix };
+    try std.testing.expect(!extends(&current, &queued, &e));
 }
 
 test "queued cache: an image protects only its own prefix and exact frame before admission" {
@@ -252,6 +314,7 @@ test "queued cache: one snapshot protects each job's deepest usable prefix inclu
 
 test {
     _ = @import("lane_cache_promise_test.zig");
+    _ = @import("cache_media_test.zig");
 }
 
 test "queued cache: a lent job's own state stays protected when a longer prefix is kept after it lent" {

@@ -61,6 +61,7 @@ fn reply(h: *LaneHost, a: *api.ImprintAsk, keys: @import("rows_ask.zig").Keys) v
         std.debug.assert(answered);
         return;
     };
+    if (a.op == .load) if (h.elastic) |pool| pool.prepare(h, a.prompt.len);
     a.answer(h.cache, keys);
 }
 
@@ -82,7 +83,7 @@ pub fn ready(h: *LaneHost) bool {
     const store = h.cache orelse return false;
     const r = store.disk orelse return false;
     if (!rows.write.ready(r)) return false;
-    if (h.queued.items.len > 0 or h.admitted.items.len > 0 or h.cancels.items.len > 0 or h.closing.load(.acquire)) return false;
+    if (h.queued.items.len > 0 or h.admitted.items.len > 0 or @import("lane_host_end.zig").hasPendingCancels(h) or h.closing.load(.acquire)) return false;
     return !r.sync_writes or h.disk.quiet(h.admissions, std.Io.Clock.awake.now(h.io).toNanoseconds());
 }
 
@@ -100,6 +101,7 @@ pub fn idle(h: *LaneHost) bool {
             return true;
         }
     };
+    if (h.elastic) |pool| pool.idle(h);
     if (!ready(h)) return false;
     h.unlock();
     step(h);

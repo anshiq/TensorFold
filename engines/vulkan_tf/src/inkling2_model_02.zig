@@ -109,7 +109,14 @@ pub fn savePrefixSnapshot(self: *Inkling2Model, a: std.mem.Allocator, tokens: []
     if (self.dspark_drafter) |*ds| {
         snap.dspark_snap = try ds.saveSnapshot(cb);
     }
-    try cb.commit();
+    var dma_ops_buf: [192]gpu.Buffer = undefined;
+    const dma_ops = snap.collectDmaOperands(self, &dma_ops_buf);
+    try self.ctx.reserveTransfer(dma_ops);
+    cb.commit() catch |err| {
+        if (self.ctx.uncertain_submission) self.ctx.transferSubmitted(dma_ops);
+        return err;
+    };
+    self.ctx.transferSubmitted(dma_ops);
     try self.ctx.waitIdle();
     return snap;
 }
@@ -123,7 +130,7 @@ pub fn sharedPrefixFingerprint(self: *const Inkling2Model) u64 {
         source.update(@embedFile("dflash2_ink2.zig"));
         source.update(@embedFile("kernels_inkling2.zig"));
         for (kprefill.source_files) |text| source.update(text);
-        source.update(@embedFile("kernels_dspark.zig"));
+        for (kdsp.source_files) |text| source.update(text);
         break :source source.final();
     };
     var key = std.hash.Wyhash.init(source_fingerprint);
@@ -133,7 +140,7 @@ pub fn sharedPrefixFingerprint(self: *const Inkling2Model) u64 {
         self.ctx.caps.vendor_id,  self.ctx.caps.device_id,     self.ctx.caps.driver_version, self.use_wmma,
         self.use_tfq3,            self.dspark_drafter != null,
     }) |value| key.update(std.mem.asBytes(&value));
-    const env = DispatchEnv.capture();
+    const env = self.dispatch_env;
     inline for (@typeInfo(DispatchEnv).@"struct".field_names) |name| {
         key.update(@field(env, name) orelse "");
         key.update("\x00");

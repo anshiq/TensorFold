@@ -19,7 +19,7 @@ pub const counts = memory.counts;
 /// The model's window (config.json's max_position_embeddings, text_config's first), 0 when it names none.
 pub fn modelContext(a: Allocator, io: std.Io, dir: []const u8) i64 {
     const path = std.fs.path.join(a, &.{ dir, "config.json" }) catch return 0;
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 << 20)) catch return 0;
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20)) catch return 0;
     const doc = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{}) catch return 0;
     if (doc != .object) return 0;
     const text = if (doc.object.get("text_config")) |t| (if (t == .object) t else doc) else doc;
@@ -267,4 +267,16 @@ test "HIP memory settings: the platform parses unset, valid and malformed text" 
         try std.testing.expectEqual(@as(f64, 2.5), try e.value(f64, name, "2.5", 7));
         try std.testing.expectError(error.InvalidEnvironment, e.check(name, "none"));
     }
+}
+
+test "discrete192 GiB admission keeps185 GiB room and explicit limits without host memory" {
+    const g: u64 = 1 << 30;
+    const p = try plan(false, .{ .total = 192 * g, .available = 191 * g }, null, null, .{});
+    try std.testing.expectEqual(Source.card, p.source);
+    try std.testing.expect(!p.pool.unified);
+    try std.testing.expectEqual(192 * g, p.pool.total);
+    try std.testing.expectEqual(6 * g, p.pool.reserve);
+    try std.testing.expectEqual(185 * g, p.pool.room(0));
+    const capped = try plan(false, .{ .total = 192 * g, .available = 191 * g }, null, null, .{ .limit = "128" });
+    try std.testing.expectEqual(128 * g, capped.pool.room(0));
 }

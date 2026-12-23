@@ -28,6 +28,8 @@ pub const Options = struct {
     disk: ?[]const u8 = null,
     disk_budget: u64 = 64 << 30,
     disk_min_tokens: u64 = 1024,
+    /// TF_SESSIONS_DISK_URING (default 1): batched ids reads on one io_uring
+    uring: bool = true,
     /// TF_DSV41_SESSION_RESIDENT / _RESIDENT_GIB: idle chats and bytes kept in RAM (null: unlimited; 0: none idle)
     resident: ?u32 = null,
     resident_bytes: ?u64 = null,
@@ -36,8 +38,8 @@ pub const Options = struct {
     staging_mib: u32 = 128,
     skip_covered: bool = false,
     delta: bool = false,
-    /// TF_DSV41_SESSION_SLOTS=1: the store with several live slots too (default off)
-    several: bool = false,
+    /// TF_DSV41_SESSION_SLOTS (default 1): keep prefix-cache sessions active with several live slots too.
+    several: bool = true,
 };
 
 fn flag(name: [:0]const u8) !bool {
@@ -64,13 +66,14 @@ pub fn optionsFromEnv() !Options {
     o.disk = try @import("sys").environment.path("TF_DSV41_SESSION_DISK", @import("sys").environment.Process.get(.{}, "TF_DSV41_SESSION_DISK"));
     if (try @import("sys").environment.read(?f64, "TF_DSV41_SESSION_DISK_GIB", null)) |v| o.disk_budget = @intFromFloat(v * (1 << 30));
     o.disk_min_tokens = try @import("sys").environment.read(u64, "TF_DSV41_SESSION_DISK_MIN", o.disk_min_tokens);
+    o.uring = try @import("sys").environment.read(bool, "TF_SESSIONS_DISK_URING", o.uring);
     o.resident = try @import("sys").environment.read(?u32, "TF_DSV41_SESSION_RESIDENT", o.resident);
     if (try @import("sys").environment.read(?f64, "TF_DSV41_SESSION_RESIDENT_GIB", null)) |v| o.resident_bytes = @intFromFloat(v * (1 << 30));
     if (try @import("sys").environment.read(?u64, "TF_DSV41_SESSION_RAM_MIB", null)) |v| o.ram_bytes = v << 20;
     o.staging_mib = try @import("sys").environment.read(u32, "TF_DSV41_SESSION_STAGING_MIB", o.staging_mib);
     o.skip_covered = try flag("TF_DSV41_SESSION_SKIP_COVERED");
     o.delta = try flag("TF_DSV41_SESSION_DELTA");
-    o.several = try flag("TF_DSV41_SESSION_SLOTS");
+    o.several = try @import("sys").environment.read(bool, "TF_DSV41_SESSION_SLOTS", o.several);
     return o;
 }
 
@@ -136,14 +139,14 @@ pub const Sessions = struct {
                 s.bounded_bytes += len;
             }
         }
-        // CED replay: the stash ring (planned in replay mode only; one ring: a prompt's prefill runs on one slot alone)
-        for (ced.roles) |role| if (plan.sizes.get(role)) |len| {
+        // CED replay's stash ring (a prompt's prefill runs on one slot alone); a cone call's entries carry none
+        const replay = pf.state(f).mode == .replay;
+        if (replay) for (ced.roles) |role| if (plan.sizes.get(role)) |len| {
             if (f.runner.addressOf(role) == null) return error.Unbound;
             try list.append(na, .{ .role = role, .len = len });
             s.bounded_bytes += len;
         };
         // full mode with drafts: the drafter's rings; replay mode: the decoder replay rewrites what the drafter reads
-        const replay = pf.state(f).mode == .replay;
         if (!replay and shape.ds_blocks > 0) {
             const rr: u64 = @intCast(dspark_emit.ringRows(f.cfg));
             for (plan.sizes.keys(), plan.sizes.values()) |role, size| {
@@ -184,7 +187,7 @@ pub const Sessions = struct {
             var full: [32]u8 = undefined;
             h.final(&full);
             // the staging set (TF_DSV41_SESSION_STAGING_MIB) in 8 MiB chunks: a park's or restore's host transient
-            s.disk = try sessions.Disk.open(gpa, io, .{ .root = root, .compat = full[0..16].*, .rank = kx.rank, .world = kx.world, .budget = o.disk_budget, .fresh_start = false, .min_tokens = o.disk_min_tokens, .staging = @max(2, o.staging_mib / 8), .chunk = 8 << 20 });
+            s.disk = try sessions.Disk.open(gpa, io, .{ .root = root, .compat = full[0..16].*, .rank = kx.rank, .world = kx.world, .budget = o.disk_budget, .fresh_start = false, .min_tokens = o.disk_min_tokens, .staging = @max(2, o.staging_mib / 8), .chunk = 8 << 20, .uring = o.uring });
         }
         errdefer if (s.disk) |dd| dd.close();
         s.store = try Store.init(gpa, io, &kx.pool, kx.dev.store(), s.disk, policy(o));
@@ -402,9 +405,9 @@ pub const Sessions = struct {
     /// sessions.Entry.kind: a prompt's replay point (a turn's end is 0)
     const prompt_kind: u32 = 1;
 
-    /// The entries' tag (sessions.Tag's CED field): replay entries never resume full ones, nor full ones replay's.
-    fn tag(s: *const Sessions) u32 {
-        return if (pf.state(s.f).mode == .replay) ced.tag else ced.tag_fast;
+    /// The entries' tag (sessions.Tag's CED field): replay's, cone's and full mode's entries never resume one another.
+    pub fn tag(s: *const Sessions) u32 {
+        return @import("cone.zig").tagOf(pf.state(s.f).mode);
     }
 
     /// The slot empty, its pages back (a session entry may hold them), its reservation gone.
@@ -487,10 +490,7 @@ pub const Sessions = struct {
             s.hist[s.cur()].clearRetainingCapacity();
             s.ds_valid[s.cur()] = 0;
             // a cache miss from here: the entry out of RAM and its file deleted, on every rank alike
-            if (s.store.index.has(id)) {
-                if (s.store.entry(id).ram) try s.store.drop(id);
-                if (s.store.entry(id).live) try s.store.forget(id);
-            }
+            try s.store.forgetDamaged(id, want);
             s.stats.damaged += 1;
             if (!quiet) std.log.scoped(.dsv41).warn("sessions: slot {d}: the entry of {d} tokens did not come back; its prompt prefills from 0", .{ s.cur(), pos });
             return false;

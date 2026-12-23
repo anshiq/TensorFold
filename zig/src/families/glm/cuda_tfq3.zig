@@ -171,7 +171,10 @@ pub const Store = struct {
         if (c_lo == 0 and c_hi == full_k) return w;
         const path = s.nonmoe_path orelse return null;
         var f = try std.Io.Dir.cwd().openFile(io, path, .{});
-        defer f.close(io);
+        defer {
+            core.checkpoint_file_cache.release(f.handle);
+            f.close(io);
+        }
         const stat = try f.stat(io);
         const len: usize = std.math.cast(usize, stat.size) orelse return error.InvalidTfq3Shard;
         var map = try std.Io.File.MemoryMap.create(io, f, .{ .len = len, .protection = .{ .read = true, .write = false }, .populate = false });
@@ -417,7 +420,7 @@ fn loadDsa(w: *weights.Weights, io: std.Io, d: *const cuda.Driver, ck: *core.Che
 }
 
 /// Loads GLM TFQ3/TFQ4 on CUDA for TP=1/2/4/8: full (`nonmoe.tffpw`) or `--keep-nonmoe-bf16` (BF16/FP8 non-MoE).
-pub fn loadWeights(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: cuda.Stream, tools: weights.Tools, dir: []const u8, c: cfg.Config, share: shard.Share, layer_ids: []const u32, with_mtp: bool) !weights.Weights {
+pub fn loadWeights(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: cuda.Stream, tools: weights.Tools, dir: []const u8, c: cfg.Config, share: shard.Share, layer_ids: []const u32, mtp_load: weights.MtpLoad) !weights.Weights {
     validateTfqShare(c, share) catch |err| {
         std.log.err("glm tfq3: invalid TP share for world={d} rank={d}: {t} (TFQ requires 128-aligned shards and divisible experts)", .{ share.world, share.rank, err });
         return err;
@@ -522,7 +525,8 @@ pub fn loadWeights(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, st
         w.head = .{ .bf16 = head_ptr };
         draft_head = .{ .bf16 = .{ .w = head_ptr, .n = vs.len(), .k = c.hidden } };
     }
-    if (with_mtp and c.mtp > 0) {
+    if (mtp_load == .draft_only) w.draft_head = draft_head;
+    if (mtp_load == .full and c.mtp > 0) {
         const mi = c.layers;
         const ss = share.shared;
         const m_in = try uploadNorm(&w, d, &ck, try std.fmt.bufPrint(&b[0], "{s}layers.{d}.input_layernorm.weight", .{ pfx, mi }), c.hidden);

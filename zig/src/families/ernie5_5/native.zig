@@ -7,11 +7,13 @@ const api = @import("engine_api");
 const kv = core.kv_pool;
 const weights = @import("weights.zig");
 const model = @import("model.zig");
+const forward = @import("forward.zig");
 const backend = @import("backend.zig");
 const snap = @import("snap.zig");
 const drafter = @import("drafter.zig");
 const tp = @import("tp.zig");
 const follower = @import("follower.zig");
+const draft_halves = @import("draft_halves.zig");
 const folder = @import("load.zig");
 const plan = @import("plan.zig");
 const Paging = @import("pages.zig").Paging;
@@ -21,7 +23,7 @@ pub const formats: []const []const u8 = &.{ "fp8-block128", "mxfp4" };
 pub const default_context: i64 = 32768;
 pub const max_segments: u32 = 1;
 /// A prompt chunk's rows (the model's `rows`), the store's grid for a call's HCA rings.
-pub const prompt_rows: u32 = 256;
+pub const prompt_rows: u32 = model.prompt_rows;
 pub const window_rows: u32 = model.window_rows;
 /// --drafter names the checkpoint's folder: its bundled DSpark draft (model.mtp.*), as Inkling 2's (#5346).
 pub const takes_drafter = true;
@@ -59,11 +61,13 @@ pub const Loaded = struct {
 const Owned = struct {
     gpa: std.mem.Allocator,
     link: ?*tp.Session = null,
+    chain: ?draft_halves.Chain = null, // rank 1: its half of a DSpark block's head and picks (openDrafter)
     w: weights.Weights,
     k: model.Kernels,
     s: cuda.Stream,
     m: model.Model,
     b: backend.Ernie,
+    opening_costs: [window_rows]lanes.config.Cost = undefined,
 };
 
 /// One rank, or two (the split the model runs, #3476's): rank 0 serves, rank 1 replays its ops (follower.zig).
@@ -91,19 +95,28 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     errdefer own.k.unload();
     // a folder with moe_L{NN}.tffp6: those layers' experts launch from TFQ v6's module on each shard's route
     if (own.w.tfq6Layers() > 0) try own.k.withTfq6(ctx.d, prompt_rows * own.w.config.moe.topk);
+    // Only batch_a8 needs separate room to quantize X ahead of the batched kernels.
+    if (!forward.routed_act_fp32 and own.w.tfq6A8() > 0) {
+        const m = own.w.config.moe;
+        try own.k.tfq.?.reserveMoeXq(prompt_rows * m.topk, @max(m.latent, m.inter));
+    }
+    // decode qmmf launches dependent (sm_90 on): each loads its weights while the kernel before ends, then waits for it
+    own.k.lane.pdl = sm >= 90 and try @import("sys").environment.read(bool, "TF_ERNIE55_PDL", true);
     own.s = try cuda.Stream.init(ctx.d, false);
     errdefer own.s.deinit();
     // a stream may hold its prompt and reply and a verify window past them
     own.m = try model.Model.init(gpa, ctx.d, own.s, &own.w, &own.k, prompt_rows, @intCast(o.context + window_rows), o.tp == 2);
     errdefer own.m.deinit();
     if (own.link) |l| own.m.peer = l.peer();
+    if (o.tp == 2) own.m.bf16_prompt = @import("qmmf_bf16.zig").serving(&own.k.lane, ctx.d);
+    if (o.tp == 2) own.m.bulk = @import("qmmf_bulk.zig").Bulk.serving(&own.k.lane, ctx);
     own.b = try backend.Ernie.init(gpa, &own.m, 1);
     errdefer own.b.deinit();
     if (o.rank == 0) own.b.link = own.link;
     var peer_room: ?tp.PeerRoom = null;
     if (own.link) |l| peer_room = (try l.agreeRoom(ctx.d, if (o.room) |r| r.read(r.ctx) orelse 0 else std.math.maxInt(u64))).peer;
     const layout = own.m.layout();
-    std.log.info("ernie5_5: world={d}, rank={d}, layers={d}, context={d}, weights {d:.2} GiB, DSA rows on {d}-position pages ({d} B/tok, fixed {d:.1} MiB/stream)", .{ o.tp, o.rank, own.w.config.layers, o.context, @as(f64, @floatFromInt(own.w.uploaded())) / (1 << 30), Paging.rows, layout.token_bytes, @as(f64, @floatFromInt(layout.fixed_bytes)) / (1 << 20) });
+    std.log.info("ernie5_5: world={d}, rank={d}, layers={d}, context={d}, weights {d:.2} GiB, DSA rows on {d}-position pages ({d} B/tok, fixed {d:.1} MiB/stream), qmmf pdl={}", .{ o.tp, o.rank, own.w.config.layers, o.context, @as(f64, @floatFromInt(own.w.uploaded())) / (1 << 30), Paging.rows, layout.token_bytes, @as(f64, @floatFromInt(layout.fixed_bytes)) / (1 << 20), own.k.lane.pdl });
     if (own.w.tfq6Layers() > 0) std.log.info("ernie5_5: TFQ v6 routed experts in {d} layers, {d} of them on the A8 route", .{ own.w.tfq6Layers(), own.w.tfq6A8() });
     return .{
         .backend = own.b.backend(),
@@ -121,7 +134,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
 
 fn followRank(ptr: *anyopaque) anyerror!void {
     const own = of(ptr);
-    return follower.loop(own.gpa, &own.m, own.link.?);
+    return follower.loop(own.gpa, &own.m, own.link.?, if (own.chain) |*c| c else null);
 }
 
 /// The verify windows timed on the loaded model for the depth rule (rank 0; the other rank replays them).
@@ -131,9 +144,38 @@ pub fn priceWindows(ptr: *anyopaque, io: std.Io, _: *const cuda.Context, _: []co
     try own.b.measure(io);
     const c = own.b.costs[0..own.b.timed];
     std.log.info("ernie5_5: a verify window of 1 row {d:.2} ms, of {d} rows {d:.2} ms", .{ c[0].ms, c.len, c[c.len - 1].ms });
+    if (own.b.halves) std.log.info("ernie5_5: a greedy window of 1 row on the head's halves {d:.2} ms", .{own.b.greedy_ms});
     var out = facts;
     out.window_costs = c;
+    if (own.m.peer != null and own.w.draft != null) out.opening_costs = openingCosts(c, &own.opening_costs);
     return out;
+}
+
+/// Keep the plain price and fit a line through the drafted widths for the opening choice.
+fn openingCosts(raw: []const lanes.config.Cost, out: []lanes.config.Cost) []const lanes.config.Cost {
+    if (raw.len < 4 or raw.len > out.len) return &.{};
+    const n: f64 = @floatFromInt(raw.len - 1);
+    const center = (2 + @as(f64, @floatFromInt(raw.len))) / 2;
+    var total: f64 = 0;
+    var cross: f64 = 0;
+    var spread: f64 = 0;
+    for (raw, 1..) |c, w| {
+        if (c.width != w or !(c.ms > 0) or !std.math.isFinite(c.ms)) return &.{};
+        if (w == 1) continue;
+        const x = @as(f64, @floatFromInt(w)) - center;
+        total += c.ms;
+        cross += x * (c.ms - raw[1].ms);
+        spread += x * x;
+    }
+    const slope = cross / spread;
+    if (!(slope > 0) or !std.math.isFinite(slope)) return &.{};
+    out[0] = raw[0];
+    for (raw[1..], out[1..raw.len]) |c, *price| {
+        const ms = total / n + slope * (@as(f64, @floatFromInt(c.width)) - center);
+        if (!(ms > 0) or !std.math.isFinite(ms)) return &.{};
+        price.* = .{ .width = c.width, .ms = ms };
+    }
+    return out[0..raw.len];
 }
 
 pub fn benchmark(ptr: *anyopaque) struct { ranks: ?u32, group: ?[]const u8 } {
@@ -168,6 +210,7 @@ fn of(ptr: *anyopaque) *Owned {
 
 fn release(ptr: *anyopaque) void {
     const own = of(ptr);
+    if (own.chain) |*c| c.deinit();
     own.b.deinit();
     own.m.deinit();
     own.s.deinit();
@@ -209,15 +252,30 @@ pub const OpenedDrafter = struct {
 /// The bundled draft from `dir` (the checkpoint's folder) on the loaded model; the lane core then asks for its taps.
 pub fn openDrafter(gpa: std.mem.Allocator, io: std.Io, ptr: *anyopaque, dir: []const u8, _: u8) !OpenedDrafter {
     const own = of(ptr);
-    // the draft runs on rank 0 alone (its taps and draws are rank 0's): the other rank serves without it
-    if (own.m.peer) |p| if (p.rank != 0) return error.MtpDepthZero;
+    // draft runs on rank 0 (its taps are rank 0's); the other rank holds the Markov head for its half
+    const halves = own.m.peer != null and try @import("sys").environment.read(bool, "TF_ERNIE55_DRAFT_HALVES", true);
+    if (own.m.peer) |p| if (p.rank != 0) {
+        if (halves and own.m.halves != null and own.chain == null) {
+            const mk = try own.w.loadMarkov(io, own.m.d, dir);
+            own.chain = try draft_halves.Chain.init(own.gpa, &own.m, mk.w1, mk.w2, own.w.config.dspark.block);
+        }
+        return error.MtpDepthZero;
+    };
     if (own.w.draft != null) return error.DSparkAlreadyAttached;
+    // the confidence head prices greedy verify rows by default (0 disables; never without the head)
+    const chances = try @import("sys").environment.read(bool, "TF_ERNIE55_CONFIDENCE", true);
     try own.w.loadDraft(io, own.m.d, dir);
-    const d = try drafter.Drafter.init(gpa, &own.m);
+    const d = try drafter.Drafter.init(gpa, &own.m, chances);
     errdefer d.deinit();
+    if (halves and own.m.halves != null) {
+        d.x.chain = try draft_halves.Chain.init(own.gpa, &own.m, own.w.draft.?.w1, own.w.draft.?.w2, d.x.rows);
+        d.x.link = own.link;
+    }
+    d.x.score = d.chances; // the hold is timed with the scoring on
+    // the timed hold's first block agrees on the halves with the other rank
     const hold = try d.time(io);
     d.step_ms = hold / @as(f64, @floatFromInt(d.x.rows));
-    std.log.info("ernie5_5: the bundled DSpark draft: {d} layers, a {d}-row block, taps {any}, a hold {d:.2} ms", .{ d.x.w.layers.len, d.x.rows, own.w.config.dspark.taps[0..own.w.config.dspark.taps_n], hold });
+    std.log.info("ernie5_5: the bundled DSpark draft: {d} layers, a {d}-row block, taps {any}, a hold {d:.2} ms, draft halves {}, chances {}", .{ d.x.w.layers.len, d.x.rows, own.w.config.dspark.taps[0..own.w.config.dspark.taps_n], hold, d.x.halved orelse false, d.chances });
     return .{ .drafter = d.drafter(), .ctx = d, .close = closeDrafter, .reserve = reserveDrafter };
 }
 
@@ -263,6 +321,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.DSparkAlreadyAttached => "ERNIE 5.5's bundled DSpark draft is attached once",
         error.DraftShape => "the bundled DSpark draft needs a block of at most 7 rows and the target's MoE",
         error.NonFiniteLogits => "the model's logits were not finite for this request",
+        error.NonFiniteConfidence => "the DSpark draft's confidence head met a non-finite value for this request",
         error.Ernie55World => "--tp: ERNIE 5.5 on CUDA serves at 1 or 2 tensor-parallel ranks (--tp 2: rank 0 serves, rank 1 follows)",
         error.BadRank => "--rank: ERNIE 5.5 at --tp 2 takes rank 0 or 1",
         error.BadCheckpointDigest => "TENSORFOLD_CHECKPOINT_SHA256 must be a 64-character hex SHA-256 digest",
@@ -296,4 +355,83 @@ test "a rank of two's share leaves the other half of the experts, and rank 1 the
     try std.testing.expectEqual(@as(u64, 3_422_552_064), expertBytes(&c));
     try std.testing.expectEqual(total - 143_747_186_688 / 2, share(&c, total, 0));
     try std.testing.expectEqual(total - 143_747_186_688 / 2 - 10_267_656_192, share(&c, total, 1));
+}
+
+test "opening costs: greedy and sampled streams open at the same depth across neighboring curves" {
+    const t = std.testing;
+    const a = t.allocator;
+    for ([_]f64{ 86.845, 85.9 }, [_]i64{ 5, 6 }) |seventh, raw_depth| {
+        const ms = [_]f64{ 60.152, 65.103, 70.026, 76.504, 79.421, 83.587, seventh, 88.797 };
+        var raw: [ms.len]lanes.config.Cost = undefined;
+        for (&raw, ms, 1..) |*c, v, w| c.* = .{ .width = @intCast(w), .ms = v };
+        var fitted: [ms.len]lanes.config.Cost = undefined;
+        const first = openingCosts(&raw, &fitted);
+        try t.expectEqual(raw.len, first.len);
+        try t.expectEqual(raw[0], first[0]);
+        var cfg = try lanes.Config.init(a, .{
+            .exact_width = 8,
+            .drafts = 7,
+            .mtp = true,
+            .speculate = true,
+            .speculate_early = false,
+            .fixed_draft_block = true,
+            .plain_guard = true,
+            .mtp_step_ms = 18.5 / 7.0,
+            .window_costs = &raw,
+            .opening_costs = first,
+        }, 8, 7);
+        defer cfg.deinit(a);
+        var fake: lanes.fake.Fake = .{ .gpa = a };
+        defer fake.deinit();
+        var clock: lanes.fake.FixedClock = .{};
+        var e = lanes.Engine.init(a, &cfg, fake.backend(), clock.clock());
+        defer e.deinit();
+        var s = try lanes.Stream.init(a, .{ .id = "first", .prompt = &.{1}, .max_new = 64 });
+        defer s.deinit(a);
+        var control = try lanes.Stream.init(a, .{ .id = "raw", .prompt = &.{1}, .max_new = 64 });
+        defer control.deinit(a);
+        try t.expectEqual(raw_depth, try e.rule.depth(lanes.windows.who(&control)));
+        try e.addStream(&s);
+        defer e.discard(&s);
+        var sampled = try lanes.Stream.init(a, .{ .id = "sampled", .prompt = &.{1}, .max_new = 64, .sampling = .{ .temperature = 1, .seed = 42 } });
+        defer sampled.deinit(a);
+        try e.addStream(&sampled);
+        defer e.discard(&sampled);
+        var third = try lanes.Stream.init(a, .{ .id = "third", .prompt = &.{1}, .max_new = 64 });
+        defer third.deinit(a);
+        try e.addStream(&third);
+        defer e.discard(&third);
+        var fourth = try lanes.Stream.init(a, .{ .id = "fourth", .prompt = &.{1}, .max_new = 64 });
+        defer fourth.deinit(a);
+        try e.addStream(&fourth);
+        defer e.discard(&fourth);
+        try t.expectEqual(@as(usize, 4), e.live.items.len);
+        for (e.live.items) |stream| {
+            try t.expectEqual(@as(u32, 5), stream.next.?.count);
+            try t.expectEqual(@as(?f64, seventh + 18.5), try e.rule.roundCost(6, lanes.windows.who(stream)));
+        }
+        try t.expectEqual(@as(?f64, seventh), cfg.shared_costs.get(7));
+    }
+}
+
+test "opening costs: fit only the drafted widths and reject invalid inputs and predictions" {
+    const t = std.testing;
+    var out: [4]lanes.config.Cost = undefined;
+    var raw = [_]lanes.config.Cost{
+        .{ .width = 1, .ms = 1 }, .{ .width = 2, .ms = 4 }, .{ .width = 3, .ms = 9 }, .{ .width = 4, .ms = 8 },
+    };
+    const line = openingCosts(&raw, &out);
+    try t.expectEqual(@as(usize, 4), line.len);
+    for (line, [_]f64{ 1, 5, 7, 9 }, 1..) |c, ms, w| {
+        try t.expectEqual(w, c.width);
+        try t.expectEqual(ms, c.ms);
+    }
+    for (0..4) |n| try t.expectEqual(@as(usize, 0), openingCosts(raw[0..n], &out).len);
+    for ([_]f64{ 0, -1, 4, 3, 100, std.math.nan(f64), std.math.inf(f64) }) |v| {
+        raw[3].ms = v;
+        try t.expectEqual(@as(usize, 0), openingCosts(&raw, &out).len);
+    }
+    raw[3].ms = 8;
+    raw[0].ms = 0;
+    try t.expectEqual(@as(usize, 0), openingCosts(&raw, &out).len);
 }

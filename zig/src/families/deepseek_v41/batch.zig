@@ -23,7 +23,9 @@ const sessions_gpu = @import("sessions_gpu.zig");
 const batch_engram = @import("batch_engram.zig");
 const batch_graph = @import("batch_graph.zig");
 const batch_target = @import("batch_target.zig");
+const batch_tree = @import("batch_tree.zig");
 const batch_prof = @import("batch_prof.zig");
+const marks = @import("marks.zig");
 
 pub const Error = error{ BadWindow, NotAChain, RowsCap, BadPlan, TreeWindow, Sampling, Slots };
 
@@ -84,6 +86,7 @@ pub const Batch = struct {
     prof: ?*WinProf = null, // TF_DSV41_WIN_PROF=1: host ns per runRows step, logged at deinit; null: no clock reads
     /// the session store (model.zig): each slot's kept rows are its committed ids
     sess: ?*sessions_gpu.Sessions = null,
+    tree: batch_tree.State = .{},
 
     /// After Runner.bind and SlotSet.bindBases (the stacked roles have addresses): the table, the Engram stages.
     pub fn init(gpa: std.mem.Allocator, f: *fwd.Forward, ss: *slots_mod.SlotSet, cap: u32) !*Batch {
@@ -139,6 +142,12 @@ pub const Batch = struct {
             };
             std.log.scoped(.dsv41).info("row graphs: on, buckets up to {d} rows, context buckets of {d}{s}", .{ cap, s.bucket, if (b.rg.split) " (split after the head's layers)" else "" });
         }
+        // TF_DSV41_GRAPH_MARKS: a ring of timing events the row windows record at their block groups' boundaries
+        const stride = try @import("sys").environment.read(u32, "TF_DSV41_GRAPH_MARKS", 0);
+        if (stride > 0) {
+            r.marks = try marks.Marks.create(gpa, r.d, stride);
+            std.log.scoped(.dsv41).info("graph marks: {d} timing events, a mark every {d} block groups{s}", .{ marks.max, stride, if (s.on) "" else ", the windows eager (no graphs)" });
+        }
         const bindings = [_]run.Runner.External{
             .{ .role = rowmode.table_role, .addr = b.tab.dev.ptr },
             .{ .role = taps_stash_role, .addr = if (b.taps_stash) |buf| buf.ptr else 0 },
@@ -153,9 +162,19 @@ pub const Batch = struct {
         for (b.stages.items) |*st| try st.drain();
     }
     pub fn deinit(b: *Batch) void {
+        if (b.tree.stats.parallel > 0 or b.tree.stats.fallbacks > 0) {
+            std.log.scoped(.dsv41).info("row tree: {d} parallel ({d} main wins, {d} sibling wins), {d} fallbacks", .{ b.tree.stats.parallel, b.tree.stats.main_wins, b.tree.stats.sib_wins, b.tree.stats.fallbacks });
+        }
         if (b.prof) |p| {
             p.log(b.f.comm.rank());
             b.gpa.destroy(p);
+        }
+        if (b.f.runner.marks) |m| {
+            // the last window's marks, read once the device is quiet (nothing waits for a replay in deinit)
+            if (m.pending != .none) b.f.runner.stream.synchronize() catch {};
+            m.readPending();
+            m.destroy(b.gpa);
+            b.f.runner.marks = null;
         }
         if (b.g) |*g| g.deinit();
         for (b.stash.items) |*x| x.buf.free();
@@ -188,7 +207,8 @@ pub const Batch = struct {
     }
 
     /// The slot's rows of the last window's taps (draft/iface.zig Taps); a stashed window's from the taps stash.
-    pub fn tapsOf(b: *const Batch, slot: u32) ?struct { address: u64, rows: u32 } {
+    pub fn tapsOf(b: *const Batch, slot: u32) ?struct { address: u64, rows: u32, map: ?[]const u32 = null } {
+        if (batch_tree.tapsOf(b, slot)) |tp| return .{ .address = tp.address, .rows = tp.rows, .map = tp.map };
         const p = b.pend[slot] orelse return null;
         const row = tapsBytes(b.f);
         if (p.stashed) {
@@ -203,6 +223,7 @@ pub const Batch = struct {
 
     /// Every pending window kept whole before a one-slot operation or a new round; the leader sends op_rows_keep.
     pub fn settle(b: *Batch) !void {
+        try batch_tree.cleanupPendingShadows(b);
         for (b.pend, 0..) |p, s| if (p) |x| try b.keep(@intCast(s), x.n - 1);
     }
 
@@ -288,6 +309,17 @@ pub const Batch = struct {
         defer if (r.taps_mark) |*m| {
             m.armed = false;
         };
+        // TF_DSV41_GRAPH_MARKS: read the previous window, plan this whole one, bracket its launch
+        const mk = r.marks;
+        if (mk) |m| {
+            m.readPending();
+            m.planWindow(cs);
+            r.mark_base = 0;
+            try m.roundStart(r.stream);
+        }
+        defer if (mk) |m| {
+            m.armed = false;
+        };
         pt.mark(.bookkeep);
         if (b.g) |*g| {
             const fp = b.fingerprint();
@@ -295,6 +327,8 @@ pub const Batch = struct {
             // TF_DSV41_ROUND_GRAPH=split: the head's graph, then the tail's, launched while the GPU runs the head
             const at = if (b.rg.split) round_graph.splitAt(cs, b.rg.head) else null;
             const parts: [2][2]usize = if (at) |i| .{ .{ 0, i }, .{ i, cs.len } } else .{ .{ 0, cs.len }, .{ cs.len, cs.len } };
+            var captured = false;
+            var eager = false;
             for (parts, 0..) |sp, pi| {
                 if (sp[0] == sp[1]) continue;
                 b.span = sp;
@@ -304,20 +338,26 @@ pub const Batch = struct {
                 pt.mark(if (pi == 0) .launch_head else .launch_tail);
                 switch (out) {
                     .captured => {
+                        captured = true;
                         const ns = ph.nowNs() - t0;
                         b.stats.captures += 1;
                         b.stats.capture_ns += ns;
                         if ((try graphLog())) std.log.scoped(.dsv41).info("row graphs: capture {d} ({d} rows, context bucket {d}, part {d}) in {d:.1} ms", .{ g.cache.stats.captured, pk.rows, pk.ctx, pk.part, @as(f64, @floatFromInt(ns)) / 1e6 });
                     },
-                    .eager => b.stats.eager += 1,
+                    .eager => {
+                        b.stats.eager += 1;
+                        eager = true;
+                    },
                     .replayed => {},
                 }
                 if (outcomeLog(out, g)) std.log.scoped(.dsv41).info("row graphs: capture {d} ({d} rows, context bucket {d}, part {d}), {d} replayed", .{ g.cache.stats.captured, pk.rows, pk.ctx, pk.part, g.cache.stats.replayed });
             }
+            if (mk) |m| try m.roundEnd(r.stream, if (captured) .capture else if (eager) .eager else .replay);
             if (at != null) b.stats.split += 1;
             return f.gatedEnd();
         }
         try r.timedWindow(cs);
+        if (mk) |m| try m.roundEnd(r.stream, .eager);
         try f.gatedEnd();
     }
 
@@ -371,12 +411,13 @@ pub const Batch = struct {
     /// The slot's pending window dropped on every rank with no row committed (op_rows_drop): it stays put.
     pub fn drop(b: *Batch, slot: u32) !void {
         if (slot >= b.ss.n) return error.Slots;
+        try batch_tree.cleanupSlotShadows(b, slot);
         if (b.pend[slot] == null) return;
         if (b.ss.leads()) try b.f.link.?.send(&.{ slots_mod.op_rows_drop, slot });
         try b.dropPending(slot);
     }
 
-    fn dropPending(b: *Batch, slot: u32) !void {
+    pub fn dropPending(b: *Batch, slot: u32) !void {
         if (slot >= b.ss.n) return error.Slots;
         const tx = b.ss.transaction(slot);
         if (tx.state.pending != null) try tx.rollback();
@@ -384,9 +425,15 @@ pub const Batch = struct {
         b.ss.state(slot).pending = null;
     }
 
-    fn stashOf(b: *Batch, L: u32) ?*Stash {
+    fn stashOf(b: *const Batch, L: u32) ?*const Stash {
         for (b.stash.items) |*x| if (x.layer == L) return x;
         return null;
+    }
+
+    pub fn stashAddr(b: *const Batch, L: u32, slot: u32) ?u64 {
+        const x = b.stashOf(L) orelse return null;
+        const w = 2 * @as(usize, b.f.cfg.head_dim);
+        return x.buf.ptr + 2 * w * rowtab.seg_max * slot;
     }
 
     /// The pending windows' ratio-2 projection rows copied aside on every rank, before a later forward overwrites them.
@@ -411,6 +458,8 @@ pub const Batch = struct {
     /// A slot leaves (every rank, the leader's order): its pending window dropped, then Forward.release on it.
     pub fn release(b: *Batch, slot: u32) !void {
         if (slot >= b.ss.n) return error.Slots;
+        try batch_tree.cleanupSlotShadows(b, slot);
+        b.tree.clearSlot(slot);
         if (b.ss.leads()) try b.f.link.?.send(&.{ slots_mod.op_rows_drop, slot });
         try b.dropPending(slot);
         try b.ss.activate(slot);
@@ -420,6 +469,8 @@ pub const Batch = struct {
     /// A slot leaves as a session turn: pending window kept, slot activated, entry saved, slot emptied (every rank).
     pub fn saveTurn(b: *Batch, slot: u32, ss: *sessions_gpu.Sessions) !void {
         if (slot >= b.ss.n) return error.Slots;
+        try batch_tree.cleanupSlotShadows(b, slot);
+        b.tree.clearSlot(slot);
         if (b.pend[slot]) |p| try b.keep(slot, p.n - 1);
         try b.ss.activate(slot);
         _ = try ss.save();
@@ -452,6 +503,9 @@ pub const Batch = struct {
             slots_mod.op_select => try b.ss.activate(@intCast(msg[1])),
             slots_mod.op_rows_keep => try b.keep(@intCast(msg[1]), @intCast(msg[2])),
             slots_mod.op_rows_drop => try b.dropPending(@intCast(msg[1])),
+            slots_mod.op_rows_fork => try batch_tree.forkShadowLocal(b, @intCast(msg[1]), @intCast(msg[2]), @intCast(msg[3])),
+            slots_mod.op_rows_take => try batch_tree.takeShadowLocal(b, @intCast(msg[1]), @intCast(msg[2]), @intCast(msg[3]), @intCast(msg[4])),
+            slots_mod.op_rows_unfork => try batch_tree.unforkShadowLocal(b, @intCast(msg[1])),
             op_engram_warm => {
                 var asks: [max_warm]iface.Warm = undefined;
                 var ids: [max_warm * max_warm_ids]u32 = undefined;
@@ -499,14 +553,17 @@ pub const Batch = struct {
     const fingerprint = batch_graph.fingerprint;
 };
 
-/// The forward's options for a row-mode program (block.Options.rows: RowWin's selections).
+/// Row-mode options for multi-slot batches: pin batch-invariant dispatch so peers cannot alter reductions.
 pub fn rowOptions(f: *const fwd.Forward) block.Options {
     var o = f.opts;
     o.rows = true;
+    o.batch_invariant = true;
+    o.preserve_grouped_dense = true;
+    o.mhc_pf_rows = 0;
     return o;
 }
 
-fn tapsBytes(f: *const fwd.Forward) usize {
+pub fn tapsBytes(f: *const fwd.Forward) usize {
     return 2 * f.cfg.dspark_targets.items().len * @as(usize, f.cfg.hidden);
 }
 
@@ -516,7 +573,7 @@ fn engramCols(f: *const fwd.Forward, h: *const eh.Host) usize {
 }
 
 /// Engram's tail after committing `ids`: (tail + ids)[-keep_n:].
-fn tailAfter(st: *fwd.Slot, keep_n: usize, ids: []const u32) void {
+pub fn tailAfter(st: *fwd.Slot, keep_n: usize, ids: []const u32) void {
     st.tail_len = eh.tailAfter(&st.tail, st.tail_len, keep_n, ids);
 }
 

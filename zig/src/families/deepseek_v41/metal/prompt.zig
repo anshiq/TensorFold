@@ -15,22 +15,22 @@ const vrows = @import("vision_rows.zig");
 const prep = @import("vision_prep.zig");
 const pp = @import("prompt_prof.zig");
 const pc = @import("prompt_chunk.zig");
+const pe = @import("prompt_engram.zig");
 const Chunk = pc.Chunk;
-const submit = pc.submit;
 
 const Config = host.config.Config;
 const ced = host.ced;
 const Ref = ctx_.Ref;
 const g = pipelines.glue;
 const cl = @import("calls.zig");
-const eng = pipelines.engram;
-const cv = ctx_.cv;
 const plus = ctx_.plus;
 const whole = ctx_.whole;
 
 pub const Bufs = pb.Bufs;
 pub const Tail = pb.Tail;
 pub const Scratch = ps.Scratch;
+
+pub const score_rows: u32 = 128;
 
 pub const Opts = struct {
     /// rows a chunk carries (encoder and decoder passes alike)
@@ -44,11 +44,16 @@ pub const Opts = struct {
     ix_rows: u32 = 64,
     /// every decoder layer on every row (the reference the cone must equal)
     full: bool = false,
+    /// opt-in TF_DSV41_PREFILL=replay: decoder layers d.. run only the trailing kept rows (not exact)
+    replay: bool = false,
     /// routed experts on the decode row kernels instead of the grouped kernels (the reference for them)
     expert_loop: bool = false,
     /// a cold chunk of seg_min rows or more runs its first Engram span on its first seg % of rows first (0: one run)
     seg: u32 = 30,
     seg_min: u32 = 512,
+    pub fn isReplay(o: Opts) bool {
+        return o.replay and !o.full;
+    }
 };
 
 /// What a prompt reads: the config, kernels, RoPE tables, weights, Engram rows and the queue it commits on.
@@ -66,9 +71,13 @@ pub fn keptOf(c: *const Config, o: Opts) u32 {
     return @max(o.kept, kv.windowSlots(c) - c.window + 1);
 }
 
-/// The tail rows a slot keeps: the decoder's first layer's input cone.
+/// The tail rows a slot keeps: the decoder's first layer's input cone (or `keptOf` under replay).
 pub fn tailRows(c: *const Config, o: Opts) !u32 {
-    return ced.suffixRows(c, keptOf(c, o));
+    return if (o.isReplay()) keptOf(c, o) else ced.suffixRows(c, keptOf(c, o));
+}
+/// Refuses replay on prompts shorter than the kept suffix.
+pub fn checkReplayLen(c: *const Config, o: Opts, n: usize) !void {
+    if (o.isReplay() and n < keptOf(c, o)) return error.ReplayPromptTooShort;
 }
 
 /// The layers ced's cone needs: no KV source or Engram after the decoder's first layer, taps only in the decoder.
@@ -111,12 +120,17 @@ pub const Prompt = struct {
     ix: []i64 = &.{},
 
     pub fn init(device: mtl.Device, c: *const Config, o: Opts, limit: u32) !Prompt {
+        return initWith(device, c, o, limit, false);
+    }
+
+    pub fn initWith(device: mtl.Device, c: *const Config, o: Opts, limit: u32, with_tfq6: bool) !Prompt {
         const d = try check(c);
         if (o.chunk == 0 or o.head_rows == 0 or o.head_rows > keptOf(c, o) or o.taps_rows > c.window) return error.BadRows;
         if (c.layers > 64) return error.TooManyLayers;
         var s = try Scratch.init(device, c, o.chunk, o.ix_rows, limit);
         errdefer s.deinit();
-        var b = try Bufs.init(device, c, o.chunk, o.head_rows, o.taps_rows);
+        if (with_tfq6) try s.initTfq6(device, c);
+        var b = try Bufs.init(device, c, o.chunk, @max(o.head_rows, score_rows), o.taps_rows);
         errdefer b.deinit();
         const ix = try std.heap.page_allocator.alloc(i64, 3 * @as(usize, o.chunk) * c.engram_layers.len * c.hashCols());
         return .{ .o = o, .d = d, .s = s, .b = b, .ix = ix };
@@ -155,6 +169,7 @@ pub const Prompt = struct {
     /// Encoder chunks over [tail.end, upto): the next chunk fills ahead; an unstaged one between its command buffers.
     pub fn encode(p: *Prompt, env: Env, slot: *const kv.Slot, tail: *Tail, hist: []const u32, upto: u32) !void {
         if (upto > hist.len or upto < tail.end) return error.BadRows;
+        try checkReplayLen(env.c, p.o, hist.len);
         var cur: usize = 0;
         var staged = false;
         if (p.stage) |st| if (st.tail == tail and st.a == tail.end and tail.end < upto and st.b == try p.chunkEnd(tail.end, upto)) {
@@ -219,7 +234,7 @@ pub const Prompt = struct {
     /// Commits the chunk [a, b) reading input set `set` (its ids written; its Engram rows too unless `late`).
     fn encoderChunk(p: *Prompt, env: Env, slot: *const kv.Slot, tail: *const Tail, a: u32, b: u32, set: usize, late: ?Late) !Chunk {
         const c = env.c;
-        try p.s.writeRows(c, a, b - a, tail.cap);
+        try p.s.writeRows(c, a, b - a, tail.cap, 0);
         p.imageFlags(a, b);
         p.b.use(set);
         var ch: Chunk = .{};
@@ -246,24 +261,35 @@ pub const Prompt = struct {
         const x = p.px(env, slot, a, b);
         const bb = &p.b;
         try g.embed(&env.p.glue, ch.e, env.model.top.embed, bb.ids, bb.streams[0], bb.pres[0], rows, c.hidden, c.vocab);
-        if (p.images) |im| im.merge(ch.e, bb.streams[0], a, b);
+        ch.e.barrier();
+        if (p.images) |im| {
+            im.merge(ch.e, bb.streams[0], a, b);
+            ch.e.barrier();
+        }
         var i: u32 = 0;
+        var mark: usize = 0;
         while (i < p.d) : (i += 1) {
             const w = &env.model.layers[i];
             if (w.layer != i) return error.LayerOrder;
             const at = i % 2;
             if (std.mem.indexOfScalar(u32, c.engram_layers.items(), w.layer)) |li| {
                 if (late) |l| {
-                    if (l.m > 0 and li == firstEngram(c)) {
+                    if (l.m > 0 and li == pe.firstEngram(c)) {
                         i = try p.runs(env, slot, ch, a, b, l, li, i);
                         continue;
                     }
                     // the layers before run while this layer's rows are read and written
                     try p.between(env, ch, l, li, 0, rows);
                 }
-                try p.engram(&x, ch.e, w, li, bb.streams[at], 0, rows);
+                try ch.room(env.queue);
+                mark = ch.used();
+                try pe.encode(&p.b, &x, ch.e, w, li, bb.streams[at], 0, rows);
+                ch.spent(mark);
             }
+            try ch.room(env.queue);
+            mark = ch.used();
             try pl.encode(&x, ch.e, w, p.io(at), .{ .k = a, .o = a });
+            ch.spent(mark);
         }
         const e = ch.e;
         try pl.publish(&x, e, &env.model.layers[p.d], p.io(p.d % 2));
@@ -274,14 +300,16 @@ pub const Prompt = struct {
         const H = c.hidden;
         g.scatter(&env.p.glue, e, x.at(bb.streams[at], b - m, 8 * H), whole(tail.x), dest, m, 8 * H, 1);
         g.scatter(&env.p.glue, e, x.at(bb.pres[at], b - m, 16), whole(tail.pre), dest, m, 16, 1);
+        e.barrier();
     }
 
     /// Between command buffers: the open one committed, Engram layer index `li`'s rows [r0, r1) read and written.
     fn between(p: *Prompt, env: Env, ch: *Chunk, l: Late, li: usize, r0: u32, r1: u32) !void {
         const c = env.c;
         ch.close();
+        if (ch.n == Chunk.cap) try ch.flush();
         if (p.prof.first_ns == 0) p.prof.first_ns = now() - p.prof.t0;
-        if (li == firstEngram(c) and r0 == 0) {
+        if (li == pe.firstEngram(c) and r0 == 0) {
             // the chunk's first commit is out: the rest of this layer's reads, then the other layers', queue
             if (l.m > 0) p.issue(env, l.set, li, l.m, l.n);
             for (0..c.engram_layers.len) |lj| if (lj != li) p.issue(env, l.set, lj, 0, l.n);
@@ -301,8 +329,13 @@ pub const Prompt = struct {
             try p.between(env, ch, l, li, span[0], span[1]);
             const x = p.px(env, slot, a, a + span[1]);
             const w = &env.model.layers[i];
-            try p.engram(&x, ch.e, w, li, p.b.streams[i % 2], span[0], span[1] - span[0]);
-            for (i..end) |j| try pl.encode(&x, ch.e, &env.model.layers[j], p.io(j % 2), .{ .k = a + span[0], .o = a + span[0] });
+            try pe.encode(&p.b, &x, ch.e, w, li, p.b.streams[i % 2], span[0], span[1] - span[0]);
+            for (i..end) |j| {
+                try ch.room(env.queue);
+                const mark = ch.used();
+                try pl.encode(&x, ch.e, &env.model.layers[j], p.io(j % 2), .{ .k = a + span[0], .o = a + span[0] });
+                ch.spent(mark);
+            }
         }
         return end - 1;
     }
@@ -313,27 +346,49 @@ pub const Prompt = struct {
         const n = tail.end;
         const f = tail.done;
         if (n == f) return error.NothingToFinish;
+        try checkReplayLen(c, p.o, n);
         @memset(&p.keys, 0);
         @memset(&p.outs, 0);
         p.head = @min(p.o.head_rows, n - f);
         p.taps = @min(p.o.taps_rows, n - f);
         const st = p.keyStart(c, n, f, p.d);
         if (n - st > tail.cap or st < f) return error.TailShort;
+        const wmin: u32 = if (p.o.isReplay() and st > f) st else 0;
         var a = st;
         while (a < n) : (a = @min(n, a + p.o.chunk)) {
-            try p.decoderChunk(env, slot, tail, a, @min(n, a + p.o.chunk));
+            try p.decoderChunk(env, slot, tail, a, @min(n, a + p.o.chunk), wmin);
         }
+        p.publishTaps(c, slot);
         tail.done = n;
     }
 
+    /// After the decoder waits, copy the final row's rounded taps between the two shared buffers.
+    fn publishTaps(p: *const Prompt, c: *const Config, slot: *const kv.Slot) void {
+        const targets = c.dspark_targets.items();
+        if (p.taps == 0 or targets.len == 0) return;
+        const width = targets.len * c.hidden;
+        const all = p.tapRows(c);
+        const last = all[all.len - width ..];
+        const slot_taps = slot.taps orelse return;
+        const dst = slot_taps.slice(u16, width);
+        for (targets, 0..) |layer, t| {
+            // The decoder writes only the first entry naming each layer it runs.
+            if (layer < p.d or layer >= c.layers or std.mem.indexOfScalar(u32, targets[0..t], layer) != null) continue;
+            const col = t * c.hidden;
+            @memcpy(dst[col..][0..c.hidden], last[col..][0..c.hidden]);
+        }
+    }
+
     /// The first position layer L's window keys (k) or whole rows (o) start at, for a prompt ending at n.
-    fn keyStart(p: *const Prompt, c: *const Config, n: u32, f: u32, L: u32) u32 {
+    pub fn keyStart(p: *const Prompt, c: *const Config, n: u32, f: u32, L: u32) u32 {
         if (p.o.full) return f;
+        if (p.o.replay) return @max(f, n -| keptOf(c, p.o));
         return @max(f, n -| (p.outRows(c, L) + c.window - 1));
     }
 
-    fn outStart(p: *const Prompt, c: *const Config, n: u32, f: u32, L: u32) u32 {
+    pub fn outStart(p: *const Prompt, c: *const Config, n: u32, f: u32, L: u32) u32 {
         if (p.o.full) return f;
+        if (p.o.replay) return @max(f, n -| keptOf(c, p.o));
         return @max(f, n -| p.outRows(c, L));
     }
 
@@ -341,23 +396,22 @@ pub const Prompt = struct {
         return ced.layerRows(c, keptOf(c, p.o), L) catch unreachable;
     }
 
-    fn decoderChunk(p: *Prompt, env: Env, slot: *const kv.Slot, tail: *const Tail, a: u32, b: u32) !void {
-        try p.s.writeRows(env.c, a, b - a, tail.cap);
+    fn decoderChunk(p: *Prompt, env: Env, slot: *const kv.Slot, tail: *const Tail, a: u32, b: u32, wmin: u32) !void {
+        try p.s.writeRows(env.c, a, b - a, tail.cap, wmin);
         p.imageFlags(a, b);
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
-        const cb = env.queue.commandBuffer();
-        const e = cb.compute(.serial);
-        const done = p.decoderPass(env, slot, tail, e, a, b);
-        e.end();
+        var ch: Chunk = .{};
+        ch.open(env.queue);
+        const done = p.decoderPass(env, slot, tail, &ch, a, b, wmin);
+        if (done) |_| ch.close() else |_| ch.abandon();
         try done;
-        const tc = mtl.clock.seconds();
-        try submit(cb);
-        p.prof.dec_gpu_s += cb.gpuSeconds();
-        p.prof.dec_late_s += cb.gpuStart() - tc;
+        try ch.wait();
+        p.prof.dec_gpu_s += ch.gpuSeconds();
+        p.prof.dec_late_s += ch.lateSeconds();
     }
 
-    fn decoderPass(p: *Prompt, env: Env, slot: *const kv.Slot, tail: *const Tail, e: mtl.ComputeEncoder, a: u32, b: u32) !void {
+    fn decoderPass(p: *Prompt, env: Env, slot: *const kv.Slot, tail: *const Tail, ch: *Chunk, a: u32, b: u32, wmin: u32) !void {
         const c = env.c;
         const n = tail.end;
         const f = tail.done;
@@ -371,9 +425,10 @@ pub const Prompt = struct {
         for ([2][3]u32{ .{ r0, 0, first }, .{ 0, first, rows - first } }) |span| {
             if (span[2] == 0) continue;
             const dest = p.s.metaAt(p.s.rec.iota + span[1]);
-            g.scatter(&env.p.glue, e, plus(whole(tail.x), @as(usize, span[0]) * 8 * H), bb.streams[0], dest, span[2], 8 * H, 1);
-            g.scatter(&env.p.glue, e, plus(whole(tail.pre), @as(usize, span[0]) * 16), bb.pres[0], dest, span[2], 16, 1);
+            g.scatter(&env.p.glue, ch.e, plus(whole(tail.x), @as(usize, span[0]) * 8 * H), bb.streams[0], dest, span[2], 8 * H, 1);
+            g.scatter(&env.p.glue, ch.e, plus(whole(tail.pre), @as(usize, span[0]) * 16), bb.pres[0], dest, span[2], 16, 1);
         }
+        ch.e.barrier();
         const T: u32 = @intCast(c.dspark_targets.len);
         var ran: u32 = p.d;
         for (p.d..c.layers) |li| {
@@ -384,13 +439,16 @@ pub const Prompt = struct {
             if (ka >= b) break;
             const oa = @min(b, @max(a, p.outStart(c, n, f, L)));
             const at = (L - p.d) % 2;
+            try ch.room(env.queue);
+            const mark = ch.used();
             if (std.mem.indexOfScalar(u32, c.dspark_targets.items(), L)) |t| {
-                // the tap of rows [n - taps, n) of this chunk, and the last row's into the slot (a one-row launch's)
+                // With no tap history, write the last row directly into the slot.
                 const t0 = @max(ka, n - p.taps);
-                if (t0 < b) g.hcmean(&env.p.glue, e, x.at(bb.streams[at], t0, 8 * H), plus(bb.taps, (@as(usize, t0 - (n - p.taps)) * T + t) * H * 2), b - t0, H, T * H);
-                if (b == n) g.hcmean(&env.p.glue, e, x.at(bb.streams[at], n - 1, 8 * H), .{ .buf = slot.taps.?, .off = t * H * 2 }, 1, H, T * H);
+                if (t0 < b) g.hcmean(&env.p.glue, ch.e, x.at(bb.streams[at], t0, 8 * H), plus(bb.taps, (@as(usize, t0 - (n - p.taps)) * T + t) * H * 2), b - t0, H, T * H);
+                if (b == n and p.taps == 0) g.hcmean(&env.p.glue, ch.e, x.at(bb.streams[at], n - 1, 8 * H), .{ .buf = slot.taps.?, .off = t * H * 2 }, 1, H, T * H);
             }
-            try pl.encode(&x, e, w, p.io(at), .{ .k = ka, .o = oa, .compress = false });
+            try pl.encode(&x, ch.e, w, p.io(at), .{ .k = ka, .o = oa, .wmin = wmin, .compress = false });
+            ch.spent(mark);
             p.keys[li] += b - ka;
             p.outs[li] += b - oa;
             ran = L + 1;
@@ -398,13 +456,23 @@ pub const Prompt = struct {
         if (ran == c.layers) {
             const h0 = @max(a, n - p.head);
             if (h0 < b) {
+                try ch.room(env.queue);
+                const mark = ch.used();
                 const last = (c.layers - p.d) % 2;
                 const hr = plus(bb.hf, @as(usize, h0 - (n - p.head)) * H * 2);
                 const hn = plus(bb.hfn, @as(usize, h0 - (n - p.head)) * H * 2);
                 const lg = plus(bb.logits, @as(usize, h0 - (n - p.head)) * c.vocab * 4);
-                cl.hcpre(env.p, e, x.at(bb.streams[last], h0, 8 * H), x.at(bb.pres[last], h0, 16), hr, b - h0, H);
-                g.rmsnorm(&env.p.glue, e, hr, env.model.top.norm, hn, b - h0, H, c.eps);
-                if (env.model.top.head_x3) |m| try x.x3Proj(e, m, hn, lg, b - h0, true) else try g.mv(&env.p.glue, e, hn, env.model.top.head, lg, b - h0, H, c.vocab, true);
+                cl.hcpre(env.p, ch.e, x.at(bb.streams[last], h0, 8 * H), x.at(bb.pres[last], h0, 16), hr, b - h0, H);
+                ch.e.barrier();
+                g.rmsnorm(&env.p.glue, ch.e, hr, env.model.top.norm, hn, b - h0, H, c.eps);
+                ch.e.barrier();
+                if (env.model.top.head_x3) |m| {
+                    try x.x3Proj(ch.e, m, hn, lg, b - h0, true);
+                } else if (env.model.top.head_lbf11 != null and env.p.lbf11 != null and (b - h0) <= 16) {
+                    env.p.lbf11.?.encode(ch.e, hn.buf, hn.off, env.model.top.head_lbf11.?, lg.buf, lg.off, b - h0, H, c.vocab, 0, 0, 1, true, false);
+                } else try g.mv(&env.p.glue, ch.e, hn, env.model.top.head, lg, b - h0, H, c.vocab, true);
+                ch.e.barrier();
+                ch.spent(mark);
             }
         }
     }
@@ -441,7 +509,7 @@ pub const Prompt = struct {
         const c = env.c;
         if (c.engram_layers.len == 0) return;
         try p.hashRows(env, hist, a, b, l.set);
-        p.issue(env, l.set, firstEngram(c), 0, if (l.m > 0) l.m else b - a);
+        p.issue(env, l.set, pe.firstEngram(c), 0, if (l.m > 0) l.m else b - a);
         if (p.prof.issue_ns == 0) p.prof.issue_ns = now() - t0;
     }
 
@@ -467,7 +535,7 @@ pub const Prompt = struct {
     fn issue(p: *const Prompt, env: Env, set: usize, li: usize, r0: u32, r1: u32) void {
         const l = env.lookup orelse return;
         const s = l.source orelse return;
-        const hl = hostIndex(l, env.c, li) orelse return;
+        const hl = pe.hostIndex(l, env.c, li) orelse return;
         const C = env.c.hashCols();
         s.vtable.issue(s.ptr, hl, p.ixOf(env.c, set, hl, r1)[r0 * C ..]) catch |e| if (!@import("builtin").is_test) std.log.scoped(.dsv41).warn("engram: prefetch of layer {d} failed ({t})", .{ env.c.engram_layers.items()[li], e });
     }
@@ -504,43 +572,15 @@ pub const Prompt = struct {
         const K = c.hashCols() * c.engram_head_dim;
         const all: []u16 = @alignCast(std.mem.bytesAsSlice(u16, p.b.bytes(p.b.sets[set].rows[li], 2 * @as(usize, r1) * K)));
         const out = all[r0 * K ..];
-        const hl = hostIndex(l, c, li) orelse return error.NotEngram;
+        const hl = pe.hostIndex(l, c, li) orelse return error.NotEngram;
         const idx = p.ixOf(c, set, hl, r1)[r0 * c.hashCols() ..];
         const s = l.source orelse return host.engram_host.indexRows(idx, c.engram_head_dim, out);
         try s.vtable.rows(s.ptr, hl, idx, c.engram_head_dim, out);
-    }
-
-    /// forward.zig's step (bf16 rows in, from act_quant), wkv on the prompt MMA, into chunk rows [r0, r0 + rows).
-    fn engram(p: *const Prompt, x: *const pl.Px, e: mtl.ComputeEncoder, l: *const weights.Layer, li: usize, streams: Ref, r0: u32, rows: u32) !void {
-        const w = l.engram orelse return error.EngramWeightsMissing;
-        const ep = &x.p.engram;
-        const b = &p.b;
-        const call = forward.engramCall(x.c, rows);
-        // an EXL3 pack's wkv is a trellis group, the release's an FP8 projection
-        const x3: ?weights.X3Matrix = if (l.x3) |*m| m.m.engram_wkv orelse return error.EngramWeightsMissing else null;
-        const kn = if (x3) |v| [2]usize{ v.k, v.n } else [2]usize{ w.wkv.k, w.wkv.n };
-        if (kn[0] != call.cols * eng.head or kn[1] != call.n) return error.BadEngramShape;
-        const st = plus(streams, @as(usize, r0) * 8 * x.c.hidden);
-        try eng.encodeAq(ep, e, cv(eng.Ref, plus(b.rows[li], @as(usize, r0) * kn[0] * 2)), cv(eng.Ref, b.emb), call);
-        const mma = pipelines.fp8_mma;
-        if (x3) |v| try x.x3Proj(e, v, b.emb, b.ekv, rows, false) else try mma.encode(&x.p.mma, e, cv(mma.Ref, b.emb), cv(mma.Ref, w.wkv.w), cv(mma.Ref, w.wkv.s), cv(mma.Ref, b.ekv), .{ .k = w.wkv.k, .n = w.wkv.n, .rows = rows, .out = .bf16 });
-        try eng.encodeGate(ep, e, cv(eng.Ref, st), cv(eng.Ref, b.ekv), cv(eng.Ref, w.q), cv(eng.Ref, w.k), cv(eng.Ref, plus(b.mask, r0)), cv(eng.Ref, b.gate), call);
-        try eng.encodeAdd(ep, e, cv(eng.Ref, st), cv(eng.Ref, b.ekv), cv(eng.Ref, b.gate), cv(eng.Ref, st), call);
     }
 };
 
 /// A cold chunk of `n` rows in input set `set`: its Engram rows fill late; `m` > 0: its first Engram span in two runs.
 const Late = struct { set: usize, m: u32, n: u32 };
-
-/// The Engram layer the encoder meets first (its reads start before the first commit).
-fn firstEngram(c: *const Config) usize {
-    return std.mem.indexOfMin(u32, c.engram_layers.items());
-}
-
-/// The host's index of the config's Engram layer index `li`.
-fn hostIndex(l: forward.Lookup, c: *const Config, li: usize) ?usize {
-    return std.mem.indexOfScalar(u32, l.host.layer_ids, c.engram_layers.items()[li]);
-}
 
 test "the cone's rows by layer under the release config: kept 128, the ring's spare rows" {
     const c: Config = .{};
@@ -548,5 +588,7 @@ test "the cone's rows by layer under the release config: kept 128, the ring's sp
     try std.testing.expectEqual(@as(u32, 128), keptOf(&c, o));
     try std.testing.expectEqual(@as(u32, 17), keptOf(&c, .{ .kept = 1 }));
     try std.testing.expectEqual(@as(u32, 128 + 20 * 127), try tailRows(&c, o));
+    try std.testing.expectEqual(@as(u32, 128), try tailRows(&c, .{ .replay = true }));
     try std.testing.expectEqual(@as(u32, 20), try check(&c));
+    _ = @import("prefill_mode.zig");
 }

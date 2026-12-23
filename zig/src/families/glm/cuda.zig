@@ -36,6 +36,8 @@ pub const sampler = @import("cuda_sampler.zig");
 pub const prompt_sink = @import("cuda_prompt_sink.zig");
 pub const prompt_solo = @import("cuda_prompt_solo.zig");
 pub const prompt_logprobs = @import("cuda_prompt_logprobs.zig");
+pub const prompt_pieces = @import("cuda_prompt_pieces.zig");
+pub const lanes_fill = @import("cuda_lanes_fill.zig");
 pub const engine = @import("cuda_engine.zig");
 pub const mtp_loop = @import("cuda_mtp_loop.zig");
 pub const engine_pick = @import("cuda_engine_pick.zig");
@@ -62,6 +64,10 @@ pub const disk_ranks = @import("cuda_disk_ranks.zig");
 
 test {
     _ = rank_meet;
+    _ = @import("cuda_prefill_plan.zig");
+    _ = @import("cuda_prefill_account.zig");
+    _ = @import("cuda_prefill_coverage_test.zig");
+    _ = @import("cuda_prefill_test.zig");
     _ = lane_costs;
     _ = @import("cuda_formats_csf0_test.zig");
     _ = @import("cuda_tile.zig");
@@ -86,7 +92,9 @@ test {
     _ = @import("cuda_bi_test.zig");
     _ = @import("cuda_ranks_roce_test.zig");
     _ = @import("cuda_index_share.zig");
+    _ = @import("cuda_opt_in_test.zig");
     _ = @import("cuda_env.zig");
+    _ = @import("cuda_dsa_settings_test.zig");
     _ = @import("cuda_taps_tp_test.zig");
     _ = @import("cuda_pdl.zig");
     _ = @import("cuda_resolve_test.zig");
@@ -97,6 +105,7 @@ test {
     _ = @import("cuda_processor_wire.zig");
     _ = @import("cuda_drafter_snap.zig");
     _ = @import("cuda_prefill_stop.zig");
+    _ = @import("cuda_warm_test.zig");
     _ = @import("cuda_prompt_cuts.zig");
     _ = @import("cuda_request_starts_test.zig");
     _ = @import("cuda_window_graph_test.zig");
@@ -139,7 +148,10 @@ test {
     _ = ranks;
     _ = sampler;
     _ = prompt_logprobs;
+    _ = prompt_pieces;
+    _ = lanes_fill;
     _ = engine;
+    _ = pages;
     _ = follow;
     _ = lanes;
     _ = lane_costs;
@@ -158,6 +170,7 @@ pub const dflash = @import("dflash.zig");
 pub const dflash_select = @import("dflash_select.zig");
 pub const dflash_draw = @import("dflash_draw.zig");
 pub const dflash_candidates = @import("dflash_candidates.zig");
+pub const dflash_block = @import("dflash_block.zig");
 pub const dflash_load_owner = @import("dflash_load_owner.zig");
 pub const dflash_load = @import("dflash_load.zig");
 pub const taps = @import("cuda_taps.zig");

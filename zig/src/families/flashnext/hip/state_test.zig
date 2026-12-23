@@ -16,6 +16,10 @@ const Host = struct {
     threadlocal var fail_fill = false;
     threadlocal var fail_sync = false;
     threadlocal var frees: usize = 0;
+    threadlocal var async_htod_calls: usize = 0;
+    threadlocal var async_dtoh_calls: usize = 0;
+    threadlocal var event_syncs: usize = 0;
+    threadlocal var events_live: usize = 0;
 
     fn htod(dst: abi.DevicePtr, src: [*]const u8, n: usize) callconv(.c) abi.Result {
         if (copies) |*left| {
@@ -28,6 +32,30 @@ const Host = struct {
     fn dtoh(dst: [*]u8, src: abi.DevicePtr, n: usize) callconv(.c) abi.Result {
         @memcpy(dst[0..n], @as([*]const u8, @ptrCast(src.?))[0..n]);
         return 0;
+    }
+    fn htodAsync(dst: abi.DevicePtr, src: [*]const u8, n: usize, _: abi.Stream) callconv(.c) abi.Result {
+        async_htod_calls += 1;
+        return htod(dst, src, n);
+    }
+    fn dtohAsync(dst: [*]u8, src: abi.DevicePtr, n: usize, _: abi.Stream) callconv(.c) abi.Result {
+        async_dtoh_calls += 1;
+        return dtoh(dst, src, n);
+    }
+    fn eventCreate(ev: *abi.Event, _: c_uint) callconv(.c) abi.Result {
+        events_live += 1;
+        ev.* = @ptrFromInt(0x1000 + events_live * 8);
+        return 0;
+    }
+    fn eventDestroy(_: abi.Event) callconv(.c) abi.Result {
+        events_live -= 1;
+        return 0;
+    }
+    fn eventRecord(_: abi.Event, _: abi.Stream) callconv(.c) abi.Result {
+        return 0;
+    }
+    fn eventSync(_: abi.Event) callconv(.c) abi.Result {
+        event_syncs += 1;
+        return @intFromBool(fail_sync);
     }
     fn set(dst: abi.DevicePtr, value: c_int, n: usize) callconv(.c) abi.Result {
         if (fail_fill) return 1;
@@ -51,6 +79,12 @@ const Host = struct {
         var r: hip.runtime.Runtime = undefined;
         r.api.hipMemcpyHtoD = htod;
         r.api.hipMemcpyDtoH = dtoh;
+        r.api.hipMemcpyHtoDAsync = htodAsync;
+        r.api.hipMemcpyDtoHAsync = dtohAsync;
+        r.api.hipEventCreateWithFlags = eventCreate;
+        r.api.hipEventDestroy = eventDestroy;
+        r.api.hipEventRecord = eventRecord;
+        r.api.hipEventSynchronize = eventSync;
         r.api.hipMemset = set;
         r.api.hipStreamSynchronize = sync;
         r.api.hipMalloc = malloc;
@@ -321,6 +355,7 @@ test "a round's graph is chosen for the pool's caches only: caches made elsewher
     const s: hip.Stream = .{ .r = &r, .handle = null };
     var e: engine.Engine = undefined;
     e.tail = null;
+    e.anchor = null;
     e.o.capacity = cap;
     e.graphed = true;
     e.chosen = null;
@@ -349,8 +384,14 @@ test "a state copied through a bounce buffer smaller than its spans is the direc
     defer src.deinit();
     var bounce: [1000]u8 = undefined; // no span a whole number of it
     const through: snapshot.Copy = .{ .d = &r, .bounce = &bounce };
+    Host.async_dtoh_calls = 0;
+    Host.async_htod_calls = 0;
+    Host.event_syncs = 0;
+    Host.events_live = 0;
     const copy = try snapshot.save(std.testing.allocator, through, s, &src.main, &src.head, at, ratio);
     defer snapshot.drop(std.testing.allocator, copy);
+    try std.testing.expectEqual(@as(usize, 0), Host.events_live);
+    try std.testing.expect(Host.async_dtoh_calls > 0);
     try std.testing.expectEqualSlices(u8, src.copy.main, copy.main);
     try std.testing.expectEqualSlices(u8, src.copy.head, copy.head);
     var main = try caches(&r);
@@ -358,6 +399,135 @@ test "a state copied through a bounce buffer smaller than its spans is the direc
     var head = try caches(&r);
     defer head.deinit(std.testing.allocator);
     try snapshot.restoreAgreed(std.testing.allocator, through, s, copy, &main, &head, ratio, eos, null);
+    try std.testing.expectEqual(@as(usize, 0), Host.events_live);
+    try std.testing.expect(Host.async_htod_calls > 0);
     try expectRestored(&main, &src.main);
     try expectRestored(&head, &src.head);
+    // Mid-transfer failure on pipelined async bounce drains and leaves zero leaked events and fresh caches.
+    var main_fail = try caches(&r);
+    defer main_fail.deinit(std.testing.allocator);
+    Host.copies = 3;
+    defer Host.copies = null;
+    try std.testing.expectError(
+        error.RestoreRefused,
+        snapshot.restoreAgreed(std.testing.allocator, through, s, copy, &main_fail, null, ratio, eos, null),
+    );
+    try std.testing.expectEqual(@as(usize, 0), Host.events_live);
+    try expectFresh(&main_fail);
+}
+
+test "lazy StreamBuf caps eager anchor VRAM at 8 slots and saves >1 GiB at --parallel 64" {
+    const anchor = @import("anchor.zig");
+    const gdn = @import("gdn_replay.zig");
+    const qsa_batch = @import("qsa_batch.zig");
+    const d: model.Dims = .{
+        .hidden = 2048,
+        .streams = 4,
+        .low = 256,
+        .vocab = 248320,
+        .layers = 40,
+        .eps = 1e-6,
+        .heads = 16,
+        .kv_heads = 2,
+        .head_dim = 256,
+        .rotary = 64,
+        .theta = 1e6,
+        .key_heads = 16,
+        .value_heads = 48,
+        .key_dim = 128,
+        .value_dim = 128,
+        .conv = 4,
+        .index_heads = 4,
+        .index_dim = 128,
+        .index_ratio = 4,
+        .index_top = 512,
+        .ple_dim = 1024,
+        .ple_taps = 4,
+        .ngram = 4,
+        .vocab_rows = 248320,
+        .gate = .sigmoid,
+    };
+    var layer_kinds: [40]bool = undefined;
+    for (&layer_kinds, 0..) |*k, i| k.* = (i % 4 != 3);
+    try std.testing.expect(anchor.supported(d, 40));
+    const b8 = anchor.State.bytes(d, &layer_kinds, 8);
+    const b48 = anchor.State.bytes(d, &layer_kinds, 48);
+    const b64 = anchor.State.bytes(d, &layer_kinds, 64);
+    try std.testing.expectEqual(b8, b48);
+    try std.testing.expectEqual(b8, b64);
+    const legacy_64 = gdn.Slots.bytes(d, 64);
+    try std.testing.expect(legacy_64 - b64 > (1 << 30));
+    try std.testing.expect(b64 * 7 < legacy_64);
+    // Adaptive QSA split-K parts across C=1..64 with kv_heads=2
+    try std.testing.expectEqual(@as(usize, 16), qsa_batch.adaptiveParts(1, 2));
+    try std.testing.expectEqual(@as(usize, 16), qsa_batch.adaptiveParts(2, 2));
+    try std.testing.expectEqual(@as(usize, 8), qsa_batch.adaptiveParts(4, 2));
+    try std.testing.expectEqual(@as(usize, 4), qsa_batch.adaptiveParts(8, 2));
+    try std.testing.expectEqual(@as(usize, 2), qsa_batch.adaptiveParts(16, 2));
+    try std.testing.expectEqual(@as(usize, 1), qsa_batch.adaptiveParts(32, 2));
+    try std.testing.expectEqual(@as(usize, 1), qsa_batch.adaptiveParts(64, 2));
+}
+
+test "anchor keepWindows records pending chain/tree paths, toggles ping-pong, and clears on 1-row rounds" {
+    const anchor = @import("anchor.zig");
+    var slots_buf = [_]anchor.StreamBuf{.{ .last_rows = 4 }};
+    var st: anchor.State = undefined;
+    st.slots = &slots_buf;
+    var c: cache.Caches = undefined;
+    c.id = 0;
+    c.len = 10;
+    c.pooled = 2;
+    c.history = .{ 1, 2 };
+    const toks4 = [_]u32{ 11, 12, 13, 14 };
+    try st.keepWindows(&.{.{ .caches = &c, .tokens = &toks4, .kept = 3 }}, 4);
+    try std.testing.expectEqual(@as(usize, 3), slots_buf[0].pending_kept);
+    try std.testing.expectEqual(@as(u1, 1), slots_buf[0].write_buf);
+    try std.testing.expectEqual(@as(usize, 13), c.len);
+    slots_buf[0].last_rows = 4;
+    const path = [_]u32{ 0, 2 };
+    try st.keepWindows(&.{.{ .caches = &c, .tokens = &toks4, .kept = 2, .path = &path }}, 4);
+    try std.testing.expectEqual(@as(usize, 2), slots_buf[0].pending_kept);
+    try std.testing.expectEqualSlices(u32, &path, slots_buf[0].pending_idx[0..2]);
+    try std.testing.expectEqual(@as(u1, 0), slots_buf[0].write_buf);
+    slots_buf[0].last_rows = 1;
+    const toks1 = [_]u32{21};
+    try st.keepWindows(&.{.{ .caches = &c, .tokens = &toks1, .kept = 1 }}, 4);
+    try std.testing.expectEqual(@as(usize, 0), slots_buf[0].pending_kept);
+    try std.testing.expectError(error.BadKeep, st.keepWindows(&.{.{ .caches = &c, .tokens = &toks1, .kept = 2 }}, 4));
+}
+
+test "QSA default: eligible batched shapes retain the receiving main fallback without taking scratch" {
+    const qsa = @import("qsa_batch.zig");
+    const fw = @import("forward.zig");
+    const d = blk: {
+        var value = dims();
+        value.heads = 8;
+        value.kv_heads = 1;
+        value.head_dim = 256;
+        value.index_heads = 4;
+        value.index_dim = 128;
+        value.rotary = 64;
+        value.index_ratio = 4;
+        value.index_top = 512;
+        break :blk value;
+    };
+    var launcher: hip.launches.Launcher = undefined;
+    launcher.fuse = true;
+    launcher.dense.wmma12 = true;
+    launcher.fnx_dec.flags = 1;
+    var arena: hip.Arena = .{ .buf = null, .base = 4096, .len = 0 };
+    const ops: hip.ops.Ops = .{ .l = &launcher, .bf16 = true, .stream = null, .arena = &arena, .window = true };
+    var m: model.Model = undefined;
+    m.act = .bf16;
+    var states: [2]cache.Caches = undefined;
+    for (&states) |*c| c.layout.cap = 64;
+    const token = [_]u32{7};
+    const segs = [_]fw.Seg{ .{ .c = &states[0], .tokens = &token, .pos = 0 }, .{ .c = &states[1], .tokens = &token, .pos = 0 } };
+    const staged: @import("mixers.zig").Rows = .{ .ends = 0, .complete = 0, .bound = 1024, .sparse_slots = 1 };
+    try std.testing.expect(qsa.canBatch(ops, &m, d, &segs, 2, staged));
+    const x: hip.ops.Tensor = .{ .ptr = 4096, .kind = .bf16 };
+    const got = try qsa.trySparse(ops, &m, d, undefined, &segs, 0, x, x, x, x, 2, 0, staged);
+    try std.testing.expect(got == null);
+    try std.testing.expectEqual(@as(usize, 0), arena.used);
+    try std.testing.expectEqual(@as(usize, 0), arena.peak);
 }

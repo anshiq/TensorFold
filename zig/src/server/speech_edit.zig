@@ -83,15 +83,18 @@ fn words(cx: *Cx, value: Value, original: []const u8, duration: f64) errors.Refu
     }
     var at: usize = 0;
     const spelled = ep.tokens(cx.a, original) catch |e| return tokenFault(cx, e);
-    ep.checkWords(out, spelled, duration, &at) catch |e| return cx.fail(.request, prefix ++ "original_words[{d}] ({s}): {s}", .{ at, out[@min(at, out.len -| 1)].word, switch (e) {
-        error.NoOriginalWords => "the list is empty",
-        error.WordTimeNotFinite => "a time is not finite",
-        error.WordBeforeClip => "it starts before the clip",
-        error.WordEndsBeforeItStarts => "it must start before it ends",
-        error.WordsOverlap => "it starts before the previous word ends",
-        error.WordAfterClip => "it ends after the clip",
-        error.WordsDoNotSpellText => "the words do not spell original_text",
-    } });
+    ep.checkWords(out, spelled, duration, &at) catch |e| {
+        if (e == error.NoOriginalWords or out.len == 0) return cx.refuse(prefix ++ "original_words: the list is empty");
+        return cx.fail(.request, prefix ++ "original_words[{d}] ({s}): {s}", .{ at, out[@min(at, out.len - 1)].word, switch (e) {
+            error.NoOriginalWords => "the list is empty",
+            error.WordTimeNotFinite => "a time is not finite",
+            error.WordBeforeClip => "it starts before the clip",
+            error.WordEndsBeforeItStarts => "it must start before it ends",
+            error.WordsOverlap => "it starts before the previous word ends",
+            error.WordAfterClip => "it ends after the clip",
+            error.WordsDoNotSpellText => "the words do not spell original_text",
+        } });
+    };
     return out;
 }
 
@@ -393,7 +396,7 @@ fn run(srv: *Server, c: *Conn, cx: *Cx, st: *const zonos.State, sp: api.SpeechIn
     const base_seed = sampling.seedFor(&.{ @intCast(codes.len), @intCast(target.len), std.hash.Crc32.hash(target) }, srv.config.seed_salt, 0);
     const pcm_len = sp.max_frames * sp.frame_length;
     for (takes, 0..) |*take, k| {
-        take.* = .{ .fills = try a.alloc([]const [C]i32, plan.spans.len), .stopped = try a.alloc(bool, plan.spans.len), .seed = base_seed + k };
+        take.* = .{ .fills = try a.alloc([]const [C]i32, plan.spans.len), .stopped = try a.alloc(bool, plan.spans.len), .seed = speech_sampling.Options.takeSeed(base_seed, k) };
         for (plan.windows) |window| {
             const spoken = zonos.spokenText(a, window.text, lang, normalize) catch |e| return switch (e) {
                 error.OutOfMemory => error.OutOfMemory,
@@ -487,4 +490,17 @@ fn report(a: Allocator, sp: api.SpeechInfo, plan: ep.Plan, original_text: ?[]con
     }
     try o.put(a, "takes", .{ .array = list });
     return .{ .object = o };
+}
+
+test "security: speech_edit refuses empty original_words without out-of-bounds panic" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cx: Cx = .{ .a = a };
+    const empty = (try json.parse(a, "[]")).ok;
+    try std.testing.expectError(error.Refused, words(&cx, empty, "hello", 1.0));
+    try std.testing.expect(std.mem.indexOf(u8, cx.message, "the list is empty") != null);
+    const bad = (try json.parse(a, "[{\"word\":\"hello\",\"start\":0.5,\"end\":0.2}]")).ok;
+    try std.testing.expectError(error.Refused, words(&cx, bad, "hello", 1.0));
+    try std.testing.expect(std.mem.indexOf(u8, cx.message, "original_words[0] (hello)") != null);
 }

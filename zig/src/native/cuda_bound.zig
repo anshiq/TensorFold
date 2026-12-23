@@ -52,6 +52,9 @@ pub fn vtable(comptime H: type, v: be.Backend.VTable) be.Backend.VTable {
             }
         }.f else null,
         .many_rows = v.many_rows,
+        .many_streams = v.many_streams,
+        .many_resumed = v.many_resumed,
+        .many_max = v.many_max,
         .first = struct {
             fn f(p: *anyopaque, s: *lanes.Stream, position: u64) anyerror!u64 {
                 const x = H.bind(p);
@@ -214,7 +217,10 @@ test "every entry the family's backend gives is forwarded, and none it leaves ou
     readout.readout_finish = struct {
         fn f(_: *anyopaque, _: *lanes.Stream, _: []u16) anyerror!void {}
     }.f;
-    for ([_]be.Backend{ fake.backend(), fake.stepped(), fake.batchedSteps(), .{ .ptr = &fake, .vtable = &interrupted }, .{ .ptr = &fake, .vtable = &readout } }) |b| {
+    var resumed = fake.batchedSteps().vtable.*; // TF_GLM_MULTI_FILL's: batched passes take resumed prompts too
+    resumed.many_resumed = true;
+    resumed.many_max = 2;
+    for ([_]be.Backend{ fake.backend(), fake.stepped(), fake.batchedSteps(), .{ .ptr = &fake, .vtable = &resumed }, .{ .ptr = &fake, .vtable = &interrupted }, .{ .ptr = &fake, .vtable = &readout } }) |b| {
         const w = vtable(H, b.vtable.*);
         const info = @typeInfo(be.Backend.VTable).@"struct";
         inline for (info.field_names, info.field_types) |name, T| {
@@ -450,8 +456,4 @@ test "each forwarded entry calls the family's entry of the same name, once" {
     try rec.once("release");
     try std.testing.expectEqual(@as(usize, 2), h.prepared);
     try std.testing.expectEqual(h.binds, h.flushed);
-}
-
-test {
-    _ = @import("cuda_proposal_test.zig");
 }

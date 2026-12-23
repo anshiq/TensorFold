@@ -22,6 +22,7 @@ pub fn add(s: *Set, device: mtl.Device) !void {
 
 fn direct(s: *Set) !void {
     try s.raw("core", "core_exl3_rows", ks.core_exl3_rows);
+    try s.raw("core", "core_exl3_walk", ks.core_exl3_walk);
     inline for (.{
         "hy4_flash_indexpool",
         "hy4_flash_index_recall",
@@ -46,6 +47,7 @@ fn deepseek(s: *Set) !void {
     try s.raw("deepseek-v41", "mv_mma", ks.dsv41.mv_mma);
     try s.raw("deepseek-v41", "vision", ks.dsv41.vision);
     try s.rawFrom("deepseek-v41", "experts_exl3", &.{ ks.core_exl3_projection, ks.dsv41.experts_exl3 }, @import("../src/families/deepseek_v41/metal/experts_exl3.zig").text);
+    try s.rawFrom("deepseek-v41", "experts_exl3_lean", &.{ ks.core_exl3_projection, ks.dsv41.experts_exl3, ks.dsv41.experts_exl3_lean }, @import("../src/families/deepseek_v41/metal/experts_exl3.zig").lean_text);
     try s.rawFrom("deepseek-v41", "early", &.{ ks.dsv41.keyed, ks.dsv41.early }, ks.dsv41.keyed ++ ks.dsv41.early);
     try s.rawFrom("deepseek-v41", "markov", &.{ ks.dsv41.keyed, ks.dsv41.markov }, ks.dsv41.keyed ++ ks.dsv41.markov);
     try s.rawFrom("deepseek-v41", "early_filtered", &.{ ks.dsv41.keyed, ks.dsv41.early_filtered }, ks.dsv41.keyed ++ ks.dsv41.early_filtered);
@@ -180,4 +182,5 @@ fn inkling2(s: *Set) !void {
     if (s.units) try s.raw("inkling2", "experts_units", src.experts_units);
     try s.raw("inkling2", if (s.units) "inkling2_dspark" else "inkling2_dspark_pre_m5", if (s.units) src.inkling2_dspark else src.inkling2_dspark_pre_m5);
     if (s.units) try s.raw("inkling2", "inkling2_dspark_units", src.inkling2_dspark_units);
+    try s.raw("inkling2", if (s.units) "inkling2_small_dspark" else "inkling2_small_dspark_pre_m5", if (s.units) src.inkling2_small_dspark else src.inkling2_small_dspark_pre_m5);
 }

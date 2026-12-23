@@ -4,7 +4,7 @@ import { createHmac } from 'node:crypto'
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { createServer as createHttpsServer } from 'node:https'
 import { promises as fs, constants } from 'node:fs'
-import type { Socket } from 'node:net'
+import type { Server as NetServer, Socket } from 'node:net'
 import { clusterId, clusterObject, validateClusterCommandId, validateClusterGeneration, validateClusterModel, validateClusterNodeLaunch } from '../../shared/cluster-validation'
 import { authorized, createOrReadTokens, isLoopback, NodeHttpError, privateRead, publicMessage, validateNodeConfig } from './config'
 import { DiskNodeJournal } from './journal'
@@ -40,15 +40,14 @@ export async function createClusterNodeServer(options: NodeServerOptions): Promi
   const inferenceKey = (active: { id: string; commandId: string } | null) => active ? createHmac('sha256', Buffer.from(tokens.inference, 'hex')).update(active.id).update('\0').update(active.commandId).digest('hex') : tokens.inference
   const authenticate = async (request: IncomingMessage, management: boolean) => {
     if (request.headers.origin) throw new NodeHttpError(403, 'Browser-origin requests cannot invoke this management or inference service.')
+    const active = management ? null : (await runtime.state()).active
+    // Admit a valid credential first: callers behind loopback or a forward share one address.
+    if (authorized(request.headers.authorization, management ? tokens.management : inferenceKey(active))) return active ? { deploymentId: active.id, commandId: active.commandId } : null
     const key = request.socket.remoteAddress ?? 'unknown', now = options.now?.() ?? Date.now(), prior = authFailures.get(key)
     if (prior && now - prior.at < 60_000 && prior.failures >= 12) throw new NodeHttpError(429, 'Too many rejected authentication attempts; wait before retrying.')
-    const active = management ? null : (await runtime.state()).active
-    if (!authorized(request.headers.authorization, management ? tokens.management : inferenceKey(active))) {
-      if (authFailures.size >= 128 && !authFailures.has(key)) authFailures.delete(authFailures.keys().next().value!)
-      authFailures.set(key, { at: prior && now - prior.at < 60_000 ? prior.at : now, failures: prior && now - prior.at < 60_000 ? prior.failures + 1 : 1 })
-      throw new NodeHttpError(401, 'A valid service credential is required.')
-    }
-    return active ? { deploymentId: active.id, commandId: active.commandId } : null
+    if (authFailures.size >= 128 && !authFailures.has(key)) authFailures.delete(authFailures.keys().next().value!)
+    authFailures.set(key, { at: prior && now - prior.at < 60_000 ? prior.at : now, failures: prior && now - prior.at < 60_000 ? prior.failures + 1 : 1 })
+    throw new NodeHttpError(401, 'A valid service credential is required.')
   }
   const proxy = async (request: IncomingMessage, response: ServerResponse, route: '/v1/chat/completions' | '/v1/responses', binding: { deploymentId: string; commandId: string } | null) => {
     const body = await readJson(request, maxBody)
@@ -156,7 +155,7 @@ export async function createClusterNodeServer(options: NodeServerOptions): Promi
     listen: async () => {
       if (closing) throw new NodeHttpError(503, 'This node server has already stopped.')
       if (endpoint) return endpoint
-      await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(config.port, config.host, () => { server.removeListener('error', reject); resolve() }) })
+      await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(config.port, config.host, () => { (server as NetServer).removeListener('error', reject); resolve() }) })
       const port = (server.address() as { port: number }).port, host = config.host.includes(':') ? `[${config.host}]` : config.host
       endpoint = { host: config.host, port, url: `${config.tls ? 'https' : 'http'}://${host}:${port}` }
       if (config.advertise) {

@@ -1,14 +1,34 @@
 //! Weight placement over one CUDA driver and the same stream that owns this engine's inference commands.
+const std = @import("std");
 pub fn Backend(comptime cuda: type) type {
     return struct {
         const Self = @This();
         pub const Buffer = cuda.DeviceBuffer;
+        pub const supports_fitq = @hasDecl(cuda, "fitq");
         pub const Mapped = struct { host: cuda.HostBuffer, buffer: Buffer };
         driver: *const cuda.Driver,
         stream: cuda.Stream,
         context: ?*const cuda.Context = null,
+        uncertain: std.atomic.Value(bool) = .init(false),
+        projection: ?@import("cuda_projection_memory.zig").Plan = null,
+        /// Set around a lease for a decision on lent rows (lanes_adapter): the lease's state zeroing is skipped once.
+        skip_zero: bool = false,
+        pub fn healthy(self: *const Self) bool {
+            return !self.uncertain.load(.acquire);
+        }
+        pub fn checkHealthy(self: *const Self) !void {
+            if (!self.healthy()) return error.Qwen4UnprovedCompletion;
+        }
+        pub fn poison(self: *Self) void {
+            self.uncertain.store(true, .release);
+        }
+        pub fn drainContext(self: *Self) !void {
+            try self.enter();
+            try self.driver.synchronize();
+        }
         /// Every entry can run on a different lane worker; copy-source custody uses this same current context.
         pub fn enter(self: *Self) !void {
+            try self.checkHealthy();
             const context = self.context orelse return error.Qwen4ContextMissing;
             if (context.d != self.driver or self.stream.d != self.driver) return error.Qwen4DeviceContext;
             try context.makeCurrent();
@@ -25,6 +45,10 @@ pub fn Backend(comptime cuda: type) type {
             try self.enter();
             if (self.stream.d != self.driver or b.d != self.driver) return error.Qwen4DeviceContext;
             if (offset > b.len or n > b.len - offset) return error.Qwen4StateRange;
+            if (self.skip_zero) {
+                self.skip_zero = false;
+                return;
+            }
             if (n == 0) return;
             try self.driver.check(self.driver.api.cuMemsetD8Async(try b.at(offset), 0, n, self.stream.handle), "qwen4 state zero");
         }
@@ -63,7 +87,8 @@ pub fn Backend(comptime cuda: type) type {
             if (from.d != self.driver) return error.Qwen4DeviceContext;
             try from.download(offset, out);
         }
-        pub fn release(_: *Self, buffer: Buffer) void {
+        pub fn release(self: *Self, buffer: Buffer) void {
+            self.checkHealthy() catch @panic("CUDA completion unproved; owner retained");
             // The owner releases only after its entry/drain proved this thread's context and completion.
             var owned = buffer;
             owned.free();

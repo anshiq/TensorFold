@@ -189,6 +189,33 @@ def gate_problems(srcs: list[er.Source]) -> list[str]:
     return out
 
 
+def strict_problems(srcs: list[er.Source]) -> list[str]:
+    """Strict reads must have a Rule in the parser's linked tables, even if the name is already documented."""
+    parser = "zig/src/platform/environment.zig"
+    by_rel, registered, visited = {s.rel: s for s in srcs}, set(), set()
+    todo = [parser]
+    while todo:
+        rel = todo.pop()
+        if rel in visited or rel not in by_rel:
+            continue
+        visited.add(rel)
+        src = by_rel[rel]
+        for m in re.finditer(r'\.name\s*=\s*"([A-Z0-9_]+)"(?=[^{}]*?\.kind\s*=)', src.text):
+            if src.code[m.start():].startswith(".name") and src.text.count("\n", 0, m.start()) + 1 not in src.tests:
+                registered.add(m.group(1))
+        todo += ["zig/src/platform/" + name for name in re.findall(r'@import\("(environment[^"]*\.zig)"\)', src.code)]
+    consts, out = er.file_consts(srcs), []
+    for src in srcs:
+        for pattern, index, key in wrapper_patterns(src):
+            if key[0] != parser or key[1] not in ("read", "parse"):
+                continue
+            for r in er.calls(src, pattern, index, consts):
+                for name in r.names:
+                    if not r.test and name.startswith("TF_") and name not in registered:
+                        out.append(f"{r.file}:{r.line}: {name} has no strict environment Rule")
+    return sorted(set(out))
+
+
 def scopes(found: list[er.Read], reached: dict[str, set[str]], srcs: list[er.Source]) -> dict[str, set[str]]:
     """Each name's scopes from its lookups' files, gates and the test runner; a table sweep counts for no other name."""
     mains = {s.rel for s in srcs if re.search(r"^pub fn main\(", s.code, re.M)}
@@ -269,16 +296,26 @@ def collect(root: Path, graph: str | None = None) -> tuple[dict[str, set[str]], 
         found, issues = reads(srcs)
         shaped, gates = spelled(srcs), gate_problems(srcs)
     preloaded = {s.rel: s for s in srcs}
-    return scopes(found, es.reach(root, graph, preloaded), srcs), shaped, issues + gates
+    return scopes(found, es.reach(root, graph, preloaded), srcs), shaped, issues + gates + strict_problems(srcs)
 
 
 def main(argv: list[str], root: Path = ROOT, graph: str | None = None) -> int:
     doc = root / DOC
+    parts = sorted((root / "docs/environment-names").glob("*.md"))
+    owned = {p: listed(p.read_text(encoding="utf-8")) for p in parts}
+    rows = listed(doc.read_text(encoding="utf-8"))
     names, shaped, issues = collect(root, graph)
+    for p, entries in owned.items():
+        issues += [f"{p.relative_to(root)}: {n} is listed in more than one document" for n in entries if n in rows]
+        rows.update(entries)
     # a scan with errors has missed reads, so writing it would drop rows that are still read
     if argv == ["--write"] and not any(not f.startswith("warning: ") for f in issues):
-        doc.write_text(written(doc.read_text(encoding="utf-8"), names), encoding="utf-8")
-    found = issues + problems(names, listed(doc.read_text(encoding="utf-8")), shaped)
+        extra = {n for entries in owned.values() for n in entries}
+        for p in [doc, *parts]:
+            selected = {n: where for n, where in names.items() if (n not in extra if p == doc else n in owned[p])}
+            p.write_text(written(p.read_text(encoding="utf-8"), selected), encoding="utf-8")
+        rows = {n: row for p in [doc, *parts] for n, row in listed(p.read_text(encoding="utf-8")).items()}
+    found = issues + problems(names, rows, shaped)
     for f in found:
         print(f)
     # an entry nothing matches only warns, so a branch and main a change apart both pass until the branch is rebased

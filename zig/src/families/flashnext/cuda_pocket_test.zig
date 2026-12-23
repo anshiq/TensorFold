@@ -169,6 +169,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             e.stream = &s;
             e.n_layers = 0;
             e.collective = null;
+            e.head_int4 = null;
             e.table.dense = false;
             e.widths = @import("cuda_widths.zig").NS(S).default;
             e.batch_s = .{ .cap = 2, .pocket_act = 0x5000 };
@@ -192,6 +193,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             _ = try e.pockets.rowScales(&d, &s, &.{ 0, 1 });
             e.taught_rows = made;
             try t.expectEqual(@as(u64, 0), try servedScale(e));
+        }
+
+        test {
+            _ = @import("cuda_slide.zig");
         }
     };
 }

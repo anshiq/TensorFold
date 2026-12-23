@@ -69,8 +69,16 @@ def _sh(value: str) -> str:
 def _yaml(value: str) -> str:
     """A YAML scalar: plain when it reads the same, quoted otherwise."""
 
-    return value if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/:@ ()+-]*", value) and ": " not in value \
-        and not value.endswith(" ") else json.dumps(value)
+    plain = re.fullmatch(r"[A-Za-z][A-Za-z0-9._/:@ ()+-]*", value)
+    reserved = value.lower() in {"true", "false", "null", "yes", "no", "on", "off", "y", "n"}
+    return value if plain and not reserved and ": " not in value \
+        and not value.endswith((" ", ":")) else json.dumps(value)
+
+
+def _env(value: str) -> str:
+    """A single-line .env or UI scalar: plain for safe tokens, JSON-quoted otherwise."""
+
+    return value if re.fullmatch(r"[A-Za-z0-9._/:@+-]+", value) else json.dumps(value)
 
 
 def _key_line(c: Ctx, line: str) -> str:
@@ -97,12 +105,14 @@ SNIPPETS = {
         "      titleConvo: true\n      titleModel: \"current_model\"\n      modelDisplayLabel: \"TensorFold\""),
     "anythingllm": lambda c: (
         "# AnythingLLM: Settings > LLM Preference > Generic OpenAI, or in its .env\nLLM_PROVIDER=generic-openai\n"
-        f"GENERIC_OPEN_AI_BASE_PATH={c.docker_base or c.base}/v1\nGENERIC_OPEN_AI_MODEL_PREF={c.model}\n"
-        f"GENERIC_OPEN_AI_API_KEY={c.key}\nGENERIC_OPEN_AI_MODEL_TOKEN_LIMIT={c.window or 16384}\nGENERIC_OPEN_AI_MAX_TOKENS=4096\n"
+        f"GENERIC_OPEN_AI_BASE_PATH={_env((c.docker_base or c.base) + '/v1')}\n"
+        f"GENERIC_OPEN_AI_MODEL_PREF={_env(c.model)}\n"
+        f"GENERIC_OPEN_AI_API_KEY={_env(c.key)}\nGENERIC_OPEN_AI_MODEL_TOKEN_LIMIT={c.window or 16384}\n"
+        "GENERIC_OPEN_AI_MAX_TOKENS=4096\n"
         "DISABLE_TELEMETRY=true\n# then set the workspace's chat mode to Chat: new workspaces start in agent mode"),
     "jan": lambda c: (
         "Jan: Settings > Model Providers > Add provider (OpenAI-compatible)\n"
-        f"Base URL   {c.base}/v1\nAPI key    {c.key}\nModel      {c.model}  (or Refresh to list it)"),
+        f"Base URL   {_env(c.base + '/v1')}\nAPI key    {_env(c.key)}\nModel      {_env(c.model)}  (or Refresh to list it)"),
     "claude-code": lambda c: (
         f"export ANTHROPIC_BASE_URL={_sh(c.base)}\nexport ANTHROPIC_AUTH_TOKEN={_sh(c.key)}\n"
         f"export ANTHROPIC_MODEL={_sh(c.model)}\n"
@@ -124,7 +134,7 @@ SNIPPETS = {
                                        "its value (it is not written in this file)" if c.key != "local" else "")),
     "cline": lambda c: (
         "Cline (VS Code): Settings > API Provider: OpenAI Compatible\n"
-        f"Base URL         {c.base}/v1\nAPI Key          {c.key}\nModel ID         {c.model}\n"
+        f"Base URL         {_env(c.base + '/v1')}\nAPI Key          {_env(c.key)}\nModel ID         {_env(c.model)}\n"
         f"Context Window   {c.window or 65536}   (Model Configuration)"),
     "pi": lambda c: json.dumps(
         {"$schema": "https://pi.dev/schemas/models.schema.json",
@@ -151,16 +161,17 @@ SNIPPETS = {
         "# For the same work in an editor, take Cline (VS Code), or a coding agent in the terminal."),
     "openclaw": lambda c: (
         "// ~/.openclaw/openclaw.json (JSON5), merged with what is there\n{\n"
-        f"  agents: {{ defaults: {{ model: {{ primary: \"tensorfold/{c.model}\" }} }} }},\n"
+        f"  agents: {{ defaults: {{ model: {{ primary: {json.dumps('tensorfold/' + c.model)} }} }} }},\n"
         "  models: {\n    providers: {\n      tensorfold: {\n"
-        f"        baseUrl: \"{c.base}/v1\",\n        apiKey: \"{c.key}\",\n        api: \"openai-completions\",\n"
-        f"        models: [{{ id: \"{c.model}\", name: \"{c.model} (TensorFold)\", "
+        f"        baseUrl: {json.dumps(c.base + '/v1')},\n        apiKey: {json.dumps(c.key)},\n"
+        "        api: \"openai-completions\",\n"
+        f"        models: [{{ id: {json.dumps(c.model)}, name: {json.dumps(c.model + ' (TensorFold)')}, "
         f"contextWindow: {c.window or 65536}, maxTokens: 8192 }}]\n"
         "      }\n    }\n  }\n}\n// then: openclaw agent --local -m \"Hello\", or its gateway as usual"),
     "hermes": lambda c: (
         "# ~/.hermes/config.yaml\nmodel:\n"
-        f"  default: {c.model}\n  provider: custom\n  base_url: {c.base}/v1\n"
-        f"  api_key: {'' if c.key == 'local' else c.key}\n  context_length: {c.window or 65536}\n"
+        f"  default: {_yaml(c.model)}\n  provider: custom\n  base_url: {_yaml(c.base + '/v1')}\n"
+        f"  api_key: {'' if c.key == 'local' else _yaml(c.key)}\n  context_length: {c.window or 65536}\n"
         "# then: hermes   (or hermes -z \"a one-shot task\")"),
     "python": lambda c: (
         "from openai import OpenAI\n"
@@ -315,6 +326,8 @@ def _stream_text(r: httpx.Response) -> tuple[str, list[str]]:
             msg = json.loads(data)
         except ValueError:
             continue
+        if not isinstance(msg, dict):                   # a keep-alive number or list is no event of the reply
+            continue
         for ch in msg.get("choices") or []:
             d = ch.get("delta") or {}
             text += (d.get("content") or "") + (d.get("reasoning_content") or d.get("reasoning") or "")
@@ -322,6 +335,25 @@ def _stream_text(r: httpx.Response) -> tuple[str, list[str]]:
             d = msg.get("delta") or {}
             text += d.get("text") or d.get("thinking") or ""
     return text, kinds
+
+
+def _weather_call(check: str, name: object, arguments: object, t0: float) -> dict:
+    """OpenAI sends a JSON string, while Anthropic sends the input object directly."""
+
+    if name != WEATHER_TOOL["name"]:
+        return _out(check, False, f"expected get_weather, got {name}"[:160], t0)
+    payload = arguments
+    if check == "tool_call":
+        if not isinstance(arguments, str):
+            return _out(check, False, "get_weather arguments must be a JSON string", t0)
+        try:
+            payload = json.loads(arguments)
+        except (ValueError, RecursionError):
+            return _out(check, False, "could not parse get_weather arguments as JSON", t0)
+    if not isinstance(payload, dict) or not isinstance(payload.get("city"), str):
+        return _out(check, False, "get_weather requires an object with a city string", t0)
+    detail = arguments if isinstance(arguments, str) else json.dumps(arguments)
+    return _out(check, True, f"get_weather({detail})"[:160], t0)
 
 
 def run_check(check: str, c: Ctx, client: httpx.Client, extra: dict | None = None) -> dict:
@@ -335,7 +367,7 @@ def run_check(check: str, c: Ctx, client: httpx.Client, extra: dict | None = Non
             if r.status_code == 401:
                 return _out(check, False, "the engine wants a key this recipe does not give", t0)
             r.raise_for_status()
-            ids = [m.get("id") for m in r.json().get("data", [])]
+            ids = [m["id"] for m in _rows(r.json()) if isinstance(m.get("id"), str)]
             ok = c.model in ids
             return _out(check, ok, f"lists {', '.join(ids) or 'nothing'}" if not ok else f"{c.model} is listed", t0)
         if check == "context":
@@ -368,8 +400,7 @@ def run_check(check: str, c: Ctx, client: httpx.Client, extra: dict | None = Non
             if not calls:
                 return _out(check, False, "the reply named no tool: " + (msg.get("content") or "")[:120], t0)
             fn = calls[0].get("function") or {}
-            return _out(check, fn.get("name") == "get_weather",
-                        f"{fn.get('name')}({fn.get('arguments')})"[:160], t0)
+            return _weather_call(check, fn.get("name"), fn.get("arguments"), t0)
         if check == "anthropic":
             body = {"model": c.model, "max_tokens": 256, "stream": True,
                     "messages": [{"role": "user", "content": "Reply with the word ready."}]}
@@ -390,8 +421,7 @@ def run_check(check: str, c: Ctx, client: httpx.Client, extra: dict | None = Non
             uses = [b for b in r.json().get("content", []) if b.get("type") == "tool_use"]
             if not uses:
                 return _out(check, False, "no tool_use block in the reply", t0)
-            return _out(check, uses[0].get("name") == "get_weather",
-                        f"{uses[0].get('name')}({json.dumps(uses[0].get('input'))})"[:160], t0)
+            return _weather_call(check, uses[0].get("name"), uses[0].get("input"), t0)
         if check == "responses":
             body = {"model": c.model, "input": "Reply with the word ready.", "max_output_tokens": 256,
                     # as Codex asks (0.162): stateless, with the reasoning carried back encrypted
@@ -401,14 +431,28 @@ def run_check(check: str, c: Ctx, client: httpx.Client, extra: dict | None = Non
             if r.status_code != 200:
                 return _out(check, False, f"{r.status_code}: {r.text[:160]}", t0)
             d = r.json()
+            # A failed or interrupted response can still contain partial output.
+            status = d.get("status")
+            if status != "completed":
+                error, incomplete = d.get("error"), d.get("incomplete_details")
+                reason = None
+                if status == "failed" and isinstance(error, dict):
+                    reason = error.get("code")
+                elif status == "incomplete" and isinstance(incomplete, dict):
+                    reason = incomplete.get("reason")
+                detail = f"response {status}" if status else "missing status in response"
+                return _out(check, False, (f"{detail} ({reason})" if reason else detail)[:200], t0)
             text = d.get("output_text") or "".join(
                 p.get("text", "") for o in d.get("output", []) for p in (o.get("content") or []) if isinstance(p, dict))
-            return _out(check, bool(text.strip()),
-                        f"{len(text)} characters" if text else "no output text", t0)
+            if not text.strip():
+                return _out(check, False, "no output text", t0)
+            return _out(check, True, f"{len(text)} characters", t0)
     except httpx.HTTPError as exc:
         return _out(check, False, f"nothing answers: {exc}"[:200], t0)
     except ValueError as exc:
         return _out(check, False, f"not the expected JSON: {exc}"[:200], t0)
+    except (AttributeError, KeyError, IndexError, TypeError) as exc:     # a list or text where an object belongs
+        return _out(check, False, f"not the expected JSON: {type(exc).__name__}: {exc}"[:200], t0)
     return _out(check, False, "unknown check", t0)
 
 
@@ -418,15 +462,33 @@ def _out(check: str, ok: bool, detail: str, t0: float, *, skipped: bool = False)
             "seconds": round(time.perf_counter() - t0, 2)}
 
 
+def _rows(models: object) -> list[dict]:
+    """The model rows of a /v1/models reply: none for `"data": null`, as an engine serving no model may answer."""
+
+    rows = models.get("data") if isinstance(models, dict) else None
+    return [m for m in rows if isinstance(m, dict)] if isinstance(rows, list) else []
+
+
 def _window(client: httpx.Client, base: str, c: Ctx, models: dict) -> int | None:
     """The window the engine serves ``c.model`` with: its /v1/models row, else what /tokenize says."""
 
-    row = next((m for m in models.get("data", []) if m.get("id") == c.model), {})
+    row = next((m for m in _rows(models) if m.get("id") == c.model), {})
     window = row.get("context_length") or row.get("max_model_len")
     if not window:
         t = client.post(base + "/tokenize", json={"model": c.model, "prompt": ""}, headers=_headers(c.key))
-        window = t.json().get("max_model_len") if t.status_code == 200 else None
-    return int(window) if window else None
+        body = t.json() if t.status_code == 200 else {}
+        if not isinstance(body, dict):
+            raise ValueError("tokenize response must be an object")
+        window = body.get("max_model_len")
+    if window is None:
+        return None
+    try:
+        value = int(window)
+        if isinstance(window, bool) or value <= 0 or isinstance(window, float) and window != value:
+            raise ValueError("invalid window")
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise ValueError("served window must be a positive integer") from exc
+    return value
 
 
 def served_window(c: Ctx) -> int | None:

@@ -76,7 +76,7 @@ with urlopen(request) as response:
 Tool results (`role: "tool"`) take `image_url` parts the same way, as agents send screenshots; the model's chat
 template renders them inside the tool response.
 Remote image URLs are off by default, so a server other machines can reach never fetches URLs on a client's behalf.
-Start the server with `--vision-urls` to accept public HTTPS URLs on port 443 that serve `image/jpeg`, `image/png` or `image/webp`; plain HTTP, other ports, private, loopback, link-local and metadata addresses, file URLs and redirects to any of them are still refused.
+Start the server with `--vision-urls` to accept public HTTPS URLs on port 443 that serve `image/jpeg`, `image/png`, `image/webp`, `image/gif`, `image/bmp` or `image/tiff`; plain HTTP, other ports, private, loopback, link-local and metadata addresses, file URLs and redirects to any of them are still refused.
 For a local image, send a data URL as above.
 `stream: true` uses the usual text completion stream.
 Image output is not generated.
@@ -95,7 +95,7 @@ part of the `vision` extra on Linux):
 
 Frames are sampled as Qwen3-VL's processor does: two a second spread over the whole video, at least 4 and at most
 256, each pair of frames one block that the prompt prefixes with its time (`<1.5 seconds>`). Frames are sized so a
-video takes at most 768 tokens a block and 16,384 in all (`TENSORFOLD_VIDEO_TOKENS`). The tower encodes a run of
+video takes at most 768 tokens a block and 16,384 in all (`--vision-video-tokens`). The tower encodes a run of
 blocks of at most 16,384 patches at a time, the scratch one full-size image needs, and blocks never attend to one
 another. A request takes up to two videos of 16 MiB each, 20 MiB in all, so the base64 still fits the 32 MiB
 request body, and up to an hour of footage. Videos and images can share a message; the image limits count images
@@ -103,7 +103,7 @@ only.
 
 ## Limits and state
 
-Requests accept up to four JPEG, PNG or WebP images by default. `--vision-max-images N` sets a positive
+Requests accept up to four JPEG, PNG, WebP, GIF, BMP or TIFF images by default. GIFs use their first frame; BMP is uncompressed 24/32-bit and TIFF is baseline uncompressed 8-bit grayscale, RGB or RGBA. `--vision-max-images N` sets a positive
 image-count limit when serving with `--vision`, on both backends:
 
 ```bash
@@ -136,8 +136,11 @@ tensorfold serve Vontra/Qwen3.8-Flash-Next-MLX-4bit-MTP --parallel 2 --vision \
   --vision-max-images 50 --vision-image-tokens 16384
 ```
 
-Changing the count does not change the other limits: 10 MiB encoded per image and 20 MiB total, within a 32 MiB HTTP body.
-Decoded images are bounded to 8,192 pixels per dimension, 16 million pixels per image and 32 million total.
+By default (and fixed in the frozen 0.6.6 Python engine), changing the count does not change the other limits: 10 MiB
+encoded per image and 20 MiB total, within a 32 MiB HTTP body. Decoded images default to 8,192 pixels per dimension,
+16 MiP per image (32 MiP on GLM-OCR chat when unset), and 32 MiP total across a request (enforced on the native server
+under strict mode, `TENSORFOLD_HTTP_STRICT_INPUT_LIMITS=1`). On the native server, `--vision-max-side`,
+`--vision-max-pixels`, and `--vision-max-image-bytes` override these defaults (see [The native server](#the-native-server)).
 EXIF orientation is applied and transparency is composited onto white; animated and multipage inputs are refused.
 Up to 16 requests decode and process images at once; more wait up to a minute, and past 128 waiting the server answers 503 so the client retries.
 The request log (`TENSORFOLD_REQUEST_LOG`) records image parts as `<redacted>`.
@@ -165,16 +168,71 @@ text-only without it. `--vision` on a checkpoint without a tower is refused at s
 The CLI accepts explicit image budgets from 16 to 262,144 tokens; each engine still applies its own limits and memory admission.
 `--vision-image-cache-mib N` (it needs `--vision`; off by default) keeps up to N MiB of prepared images, so an image a
 later request repeats is not decoded, resized and cut into patches again. The served model's folder, the image bytes'
-SHA-256 and the image's token cap (lower for `detail: low`) key each one; every request gets its own copy, and the least
-recently used images leave first.
+SHA-256, the image's token cap (lower for `detail: low`) and the active decoded image limits key each one; every request
+gets its own copy, and the least recently used images leave first.
+Three flags (all require `--vision`, and have matching `--config` TOML keys with hyphens or underscores) raise or lower
+the per-image decode and byte limits from their defaults:
+
+- `--vision-max-side PX` (`vision-max-side` / `vision_max_side`): maximum decoded image width or height in pixels
+  (default `8192`, allowed `1` to `65536`).
+- `--vision-max-pixels PX` (`vision-max-pixels` / `vision_max_pixels`): maximum decoded pixels per image (default
+  `16777216` / 16 MiP, allowed `1` to `89478485`, the absolute decompression-bomb ceiling).
+- `--vision-max-image-bytes N` (`vision-max-image-bytes` / `vision_max_image_bytes`): maximum encoded bytes per image
+  (default `10485760` / 10 MiB, allowed `1` to `67108864` / 64 MiB).
+
+Per-request ceilings scale automatically when these flags rise above their defaults: total encoded image bytes per
+request is `max(20 MiB, 2 × --vision-max-image-bytes)`, strict per-request decoded pixels
+(`TENSORFOLD_HTTP_STRICT_INPUT_LIMITS=1`) stays at 32 MiP across all engines when `--vision-max-pixels` is unset and
+scales as `max(32 MiP, 2 × --vision-max-pixels)` when explicitly set, and when
+`--vision-max-image-bytes` exceeds 10 MiB the HTTP request body limit scales as
+`max(route base, 4 × ceil(total / 3) + 4 MiB)` (the route's base floor still applies when the scaled value is smaller,
+such as 10 MiB + 1 byte):
+
+- **Vision routes (`info.vision`):** `/v1/chat/completions`, `/v1/completions` (which accepts nonempty `messages` with
+  images), `/v1/responses`, `/v1/messages`, `/api/chat`, `/api/generate` (which accepts nested `messages`), `/tokenize`,
+  `/apply-template`, `/v1/imprint/*`, and `/v1/imprint/handover/*` scale only when `--vision` is active. Both OpenAI
+  routes (`/v1/chat/completions` and `/v1/completions`) keep their 160 MiB baseline when audio is offered; other vision
+  routes use a 32 MiB baseline.
+- **Clef-2 decisions** use the 32 MiB vision route baseline for `/v1/systemone` and scale with `info.vision`.
+  The [BF16 CUDA endpoint](api.md#system-one-on-a-clef-engine) accepts inline data URLs only, even with
+  `--vision-urls`. Video input requires `libtfvideo`. See the [GB10 checks](receipts/clef2-gb10/README.md#images-and-video-with-bf16-cuda).
+- **System One (`info.pictures`, e.g., LFM2/d1-3B):** `/v1/decisions` (`/v1/systemone`) scales its 32 MiB body limit
+  only when `info.pictures` is active, without enlarging unrelated routes on a pictures-only server. LFM2 picture
+  loading enforces the same 20 MiB default per-request encoded aggregate (10 MiB per picture by default, scaling with
+  `--vision-max-image-bytes`), so three 7 MiB pictures exceed the default 20 MiB aggregate unless
+  `--vision-max-image-bytes` is raised. Under strict mode (`TENSORFOLD_HTTP_STRICT_INPUT_LIMITS=1`), LFM2 preflights
+  recognized PNG/JPEG/WebP header dimensions against the per-request decoded pixel budget before decoding.
+- **GLM-OCR chat defaults and refusals:** GLM-OCR chat keeps its 32 MiP per-image decoded default when
+  `--vision-max-pixels` is unset while keeping the 32 MiP strict per-request total across all engines until
+  `--vision-max-pixels` is explicitly set; setting `--vision-max-pixels` (including explicitly to `16777216`) or
+  `--vision-max-side` overrides the corresponding ceiling for both preparation and refusals. Refusals report the active
+  resolved ceilings (whole MiB/MiP when exact, exact bytes/pixels otherwise), and inputs whose resized dimensions exceed
+  GLM-OCR's 16,384-pixel model output bound are refused naming that model output limit.
+- **Anthropic `/v1/messages/count_tokens`:** counts rendered image placeholders without decoding or fetching media
+  (matching [the API reference](api.md#anthropic-messages)); `/v1/messages` generation enforces the configured image
+  limits.
+
+Route and transport bounds that stay independent of these flags:
+
+- **Strict JSON strings (`TENSORFOLD_HTTP_STRICT_INPUT_LIMITS=1`):** strict mode still caps any single JSON string at
+  1 MiB (`server/json_parse.zig`), including inline base64 image data URLs; use `--vision-urls` over public HTTPS when
+  sending images larger than 1 MiB encoded in strict mode.
+- **Dedicated OCR (`/v1/ocr`, `/ocr`):** keeps its 32 MiB HTTP body and encoded-byte override; `--vision-max-side` and
+  `--vision-max-pixels` override the reader's decoded page default (32 MiP for GLM-OCR, 16 MiP for block readers;
+  8,192 px/side) across header checks, first decode and chat handoff.
+- **Other transports and routes:** `/v1/embeddings` is a separate feature boundary that refuses `--vision`; Responses
+  WebSocket frames and queues keep their 32 MiB cap, the `--router` proxy keeps its 32 MiB cap, and `--check-request`
+  keeps its 64 MiB cap.
+- **PDF-only rendering:** inline PDF files keep independent rendering limits (see [PDF inputs](#pdf-inputs) below).
 
 - Images arrive as `image_url` data URLs in user messages and tool results. With `--vision-urls` (it needs
   `--vision`), a part may name a public HTTPS URL instead, fetched as 0.6.6 fetched it: port 443 without credentials
   or a fragment; every address the host resolves to public (no private, loopback, link-local, carrier-grade NAT,
   documentation, multicast or metadata address, and for IPv6 global unicast only, without 6to4 or Teredo); TLS
   verified for the host against the system's certificates, on the address that was checked; up to 3 redirects,
-  each checked again; a declared `image/jpeg`, `image/png` or `image/webp`, uncompressed; 10 MB an image and 20 MB
-  a request across data URLs and downloads; 10 s a download and 30 s a request's downloads. The refusals are
+  each checked again; a declared `image/jpeg`, `image/png`, `image/webp`, `image/gif`, `image/bmp` or `image/tiff`, uncompressed; by default 10 MiB an image
+  and 20 MiB a request across data URLs and downloads (scaled by `--vision-max-image-bytes`, up to 64 MiB per image and
+  128 MiB per request); 10 s a download and 30 s a request's downloads. The refusals are
   0.6.6's words; a TLS failure, like any other failed connection, is "image download failed or timed out". Host
   names that aren't ASCII and IPv6 address literals are refused. Without the flag, an HTTPS URL is refused with the
   flag's name.
@@ -345,14 +403,22 @@ With `--vision --vision-pdf`, user messages and tool results also accept inline 
   search path is not used), plus libjpeg-turbo 3.1.4.1 (`libturbojpeg`, `TENSORFOLD_LIBTURBOJPEG`). At startup with
   `--vision-pdf`, the server logs the loaded PDFium file path and its SHA-256 digest; missing libraries are reported in
   `capabilities --json`, logged at startup, and return HTTP `501` at request time.
-- **Request-wide limits before rendering:** across the entire request, PDF pages and regular images share one running
-  count and byte/pixel budget: at most `min(16, --vision-max-images)` PDF pages (`TENSORFOLD_MAX_PDF_PAGES` can lower
-  or raise the 16-page cap up to `--vision-max-images`), `--vision-max-images` total images, 20 MiB encoded image
-  bytes, and 32 megapixels. A request that would cross any of those limits is refused before rendering the page that
-  would exceed them, and a page that fails to load or render is refused explicitly rather than skipped.
+- **Two-stage request-wide budget accounting:** across the entire request, PDF pages and regular images share one
+  running count and encoded-byte budget: at most `min(16, --vision-max-images)` PDF pages (`TENSORFOLD_MAX_PDF_PAGES`
+  can lower or raise the 16-page cap up to `--vision-max-images`), `--vision-max-images` total images, and the active
+  request-wide encoded image byte limit (`max(20 MiB, 2 × --vision-max-image-bytes)`). PDF rendering itself keeps
+  independent caps: 32 MiB per inline PDF input, 32 megapixels across rendered PDF pages, 2,048 pixels a side and
+  3.6 megapixels per rendered page at 144 DPI, and 10 MiB per rendered page JPEG. Before rendering each page, the
+  renderer checks page count, total image count, total rendered PDF pixels, and that at least 1 byte of the request-wide
+  encoded budget remains; after encoding the page to JPEG, it checks the actual JPEG length against both the 10 MiB
+  per-page cap and the request-wide encoded budget. Earlier direct inline images are charged before rendering, while
+  later images and remote HTTPS image lengths are accounted for when processed; rendered page JPEGs also pass through
+  ordinary per-image expansion, so lowering `--vision-max-image-bytes` below 10 MiB can reject a rendered page at
+  expansion even when it fits the independent 10 MiB PDF render bound. A page that fails to load or render is refused
+  explicitly rather than skipped.
 - **Images only, no text layer:** each page is rendered at 144 DPI (bounded to 2,048 pixels a side and 3.6 megapixels)
-  and passed to the vision tower as a JPEG image (bounded by the 10 MiB per-image and 20 MiB per-request encoded byte
-  limits). No PDF text layer is extracted.
+  and passed to the vision tower as a JPEG image (bounded by the 10 MiB rendered-page limit and the request-wide encoded
+  byte limit). No PDF text layer is extracted.
 - **Resource and crash isolation:** on POSIX (`Linux` and `macOS`), each PDF renders in a fresh worker process, the
   server's own executable started again (`posix_spawn` on macOS) to run only the renderer, so no framework state is
   inherited from the multithreaded server. The worker reads the PDF on its standard input and replies on its standard

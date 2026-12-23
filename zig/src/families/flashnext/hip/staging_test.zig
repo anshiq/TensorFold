@@ -84,6 +84,9 @@ fn promptOnce(bytes: []u8, sync_fails: bool, upload_fails: bool) !void {
     const e = try t.allocator.create(Engine);
     defer t.allocator.destroy(e);
     e.stopped = false;
+    e.tail = null;
+    e.anchor = null;
+    e.weights.model.anchor = null;
     e.weights.model.dims.streams = 2;
     e.weights.model.dims.vocab = 16;
     e.weights.model.dims.index_ratio = 4;
@@ -99,6 +102,8 @@ fn promptOnce(bytes: []u8, sync_fails: bool, upload_fails: bool) !void {
     var c: @import("cache.zig").Caches = undefined;
     c.len = 0;
     c.history = .{ 99, 99 };
+    c.paged = null;
+    c.host_kv = null;
     Fake.fail_sync = sync_fails;
     Fake.fail_upload = upload_fails;
     Fake.syncs = 0;

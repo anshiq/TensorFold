@@ -14,6 +14,7 @@ const tilesRegionBytes = moe.tilesRegionBytes;
 const tile_bm_mid = moe.tile_bm_mid;
 const tile_bm_prefill = moe.tile_bm_prefill;
 const ergoSplitScratchCapRows = moe.ergoSplitScratchCapRows;
+const xqm = @import("tfq6_moe_xq.zig");
 
 pub fn launchOwnPicks(k: *const base.Kernels, stream: Stream, picks_in: u64, picks_out: u64, total: u32, first: u32, count: u32) !void {
     if (total == 0) return;
@@ -42,6 +43,51 @@ pub fn launchBucketTokens(k: *const base.Kernels, stream: Stream, picks: u64, ti
 }
 
 pub const ActivationWorkspace = struct { ptr: u64, elements: usize, fp32: bool };
+
+const moe_plan = @import("tfq6_moe_plan.zig");
+pub const smem_gu_dedup_u32 = moe_plan.smem_gu_dedup_u32;
+pub const smem_down_dedup_u32 = moe_plan.smem_down_dedup_u32;
+pub const smem_slots_u32 = moe_plan.smem_slots_u32;
+pub const smem_gu_dedup_bytes = moe_plan.smem_gu_dedup_bytes;
+pub const smem_down_dedup_bytes = moe_plan.smem_down_dedup_bytes;
+pub const smem_gu_dedup_yg_u32_off = moe_plan.smem_gu_dedup_yg_u32_off;
+pub const MoeDispatchKind = moe_plan.MoeDispatchKind;
+pub const MoeDispatchPlan = moe_plan.MoeDispatchPlan;
+pub const planMoeDispatch = moe_plan.planMoeDispatch;
+
+pub fn launchPrepXA8Pf(
+    k: *const base.Kernels,
+    stream: Stream,
+    l: MoeLayer,
+    x_off: u64,
+    p_off: u64,
+    gx_i8_ptr: u64,
+    gx_sc_ptr: u64,
+    ux_i8_ptr: u64,
+    ux_sc_ptr: u64,
+    take: usize,
+    top_k: u32,
+    pick_stride: u32,
+    x_stride: usize,
+    in_f32: bool,
+) !void {
+    var a: launch_.Args = .{};
+    a.add(l.su_sv);
+    a.add(l.metas);
+    a.add(x_off);
+    a.add(p_off);
+    a.add(gx_i8_ptr);
+    a.add(gx_sc_ptr);
+    a.add(ux_i8_ptr);
+    a.add(ux_sc_ptr);
+    a.add(l.dims);
+    a.add(l.experts);
+    a.add(top_k);
+    a.add(pick_stride);
+    a.add(@as(u32, @intCast(x_stride)));
+    a.add(@as(u32, @intFromBool(in_f32)));
+    try launch_.launch(k.moe_prep_x_a8_pf, .{ .grid = .{ .x = ((l.dims >> 7) + 3) / 4, .y = @intCast(take) }, .block = .{ .x = 256 } }, stream, &a);
+}
 
 pub fn launchMoe(
     k: *const base.Kernels,
@@ -73,7 +119,8 @@ pub fn launchMoe(
     if (act.ptr == 0) return error.Tfq6ScratchNotReserved;
     const cap_rows = act.elements / (try std.math.mul(usize, top_k, l.inter));
     if (cap_rows == 0) return error.Tfq6ScratchNotReserved;
-    const can_batch = (l.prefers_a8 or rows >= 2) and l.experts <= max_batch_experts and k.moe_batch != null and k.moe_batch_slots >= top_k;
+    const many = rows >= 2 and !l.solo;
+    const can_batch = (l.prefers_a8 or many) and l.experts <= max_batch_experts and k.moe_batch != null and k.moe_batch_slots >= top_k;
     if (l.prefers_a8 and !can_batch) return error.Tfq6ScratchNotReserved;
     const step_cap: usize = if (can_batch) @min(cap_rows, k.moe_batch_slots / top_k) else cap_rows;
     // x moves four elements at a time from each chunk's base (y's rows are whole multiples of 128)
@@ -81,7 +128,7 @@ pub fn launchMoe(
     const tiles_off: usize = if (can_batch) try tilesRegionBytes(k.moe_batch_slots) else 0;
     const in_elem: usize = if (in_f32) 4 else 2;
     const out_elem: usize = if (out_f32) 4 else 2;
-    const flags: u32 = @as(u32, @intFromBool(in_f32)) | (@as(u32, @intFromBool(out_f32)) << 1) | (@as(u32, @intFromBool(act.fp32)) << 2);
+    const flags: u32 = @as(u32, @intFromBool(in_f32)) | (@as(u32, @intFromBool(out_f32)) << 1) | (@as(u32, @intFromBool(act.fp32)) << 2) | (@as(u32, @intFromBool(l.prefers_a8)) << 4);
 
     var done: usize = 0;
     while (done < rows) {
@@ -89,14 +136,209 @@ pub fn launchMoe(
         const x_off = x + done * x_stride * in_elem;
         const p_off = picks + done * @as(usize, pick_stride) * 4;
         const ey_off = ey + done * @as(usize, out_slot_stride) * l.dims * out_elem;
-        if (can_batch and (l.prefers_a8 or take >= 2)) {
+        const act_bytes: usize = act.elements * (if (act.fp32) @as(usize, 4) else @as(usize, 2));
+        const slots_u: usize = take * @as(usize, top_k);
+        const dp = planMoeDispatch(l, take, top_k, act_bytes, act.fp32, can_batch);
+        const act_i8_b = dp.act_i8_bytes;
+        const gx_i8_b = dp.gx_i8_bytes;
+        const gx_sc_b = dp.gx_sc_bytes;
+        if (dp.kind == .a8_32_pre or dp.kind == .a8_32) {
             const batch_buf = k.moe_batch.?;
-            const run_a8 = l.prefers_a8;
+            const mt = try maxTiles(@intCast(take), top_k, l.experts, dp.tile_bm);
+            try launchBucketTokens(k, stream, p_off, batch_buf.ptr, batch_buf.ptr + tiles_off, @intCast(take), top_k, pick_stride, l.experts, dp.tile_bm, mt);
+            const use_pre_x = dp.kind == .a8_32_pre;
+            const act_i8_ptr = if (use_pre_x) act.ptr + 2 * (gx_i8_b + gx_sc_b) else act.ptr;
+            const act_sc_ptr = act_i8_ptr + act_i8_b;
+            if (use_pre_x) {
+                const gx_i8_ptr = act.ptr;
+                const gx_sc_ptr = gx_i8_ptr + gx_i8_b;
+                const ux_i8_ptr = gx_sc_ptr + gx_sc_b;
+                const ux_sc_ptr = ux_i8_ptr + gx_i8_b;
+                try launchPrepXA8Pf(k, stream, l, x_off, p_off, gx_i8_ptr, gx_sc_ptr, ux_i8_ptr, ux_sc_ptr, take, top_k, pick_stride, x_stride, in_f32);
+                {
+                    var a: launch_.Args = .{};
+                    a.add(l.words);
+                    a.add(l.scales);
+                    a.add(l.su_sv);
+                    a.add(l.metas);
+                    a.add(gx_i8_ptr);
+                    a.add(gx_sc_ptr);
+                    a.add(ux_i8_ptr);
+                    a.add(ux_sc_ptr);
+                    a.add(batch_buf.ptr);
+                    a.add(batch_buf.ptr + tiles_off);
+                    a.add(act_i8_ptr);
+                    a.add(act_sc_ptr);
+                    a.add(l.dims);
+                    a.add(l.inter);
+                    a.add(l.experts);
+                    a.add(@backingInt(mode));
+                    a.add(param0);
+                    a.add(param1);
+                    try launch_.launch(k.moe_gu_a8_32_pre, .{ .grid = .{ .x = l.inter >> 7, .y = mt }, .block = .{ .x = 256 } }, stream, &a);
+                }
+            } else {
+                var a: launch_.Args = .{};
+                a.add(l.words);
+                a.add(l.scales);
+                a.add(l.su_sv);
+                a.add(l.metas);
+                a.add(x_off);
+                a.add(batch_buf.ptr);
+                a.add(batch_buf.ptr + tiles_off);
+                a.add(act_i8_ptr);
+                a.add(act_sc_ptr);
+                a.add(l.dims);
+                a.add(l.inter);
+                a.add(l.experts);
+                a.add(top_k);
+                a.add(@as(u32, @intCast(x_stride)));
+                a.add(@backingInt(mode));
+                a.add(param0);
+                a.add(param1);
+                a.add(@as(u32, @intFromBool(in_f32)));
+                try launch_.launch(k.moe_gu_a8_32, .{ .grid = .{ .x = mt, .y = l.inter >> 7 }, .block = .{ .x = 256 } }, stream, &a);
+            }
+            {
+                const down_mt = if (dp.down_tile_bm == 64) blk_d: {
+                    const mt64 = try maxTiles(@intCast(take), top_k, l.experts, 64);
+                    try launchBucketTokens(k, stream, p_off, batch_buf.ptr, batch_buf.ptr + tiles_off, @intCast(take), top_k, pick_stride, l.experts, 64, mt64);
+                    break :blk_d mt64;
+                } else mt;
+                var a: launch_.Args = .{};
+                a.add(l.words);
+                a.add(l.scales);
+                a.add(l.su_sv);
+                a.add(l.metas);
+                a.add(act_i8_ptr);
+                a.add(act_sc_ptr);
+                a.add(batch_buf.ptr);
+                a.add(batch_buf.ptr + tiles_off);
+                a.add(ey_off);
+                a.add(l.dims);
+                a.add(l.inter);
+                a.add(l.experts);
+                a.add(top_k);
+                a.add(out_slot_stride);
+                a.add(@as(u32, @intFromBool(out_f32)));
+                const down_fn = if (dp.down_tile_bm == 64) k.moe_down_a8_64 else k.moe_down_a8_32;
+                try launch_.launch(down_fn, .{ .grid = .{ .x = l.dims >> 7, .y = down_mt }, .block = .{ .x = 256 } }, stream, &a);
+            }
+        } else if (dp.kind == .smem_dedup or dp.kind == .smem_solo) {
+            const slots: u32 = @intCast(slots_u);
+            const gx_i8_ptr = act.ptr;
+            const gx_sc_ptr = gx_i8_ptr + gx_i8_b;
+            const ux_i8_ptr = gx_sc_ptr + gx_sc_b;
+            const ux_sc_ptr = ux_i8_ptr + gx_i8_b;
+            const act_i8_ptr = ux_sc_ptr + gx_sc_b;
+            const act_sc_ptr = act_i8_ptr + act_i8_b;
+            try launchPrepXA8Pf(k, stream, l, x_off, p_off, gx_i8_ptr, gx_sc_ptr, ux_i8_ptr, ux_sc_ptr, take, top_k, pick_stride, x_stride, in_f32);
+            if (dp.kind == .smem_dedup) {
+                const batch_buf = k.moe_batch.?;
+                const tile_bm: u32 = 4;
+                const mt = try maxTiles(@intCast(take), top_k, l.experts, tile_bm);
+                try launchBucketTokens(k, stream, p_off, batch_buf.ptr, batch_buf.ptr + tiles_off, @intCast(take), top_k, pick_stride, l.experts, tile_bm, mt);
+                {
+                    var a: launch_.Args = .{};
+                    a.add(l.words);
+                    a.add(l.scales);
+                    a.add(l.su_sv);
+                    a.add(l.metas);
+                    a.add(gx_i8_ptr);
+                    a.add(gx_sc_ptr);
+                    a.add(ux_i8_ptr);
+                    a.add(ux_sc_ptr);
+                    a.add(batch_buf.ptr);
+                    a.add(batch_buf.ptr + tiles_off);
+                    a.add(act_i8_ptr);
+                    a.add(act_sc_ptr);
+                    a.add(l.dims);
+                    a.add(l.inter);
+                    a.add(l.experts);
+                    a.add(@backingInt(mode));
+                    a.add(param0);
+                    a.add(param1);
+                    try launch_.launch(k.moe_gu_smem_a8_dedup, .{ .grid = .{ .x = l.inter >> 7, .y = mt }, .block = .{ .x = 256 } }, stream, &a);
+                }
+                {
+                    var a: launch_.Args = .{};
+                    a.add(l.words);
+                    a.add(l.scales);
+                    a.add(l.su_sv);
+                    a.add(l.metas);
+                    a.add(act_i8_ptr);
+                    a.add(act_sc_ptr);
+                    a.add(batch_buf.ptr);
+                    a.add(batch_buf.ptr + tiles_off);
+                    a.add(ey_off);
+                    a.add(l.dims);
+                    a.add(l.inter);
+                    a.add(l.experts);
+                    a.add(top_k);
+                    a.add(out_slot_stride);
+                    a.add(@as(u32, @intFromBool(out_f32)));
+                    try launch_.launch(k.moe_down_smem_a8_dedup, .{ .grid = .{ .x = l.dims >> 7, .y = mt }, .block = .{ .x = 256 } }, stream, &a);
+                }
+            } else {
+                {
+                    var a: launch_.Args = .{};
+                    a.add(l.words);
+                    a.add(l.scales);
+                    a.add(l.su_sv);
+                    a.add(l.metas);
+                    a.add(gx_i8_ptr);
+                    a.add(gx_sc_ptr);
+                    a.add(ux_i8_ptr);
+                    a.add(ux_sc_ptr);
+                    a.add(p_off);
+                    a.add(act_i8_ptr);
+                    a.add(act_sc_ptr);
+                    a.add(l.dims);
+                    a.add(l.inter);
+                    a.add(l.experts);
+                    a.add(top_k);
+                    a.add(pick_stride);
+                    a.add(@backingInt(mode));
+                    a.add(param0);
+                    a.add(param1);
+                    try launch_.launch(k.moe_gu_smem_a8, .{ .grid = .{ .x = l.inter >> 7, .y = slots }, .block = .{ .x = 256 } }, stream, &a);
+                }
+                {
+                    var a: launch_.Args = .{};
+                    a.add(l.words);
+                    a.add(l.scales);
+                    a.add(l.su_sv);
+                    a.add(l.metas);
+                    a.add(act_i8_ptr);
+                    a.add(act_sc_ptr);
+                    a.add(p_off);
+                    a.add(ey_off);
+                    a.add(l.dims);
+                    a.add(l.inter);
+                    a.add(l.experts);
+                    a.add(top_k);
+                    a.add(pick_stride);
+                    a.add(out_slot_stride);
+                    a.add(@as(u32, @intFromBool(out_f32)));
+                    try launch_.launch(k.moe_down_smem_a8, .{ .grid = .{ .x = l.dims >> 7, .y = slots }, .block = .{ .x = 256 } }, stream, &a);
+                }
+            }
+        } else if (dp.kind == .batch_a8 or dp.kind == .batch_a16) {
+            const batch_buf = k.moe_batch.?;
+            const run_a8 = dp.kind == .batch_a8;
             const tile_bm: u32 = if (run_a8) tile_bm_prefill else pickTileBm(take, top_k, l.experts);
             const mt = try maxTiles(@intCast(take), top_k, l.experts, tile_bm);
             try launchBucketTokens(k, stream, p_off, batch_buf.ptr, batch_buf.ptr + tiles_off, @intCast(take), top_k, pick_stride, l.experts, tile_bm, mt);
             const gu_fn = if (run_a8) k.moe_gu_a8_batched else if (tile_bm == tile_bm_mid) k.moe_gu_mid_m else k.moe_gu_batched;
             const dn_fn = if (run_a8) k.moe_down_a8_batched else if (tile_bm == tile_bm_mid) k.moe_down_mid_m else k.moe_down_batched;
+            const pairs: u32 = @intCast(take * top_k);
+            // with Kernels.moe_xq room, an A8 call quantizes each pair's X once ahead of its kernels
+            const xq_on = run_a8 and k.moe_xq != null and pairs <= k.moe_xq_pairs and
+                @max(l.dims, l.inter) <= k.moe_xq_width and l.dims <= xqm.xq_max_width and l.inter <= xqm.xq_max_width;
+            const xq: [4]u64 = if (xq_on) xqm.xqRegions(k) else .{ 0, 0, 0, 0 };
+            if (xq_on) {
+                try launchPrepXA8Pf(k, stream, l, x_off, p_off, xq[0], xq[1], xq[2], xq[3], take, top_k, pick_stride, x_stride, in_f32);
+            }
             {
                 var a: launch_.Args = .{};
                 a.add(l.words);
@@ -116,8 +358,10 @@ pub fn launchMoe(
                 a.add(param0);
                 a.add(param1);
                 a.add(flags);
+                if (run_a8) for (xq) |v| a.add(v);
                 try launch_.launch(gu_fn, .{ .grid = .{ .x = mt, .y = l.inter >> 7 }, .block = .{ .x = 256 } }, stream, &a);
             }
+            if (xq_on) try xqm.launchA8Xq(k, stream, l, act.ptr, act.fp32, p_off, top_k, pick_stride, xq[0], xq[1], pairs);
             {
                 var a: launch_.Args = .{};
                 a.add(l.words);
@@ -134,11 +378,22 @@ pub fn launchMoe(
                 a.add(top_k);
                 a.add(out_slot_stride);
                 a.add(flags);
+                if (run_a8) {
+                    a.add(xq[0]);
+                    a.add(xq[1]);
+                }
                 try launch_.launch(dn_fn, .{ .grid = .{ .x = mt, .y = l.dims >> 7 }, .block = .{ .x = 256 } }, stream, &a);
             }
         } else {
             const slots: u32 = @intCast(take * top_k);
-            {
+            // narrow experts fill few SMs: gate and up in their own blocks, the same sums (no change to any bit)
+            const act_elem: usize = if (act.fp32) 4 else 2;
+            const pre_off = std.mem.alignForward(usize, @as(usize, slots) * l.inter * act_elem, 256);
+            const narrow = (l.inter >> 7) * slots < 96 or (l.solo and l.split_gu);
+            const half = narrow and pre_off + @as(usize, slots) * 2 * l.inter * 4 <= act.elements * act_elem;
+            if (half) {
+                try @import("tfq6_moe_group.zig").launchGuHalf(k, stream, l, x_off, p_off, act.ptr, act.ptr + pre_off, slots, top_k, pick_stride, x_stride, mode, param0, param1, flags);
+            } else {
                 var a: launch_.Args = .{};
                 a.add(l.words);
                 a.add(l.scales);

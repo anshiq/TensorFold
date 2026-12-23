@@ -156,9 +156,11 @@ from one line.
 
 - `config.json`'s `bits` is the average, `head_bits` the head's. Read the width from each tensor's trellis
   (`16 * bits` words per tile), never from the config.
-- Half bits (1.5, 2.5, 3.5) exist only with the `mul1` codebook, and their tiles are not a whole number of
-  bits per value: the bitstream alternates KA and KA + 1 bits, so the window ends are `E(p)` of `format.py`,
-  not `(p + 1) * bits`.
+- Half bits (1.5, 2.5, 3.5) exist with the `mul1` and `mcg` codebooks, never 3INST, and their tiles are not a
+  whole number of bits per value: the bitstream alternates KA and KA + 1 bits, so the window ends are `E(p)` of
+  `format.py`, not `(p + 1) * bits`. The layout does not depend on the codebook. TensorFold loads `mcg` half
+  bits only for DeepSeek-V4.1 on Metal; CUDA, HIP and the other families refuse them, and the converters still
+  write half bits only with `mul1`.
 - `suh`/`svh` are scales, not signs: the sign of a weight lives in its 16-bit state. The packed `su`/`sv` words
   of older checkpoints are signs only (`1` bit set = -1), and `format.unpack_signs` expands them.
 - A model may keep some tensors unquantized (a head, an MTP head, embeddings, norms): `scan` lists them under
@@ -217,7 +219,8 @@ the kernels do not decode. `exl3_lane.zig` runs the linears 16 rows a launch thr
 the shared expert's gate and up through `exl3_projection.gate_up`, and the routed experts through the slot kernels.
 Each linear reads the input the FP8 lane gives its FP8 weight (act_quant'ed where the release quantizes it), so only
 the weight format changes; CUDA's EXL3 lane feeds unquantized inputs, so the two backends may pick different tokens.
-DSpark drafts run on FP8 blocks only: serve an EXL3 pack with `--no-drafts`. The boot checks the packed Engram tables
+DSpark drafts run when the pack keeps its `mtp.*` blocks and `main_proj` all as trellis groups or all in the release's FP8
+and MXFP4; a pack that stores them both ways is refused, so serve it with `--no-drafts`. The boot checks the packed Engram tables
 against the model folder's `engram.embed` tensors, which an EXL3 pack does not carry: list the release's two Engram
 shards in the folder's index beside the pack.
 

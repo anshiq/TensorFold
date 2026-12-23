@@ -5,15 +5,18 @@
 pub const std = @import("std");
 pub const st = @import("safetensors.zig");
 const ws = @import("tokenizer_ws.zig");
+const bpe = @import("tokenizer_bpe.zig");
+const special_idx = @import("tokenizer_special.zig");
 
 pub const SpecialToken = struct {
     content: []const u8,
     id: u32,
 };
 
-pub const ChatStyle = enum { qwen, llama3, mistral, gemma, gemma4, deepseek, glm, lfm2 };
+pub const ChatStyle = @import("tool_mistral.zig").ChatStyle;
 
 pub const Tokenizer = struct {
+    pub const max_vocab_entries: usize = 4_194_304;
     a: std.mem.Allocator,
     vocab_size: usize,
     max_digit_run: u8 = 1,
@@ -21,6 +24,7 @@ pub const Tokenizer = struct {
     add_prefix_space: bool = true,
     chat_style: ChatStyle = .qwen,
     has_think_token: bool = false,
+    deepseek_system: @import("tokenizer_chat.zig").DeepSeekSystem = .in_place, // from the chat template
     bos_id: ?u32 = null,
     // id -> raw UTF-8 bytes (decoded from ByteLevel or Metaspace)
     id_to_bytes: [][]u8,
@@ -29,6 +33,7 @@ pub const Tokenizer = struct {
     // (left_id << 32) | right_id -> merge rank (lower = higher priority)
     merges: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     specials: std.ArrayList(SpecialToken) = .empty,
+    special_index: special_idx.SpecialIndex = .{},
     ws_runs: ws.WsRuns = .{},
     // Byte (0..255) -> UTF-8 bytes of its ByteLevel unicode char (1 or 2 bytes)
     byte_to_u8: [256][2]u8 = undefined,
@@ -39,10 +44,13 @@ pub const Tokenizer = struct {
     cp_to_byte: [512]u8 = @splat(0),
     cp_valid: [512]bool = @splat(false),
 
+    pub const loadTekkenJson = @import("tokenizer_tekken.zig").loadTekkenJson;
+    pub const specialId = @import("tokenizer_tekken.zig").specialId;
+
     pub fn load(a: std.mem.Allocator, model_dir: []const u8) !Tokenizer {
         const path = try std.fs.path.join(a, &.{ model_dir, "tokenizer.json" });
         defer a.free(path);
-        const raw = try st.mapFile(a, path);
+        const raw = st.mapFile(a, path) catch |err| return @import("tokenizer_tekken.zig").loadFallback(a, model_dir, err);
         defer st.unmapFile(raw);
 
         const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
@@ -54,16 +62,23 @@ pub const Tokenizer = struct {
         const vocab_obj = jsonObj(model.get("vocab")) orelse return error.InvalidTokenizer;
 
         var max_id: usize = vocab_obj.count();
+        var vcheck = vocab_obj.iterator();
+        while (vcheck.next()) |entry| {
+            const id = jsonUint(entry.value_ptr.*, u32) orelse return error.InvalidTokenizer;
+            const next = std.math.add(usize, id, 1) catch return error.InvalidTokenizer;
+            if (next > max_id) max_id = next;
+        }
         if (root.get("added_tokens")) |at| {
             if (at == .array) {
                 for (at.array.items) |item| {
                     const iobj = jsonObj(item) orelse return error.InvalidTokenizer;
-                    const id = jsonUint(iobj.get("id"), usize) orelse return error.InvalidTokenizer;
+                    const id = jsonUint(iobj.get("id"), u32) orelse return error.InvalidTokenizer;
                     const next = std.math.add(usize, id, 1) catch return error.InvalidTokenizer;
                     if (next > max_id) max_id = next;
                 }
             }
         }
+        if (max_id > max_vocab_entries) return error.InvalidTokenizer;
 
         var tok = Tokenizer{
             .a = a,
@@ -78,20 +93,26 @@ pub const Tokenizer = struct {
 
         tok.initByteTables();
 
-        try tok.piece_to_id.ensureTotalCapacity(a, @intCast(max_id));
+        try tok.piece_to_id.ensureTotalCapacity(a, std.math.cast(u32, vocab_obj.count()) orelse return error.InvalidTokenizer);
 
         // 1. Load vocab
         var vit = vocab_obj.iterator();
         while (vit.next()) |entry| {
             const piece = entry.key_ptr.*;
             const id: u32 = jsonUint(entry.value_ptr.*, u32) orelse return error.InvalidTokenizer;
-            const piece_copy = try a.dupe(u8, piece);
-            try tok.piece_to_id.put(a, piece_copy, id);
+            if (tok.piece_to_id.getPtr(piece)) |existing| {
+                existing.* = id;
+            } else {
+                const piece_copy = try a.dupe(u8, piece);
+                tok.piece_to_id.putNoClobber(a, piece_copy, id) catch |err| {
+                    a.free(piece_copy);
+                    return err;
+                };
+            }
             if (id < max_id) {
-                tok.id_to_bytes[id] = if (tok.is_metaspace)
-                    try tok.decodeMetaspace(piece)
-                else
-                    try tok.decodeByteLevel(piece);
+                const decoded = if (tok.is_metaspace) try tok.decodeMetaspace(piece) else try tok.decodeByteLevel(piece);
+                if (tok.id_to_bytes[id].len > 0) a.free(tok.id_to_bytes[id]);
+                tok.id_to_bytes[id] = decoded;
             }
         }
 
@@ -122,8 +143,14 @@ pub const Tokenizer = struct {
                 for (at.array.items) |item| {
                     const iobj = jsonObj(item) orelse return error.InvalidTokenizer;
                     const id: u32 = jsonUint(iobj.get("id"), u32) orelse return error.InvalidTokenizer;
-                    const content = try a.dupe(u8, jsonStr(iobj.get("content")) orelse return error.InvalidTokenizer);
-                    try tok.specials.append(a, .{ .content = content, .id = id });
+                    const content = jsonStr(iobj.get("content")) orelse return error.InvalidTokenizer;
+                    if (content.len > 0) {
+                        const owned = try a.dupe(u8, content);
+                        tok.specials.append(a, .{ .content = owned, .id = id }) catch |err| {
+                            a.free(owned);
+                            return err;
+                        };
+                    }
                     const special = if (iobj.get("special")) |v| (v == .bool and v.bool) else false;
                     const normalized = if (iobj.get("normalized")) |v| (v == .bool and v.bool) else !special;
                     const ws_layout = tok.is_metaspace and !tok.add_prefix_space;
@@ -140,8 +167,9 @@ pub const Tokenizer = struct {
                         tok.bos_id = id;
                     }
                     if (id < max_id) {
+                        const decoded = if (ws_layout and !special) try tok.decodeMetaspace(content) else try a.dupe(u8, content);
                         if (tok.id_to_bytes[id].len > 0) a.free(tok.id_to_bytes[id]);
-                        tok.id_to_bytes[id] = if (ws_layout and !special) try tok.decodeMetaspace(content) else try a.dupe(u8, content);
+                        tok.id_to_bytes[id] = decoded;
                     }
                 }
                 // Sort longest special token first for greedy matching
@@ -150,12 +178,13 @@ pub const Tokenizer = struct {
                         return lhs.content.len > rhs.content.len;
                     }
                 }.lessThan);
+                tok.special_index = try special_idx.SpecialIndex.build(a, tok.specials.items);
             }
         }
 
         // 3. Load merges
         if (jsonArr(model.get("merges"))) |merges_arr| {
-            try tok.merges.ensureTotalCapacity(a, @intCast(merges_arr.len));
+            try tok.merges.ensureTotalCapacity(a, std.math.cast(u32, merges_arr.len) orelse return error.InvalidTokenizer);
             for (merges_arr, 0..) |item, rank| {
                 var left_s: []const u8 = undefined;
                 var right_s: []const u8 = undefined;
@@ -176,10 +205,13 @@ pub const Tokenizer = struct {
                 const lid = tok.piece_to_id.get(left_s) orelse continue;
                 const rid = tok.piece_to_id.get(right_s) orelse continue;
                 const key: u64 = (@as(u64, lid) << 32) | @as(u64, rid);
-                try tok.merges.put(a, key, @intCast(rank));
+                if (rank >= std.math.maxInt(u32)) break;
+                const gop = try tok.merges.getOrPut(a, key);
+                if (!gop.found_existing) gop.value_ptr.* = @intCast(rank);
             }
         }
 
+        if (tok.chat_style == .deepseek) tok.deepseek_system = @import("tokenizer_chat.zig").deepseekSystemPolicy(a, model_dir);
         return tok;
     }
 
@@ -189,6 +221,7 @@ pub const Tokenizer = struct {
         self.piece_to_id.deinit(self.a);
         self.merges.deinit(self.a);
         for (self.specials.items) |s| self.a.free(s.content);
+        self.special_index.deinit(self.a);
         self.specials.deinit(self.a);
         for (self.id_to_bytes) |b| if (b.len > 0) self.a.free(b);
         self.a.free(self.id_to_bytes);
@@ -217,30 +250,36 @@ pub const Tokenizer = struct {
         }
     }
 
+    fn byteLevelStep(piece: []const u8, i: usize) struct { seq: usize, cp: ?u21 } {
+        const seq = std.unicode.utf8ByteSequenceLength(piece[i]) catch return .{ .seq = 1, .cp = null };
+        if (i + seq > piece.len) return .{ .seq = 1, .cp = null };
+        const cp = std.unicode.utf8Decode(piece[i .. i + seq]) catch return .{ .seq = 1, .cp = null };
+        return .{ .seq = seq, .cp = cp };
+    }
+
     pub fn decodeByteLevel(self: *const Tokenizer, piece: []const u8) ![]u8 {
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(self.a);
+        var total: usize = 0;
         var i: usize = 0;
         while (i < piece.len) {
-            const seq_len = std.unicode.utf8ByteSequenceLength(piece[i]) catch {
-                try out.append(self.a, piece[i]);
-                i += 1;
-                continue;
-            };
-            if (i + seq_len > piece.len) break;
-            const cp = std.unicode.utf8Decode(piece[i .. i + seq_len]) catch {
-                try out.append(self.a, piece[i]);
-                i += 1;
-                continue;
-            };
-            if (cp < 512 and self.cp_valid[cp]) {
-                try out.append(self.a, self.cp_to_byte[cp]);
-            } else {
-                try out.appendSlice(self.a, piece[i .. i + seq_len]);
-            }
-            i += seq_len;
+            const stp = byteLevelStep(piece, i);
+            total += if (stp.cp != null and stp.cp.? < 512 and self.cp_valid[stp.cp.?]) 1 else stp.seq;
+            i += stp.seq;
         }
-        return out.toOwnedSlice(self.a);
+        const out = try self.a.alloc(u8, total);
+        var w: usize = 0;
+        i = 0;
+        while (i < piece.len) {
+            const stp = byteLevelStep(piece, i);
+            if (stp.cp != null and stp.cp.? < 512 and self.cp_valid[stp.cp.?]) {
+                out[w] = self.cp_to_byte[stp.cp.?];
+                w += 1;
+            } else {
+                @memcpy(out[w..][0..stp.seq], piece[i .. i + stp.seq]);
+                w += stp.seq;
+            }
+            i += stp.seq;
+        }
+        return out;
     }
 
     pub fn decodeMetaspace(self: *const Tokenizer, piece: []const u8) ![]u8 {
@@ -251,19 +290,27 @@ pub const Tokenizer = struct {
                 return out;
             } else |_| {}
         }
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(self.a);
+        var total: usize = 0;
         var i: usize = 0;
         while (i < piece.len) {
+            const is_ms = i + 3 <= piece.len and piece[i] == 0xE2 and piece[i + 1] == 0x96 and piece[i + 2] == 0x81;
+            total += 1;
+            i += if (is_ms) 3 else 1;
+        }
+        const out = try self.a.alloc(u8, total);
+        var w: usize = 0;
+        i = 0;
+        while (i < piece.len) {
             if (i + 3 <= piece.len and piece[i] == 0xE2 and piece[i + 1] == 0x96 and piece[i + 2] == 0x81) {
-                try out.append(self.a, ' ');
+                out[w] = ' ';
                 i += 3;
             } else {
-                try out.append(self.a, piece[i]);
+                out[w] = piece[i];
                 i += 1;
             }
+            w += 1;
         }
-        return out.toOwnedSlice(self.a);
+        return out;
     }
 
     /// O(1) decode of one token ID to raw UTF-8 bytes.
@@ -278,11 +325,17 @@ pub const Tokenizer = struct {
             .llama3 => "<|eot_id|>",
             .gemma => "<end_of_turn>",
             .gemma4 => "<turn|>",
-            .mistral => "[/INST]",
+            .mistral, .mistral5 => "[/INST]",
             .deepseek => "<\xEF\xBD\x9Cend\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>",
             .glm => "<|user|>",
             .qwen, .lfm2 => "<|im_end|>",
         };
+    }
+
+    /// The turn-end token's id; Qwen's `<|im_end|>` can be an added token that `model.vocab` does not list.
+    pub fn turnEndId(self: *const Tokenizer) ?u32 {
+        const piece = self.turnEndToken();
+        return self.piece_to_id.get(piece) orelse self.special_index.by_content.get(piece);
     }
 
     /// Auto-detected model-native single-user chat template across all 8 architecture families.
@@ -302,6 +355,7 @@ pub const Tokenizer = struct {
     pub const ChatMessage = struct {
         role: []const u8,
         content: []const u8,
+        tool_call_id: []const u8 = "",
     };
 
     /// Render a multi-turn chat message list using this model's auto-detected native template
@@ -319,15 +373,7 @@ pub const Tokenizer = struct {
         var pos: usize = 0;
         var plain_start: usize = 0;
         while (pos < text.len) {
-            var matched: ?SpecialToken = null;
-            if (text[pos] == '<' or text[pos] == '[') {
-                for (self.specials.items) |sp| {
-                    if (std.mem.startsWith(u8, text[pos..], sp.content)) {
-                        matched = sp;
-                        break;
-                    }
-                }
-            }
+            const matched = if (text[pos] == '<' or text[pos] == '[') self.special_index.match(text[pos..]) else null;
             if (matched) |sp| {
                 if (pos > plain_start) {
                     try self.encodePlain(a, text[plain_start..pos], &ids);
@@ -366,108 +412,105 @@ pub const Tokenizer = struct {
     pub fn encodeMetaspaceBpe(self: *const Tokenizer, a: std.mem.Allocator, text: []const u8, out: *std.ArrayList(u32)) !void {
         if (text.len == 0) return;
         const meta = "\xE2\x96\x81";
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(a);
-        if (self.add_prefix_space and text[0] != ' ') try buf.appendSlice(a, meta);
+        var spaces: usize = 0;
+        for (text) |c| {
+            if (c == ' ') spaces += 1;
+        }
+        const add_prefix = self.add_prefix_space and text[0] != ' ';
+        const buf_cap = text.len + spaces * 2 + @as(usize, if (add_prefix) meta.len else 0);
+        const small = buf_cap <= 128;
+        var stack_buf: [128]u8 = undefined;
+        var buf: std.ArrayList(u8) = if (small) std.ArrayList(u8).initBuffer(&stack_buf) else .empty;
+        defer if (!small) buf.deinit(a);
+        if (!small) try buf.ensureTotalCapacity(a, buf_cap);
+        if (add_prefix) buf.appendSliceAssumeCapacity(meta);
         for (text) |c| {
             if (c == ' ') {
-                try buf.appendSlice(a, meta);
+                buf.appendSliceAssumeCapacity(meta);
             } else {
-                try buf.append(a, c);
+                buf.appendAssumeCapacity(c);
             }
         }
-        const Sym = struct { id: u32, start: usize, len: usize };
-        var syms: std.ArrayList(Sym) = .empty;
-        defer syms.deinit(a);
+        var stack_syms: [128]bpe.Sym = undefined;
+        var syms: std.ArrayList(bpe.Sym) = if (small) std.ArrayList(bpe.Sym).initBuffer(&stack_syms) else .empty;
+        defer if (!small) syms.deinit(a);
+        if (!small) try syms.ensureTotalCapacity(a, buf.items.len);
         var i: usize = 0;
         while (i < buf.items.len) {
             const clen = std.unicode.utf8ByteSequenceLength(buf.items[i]) catch 1;
             const slen = @min(clen, buf.items.len - i);
             const slice = buf.items[i .. i + slen];
             if (self.piece_to_id.get(slice)) |id| {
-                try syms.append(a, .{ .id = id, .start = i, .len = slen });
+                syms.appendAssumeCapacity(.{ .id = id, .start = i, .len = slen });
             } else {
                 for (0..slen) |bi| {
-                    try syms.append(a, .{ .id = self.byte_token_id[buf.items[i + bi]], .start = i + bi, .len = 1 });
+                    syms.appendAssumeCapacity(.{ .id = self.byte_token_id[buf.items[i + bi]], .start = i + bi, .len = 1 });
                 }
             }
             i += slen;
         }
-        while (syms.items.len >= 2) {
-            var best_rank: u32 = std.math.maxInt(u32);
-            var best_idx: usize = std.math.maxInt(usize);
-            for (0..syms.items.len - 1) |k| {
-                const key = (@as(u64, syms.items[k].id) << 32) | @as(u64, syms.items[k + 1].id);
-                if (self.merges.get(key)) |rank| {
-                    if (rank < best_rank) {
-                        best_rank = rank;
-                        best_idx = k;
-                    }
-                }
-            }
-            if (best_idx == std.math.maxInt(usize)) break;
-            const merged_start = syms.items[best_idx].start;
-            const merged_len = syms.items[best_idx].len + syms.items[best_idx + 1].len;
-            const merged_id = self.piece_to_id.get(buf.items[merged_start .. merged_start + merged_len]) orelse break;
-            syms.items[best_idx] = .{ .id = merged_id, .start = merged_start, .len = merged_len };
-            _ = syms.orderedRemove(best_idx + 1);
+        if (syms.items.len <= bpe.small_threshold) {
+            try bpe.mergeSmall(a, buf.items, syms.items, &self.merges, &self.piece_to_id, out);
+        } else {
+            try bpe.mergeHeap(a, buf.items, syms.items, &self.merges, &self.piece_to_id, out);
         }
-        for (syms.items) |s| try out.append(a, s.id);
     }
 
     pub fn encodeChunkBpe(self: *const Tokenizer, a: std.mem.Allocator, chunk: []const u8, out: *std.ArrayList(u32)) !void {
         if (chunk.len == 0) return;
 
-        // Fast path: check if entire ByteLevel chunk is already in vocab
-        var bl_buf: std.ArrayList(u8) = .empty;
-        defer bl_buf.deinit(a);
-        try bl_buf.ensureTotalCapacity(a, chunk.len * 2);
-        for (chunk) |b| {
-            try bl_buf.appendSlice(a, self.byte_to_u8[b][0..self.byte_to_len[b]]);
-        }
-        if (self.piece_to_id.get(bl_buf.items)) |whole_id| {
+        // Stack-encode ByteLevel UTF-8 for chunks <= 128 bytes to avoid per-chunk heap allocations.
+        var stack_bl: [256]u8 = undefined;
+        var heap_bl: ?[]u8 = null;
+        defer if (heap_bl) |hb| a.free(hb);
+
+        const bl_slice: []const u8 = if (chunk.len <= 128) blk: {
+            var bl_len: usize = 0;
+            for (chunk) |b| {
+                const l = self.byte_to_len[b];
+                @memcpy(stack_bl[bl_len .. bl_len + l], self.byte_to_u8[b][0..l]);
+                bl_len += l;
+            }
+            break :blk stack_bl[0..bl_len];
+        } else blk: {
+            const bl_cap = std.math.mul(usize, chunk.len, 2) catch return error.OutOfMemory;
+            const buf = try a.alloc(u8, bl_cap);
+            heap_bl = buf;
+            var bl_len: usize = 0;
+            for (chunk) |b| {
+                const l = self.byte_to_len[b];
+                @memcpy(buf[bl_len .. bl_len + l], self.byte_to_u8[b][0..l]);
+                bl_len += l;
+            }
+            break :blk buf[0..bl_len];
+        };
+
+        if (self.piece_to_id.get(bl_slice)) |whole_id| {
             try out.append(a, whole_id);
             return;
         }
 
-        // Start from individual byte tokens and iteratively merge lowest-rank pair
-        const Sym = struct { id: u32, start: usize, len: usize };
-        var syms: std.ArrayList(Sym) = .empty;
-        defer syms.deinit(a);
-        try syms.ensureTotalCapacity(a, chunk.len);
+        if (chunk.len <= bpe.small_threshold) {
+            var stack_syms: [bpe.small_threshold]bpe.Sym = undefined;
+            var off: usize = 0;
+            for (chunk, 0..) |b, idx| {
+                const l = self.byte_to_len[b];
+                stack_syms[idx] = .{ .id = self.byte_token_id[b], .start = off, .len = l };
+                off += l;
+            }
+            try bpe.mergeSmall(a, bl_slice, stack_syms[0..chunk.len], &self.merges, &self.piece_to_id, out);
+            return;
+        }
 
+        const syms = try a.alloc(bpe.Sym, chunk.len);
+        defer a.free(syms);
         var off: usize = 0;
-        for (chunk) |b| {
+        for (chunk, 0..) |b, idx| {
             const l = self.byte_to_len[b];
-            try syms.append(a, .{ .id = self.byte_token_id[b], .start = off, .len = l });
+            syms[idx] = .{ .id = self.byte_token_id[b], .start = off, .len = l };
             off += l;
         }
-
-        while (syms.items.len >= 2) {
-            var best_rank: u32 = std.math.maxInt(u32);
-            var best_idx: usize = std.math.maxInt(usize);
-
-            for (0..syms.items.len - 1) |k| {
-                const key = (@as(u64, syms.items[k].id) << 32) | @as(u64, syms.items[k + 1].id);
-                if (self.merges.get(key)) |rank| {
-                    if (rank < best_rank) {
-                        best_rank = rank;
-                        best_idx = k;
-                    }
-                }
-            }
-            if (best_idx == std.math.maxInt(usize)) break;
-
-            const merged_start = syms.items[best_idx].start;
-            const merged_len = syms.items[best_idx].len + syms.items[best_idx + 1].len;
-            const merged_str = bl_buf.items[merged_start .. merged_start + merged_len];
-            const merged_id = self.piece_to_id.get(merged_str) orelse break;
-
-            syms.items[best_idx] = .{ .id = merged_id, .start = merged_start, .len = merged_len };
-            _ = syms.orderedRemove(best_idx + 1);
-        }
-
-        for (syms.items) |s| try out.append(a, s.id);
+        try bpe.mergeHeap(a, bl_slice, syms, &self.merges, &self.piece_to_id, out);
     }
 };
 
@@ -546,28 +589,10 @@ pub fn nextPreToken(s: []const u8, start: usize, max_digit_run: u8) usize {
     return start + @max(ws_end, 1);
 }
 
-pub fn jsonObj(v: ?std.json.Value) ?std.json.ObjectMap {
-    const x = v orelse return null;
-    return if (x == .object) x.object else null;
-}
-
-pub fn jsonStr(v: ?std.json.Value) ?[]const u8 {
-    const x = v orelse return null;
-    return if (x == .string) x.string else null;
-}
-
-pub fn jsonArr(v: ?std.json.Value) ?[]const std.json.Value {
-    const x = v orelse return null;
-    return if (x == .array) x.array.items else null;
-}
-
-pub fn jsonUint(v: ?std.json.Value, comptime T: type) ?T {
-    const x = v orelse return null;
-    return switch (x) {
-        .integer => |i| std.math.cast(T, i),
-        else => null,
-    };
-}
+pub const jsonObj = @import("tokenizer_tekken.zig").jsonObj;
+pub const jsonStr = @import("tokenizer_tekken.zig").jsonStr;
+pub const jsonArr = @import("tokenizer_tekken.zig").jsonArr;
+pub const jsonUint = @import("tokenizer_tekken.zig").jsonUint;
 
 test {
     _ = @import("tokenizer_test.zig");

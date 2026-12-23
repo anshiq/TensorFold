@@ -57,8 +57,8 @@ pub fn weightBytes(a: looped.Adapter, d: Dims, passes: usize) error{ BadBaseConf
 pub fn workspaceBytes(a: looped.Adapter, d: Dims, rows: usize) error{BadBaseConfig}!usize {
     var t: Total = .{};
     try t.times(2, try tensor(&.{ rows, d.hidden, 2 }));
-    try t.add(try tensor(&.{ rows, a.mixer_rank, 4 }));
-    try t.add(try tensor(&.{ rows, a.lora_rank, 2 }));
+    try t.add(try tensor(&.{ rows, @max(a.mixer_rank, a.entry_rank), 4 }));
+    try t.add(try tensor(&.{ rows, @max(a.lora_rank, a.coda_lora_rank), 2 }));
     return t.n;
 }
 
@@ -80,7 +80,7 @@ pub fn readAdapter(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !looped
 pub fn readDims(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Dims {
     const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
     defer gpa.free(path);
-    const text = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 24));
+    const text = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20));
     defer gpa.free(text);
     const doc = try std.json.parseFromSlice(std.json.Value, gpa, text, .{});
     defer doc.deinit();

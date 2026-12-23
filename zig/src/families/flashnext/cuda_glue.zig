@@ -57,6 +57,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             mix_h: cuda.Function,
             ple_gate: cuda.Function,
             ple_conv: cuda.Function,
+            ple_conv_lanes: cuda.Function,
             add_streams: cuda.Function,
             prep: cuda.Function,
             prep_media: cuda.Function,
@@ -108,6 +109,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             return bits;
         }
 
+        /// Whether launch set `Tri` runs this shape's glue: lane code built on `Tri` must share its shape.
+        pub fn launchedBy(comptime Tri: type) bool {
+            return @FieldType(Tri, "own") == ?*const Glue;
+        }
+
         pub const Glue = struct {
             /// Entries ours run even with a captured set loaded (TF_FLASHNEXT_OWNED, read once at load).
             mixed: u32 = 0,
@@ -156,6 +162,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .mix_h = try g.hc.function("fn_hc_mix_h"),
                     .ple_gate = try g.hc.function("fn_ple_gate"),
                     .ple_conv = try g.hc.function("fn_ple_conv"),
+                    .ple_conv_lanes = try g.hc.function("fn_ple_conv_lanes"),
                     .add_streams = try g.hc.function("fn_add_streams"),
                     .prep = try g.attn.function("fn_attn_prep"),
                     .prep_media = try g.attn.function("fn_attn_prep_media"),

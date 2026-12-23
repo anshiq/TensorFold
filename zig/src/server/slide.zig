@@ -4,6 +4,7 @@ const api = @import("engine_api");
 const json = @import("json");
 const sse = @import("sse.zig");
 const http_body = @import("http_body.zig");
+const keyless_local = @import("keyless_local.zig");
 const routes = @import("routes.zig");
 const errors = @import("errors.zig");
 const teach = @import("slide_lesson.zig");
@@ -36,6 +37,11 @@ const scripts = [_]struct { []const u8, []const u8 }{
     .{ "layout.js", @embedFile("slide_layout.js") },
 };
 
+const three = "https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.min.js";
+/// The page loads its own scripts and the one module its import map pins, and reaches this server only.
+const policy = "default-src 'none'; script-src 'self' 'unsafe-inline' " ++ three ++ "; style-src 'unsafe-inline'; " ++
+    "img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
 pub fn view(_: *Server, conn: *Conn, _: Allocator) void {
     send(conn, "text/html; charset=utf-8", page);
 }
@@ -49,6 +55,9 @@ pub fn script(_: *Server, conn: *Conn, a: Allocator, name: []const u8) void {
 fn send(conn: *Conn, kind: []const u8, body: []const u8) void {
     conn.startResponse(200, null) catch return;
     conn.addHeader("Content-Type", kind) catch return;
+    if (body.ptr == page.ptr) {
+        @import("page_headers.zig").add(conn, policy) catch return;
+    } else conn.addHeader("X-Content-Type-Options", "nosniff") catch return;
     var len: [24]u8 = undefined;
     conn.addHeader("Content-Length", std.fmt.bufPrint(&len, "{d}", .{body.len}) catch return) catch return;
     conn.finish(body) catch {};
@@ -64,6 +73,7 @@ pub fn graph(srv: *Server, conn: *Conn, a: Allocator) void {
 
 /// The graph goes; under Folded Memory Weights v3, clears memory units too.
 pub fn forget(srv: *Server, conn: *Conn, a: Allocator) void {
+    if (!keyless_local.authorizeAdmin(srv, conn, a, "clear the learned facts", true)) return;
     // the bank's files go first: when they cannot, nothing is cleared and the reply says so
     if (srv.info.folded_memory) if (@import("slide_memory.zig").clearAll(srv)) |why| return refuse(conn, a, 500, why);
     srv.slide.clear();
@@ -72,6 +82,7 @@ pub fn forget(srv: *Server, conn: *Conn, a: Allocator) void {
 
 /// The body's facts, each written into a lesson by the model and learned in turn into the live weights.
 pub fn learn(srv: *Server, conn: *Conn, a: Allocator) void {
+    if (!keyless_local.authorizeAdmin(srv, conn, a, "teach new facts into model weights", true)) return;
     const raw = switch (http_body.read(conn, a, http_body.limit) catch return) {
         .ok => |b| b,
         .refused => |message| return refuse(conn, a, 400, message),
@@ -129,6 +140,11 @@ pub fn learn(srv: *Server, conn: *Conn, a: Allocator) void {
     const ids = a.alloc(u32, facts.len) catch return;
     for (facts, ids) |fact, *id| {
         id.* = srv.slide.add(fact, source, now(srv));
+        if (id.* == 0) {
+            out.event("failed", .{ .message = "no fact id is left in this graph: nothing was learned" });
+            out.done();
+            return;
+        }
         out.event("fact", .{ .id = id.*, .text = fact });
     }
     defer finishLearning(srv, a, &out);

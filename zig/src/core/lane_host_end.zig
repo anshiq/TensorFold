@@ -1,51 +1,120 @@
 //! How a lane host ends jobs it will not run on: cancellations named since the last round, a failed round, a close.
 const std = @import("std");
+const api = @import("engine_api.zig");
 const fill = @import("lane_host_fill.zig");
 const lane_halt = @import("lane_halt.zig");
 const lane_stream = @import("lane_stream.zig");
 const recalls = @import("lane_host_recall.zig");
 const load = @import("lane_host_load.zig");
+const status = @import("lane_host_status.zig");
 const LaneHost = @import("lane_host.zig").LaneHost;
 const Job = LaneHost.Job;
+
+/// Whether any cancellation is waiting in the heap queue, inline OOM buffer, or cancel-all latch (lock held).
+pub fn hasPendingCancels(h: anytype) bool {
+    const T = @typeInfo(@TypeOf(h)).pointer.child;
+    if (h.cancels.items.len > 0) return true;
+    if (comptime @hasField(T, "cancel_overflow_len")) if (h.cancel_overflow_len > 0) return true;
+    if (comptime @hasField(T, "cancel_all_on_oom")) if (h.cancel_all_on_oom) return true;
+    return false;
+}
+
+/// Whether `id` is pending cancellation under the heap queue, inline OOM buffer, or cancel-all latch (lock held).
+pub fn cancelPending(h: *const LaneHost, id: api.Id) bool {
+    return h.cancel_all_on_oom or
+        std.mem.indexOfScalar(api.Id, h.cancels.items, id) != null or
+        std.mem.indexOfScalar(api.Id, h.cancel_overflow[0..h.cancel_overflow_len], id) != null;
+}
+
+/// Enqueues a cancellation with `h.mutex` already held, never dropping it on OOM, and wakes the host loop.
+pub fn queueCancelLocked(h: *LaneHost, id: api.Id) void {
+    if (h.cancels.append(h.gpa, id)) |_| {} else |_| {
+        const overflow = h.cancel_overflow[0..h.cancel_overflow_len];
+        if (std.mem.indexOfScalar(api.Id, overflow, id) == null) {
+            if (h.cancel_overflow_len < h.cancel_overflow.len) {
+                h.cancel_overflow[h.cancel_overflow_len] = id;
+                h.cancel_overflow_len += 1;
+            } else h.cancel_all_on_oom = true;
+        }
+        const count = h.oom_cancel_fallbacks.fetchAdd(1, .monotonic) + 1;
+        if (!@import("builtin").is_test) std.log.scoped(.lane_host).err("cancel queue OOM for request {d}; fallback active (count={d}, cancel_all={})", .{ id, count, h.cancel_all_on_oom });
+    }
+    h.wake.signal(h.io);
+}
+
+/// Enqueues a cancellation without ever dropping it on OOM: falls back to an inline buffer, then a cancel-all latch.
+pub fn queueCancel(h: *LaneHost, id: api.Id) void {
+    h.mutex.lockUncancelable(h.io);
+    defer h.mutex.unlock(h.io);
+    queueCancelLocked(h, id);
+}
 
 /// Cancels queued and admitted jobs named since the last round; the names are taken whole, so none is lost to memory.
 pub fn takeCancels(h: *LaneHost) void {
     h.lock();
     var ids = h.cancels;
     h.cancels = .empty;
+    var overflow: [16]api.Id = undefined;
+    const overflow_len: usize = h.cancel_overflow_len;
+    @memcpy(overflow[0..overflow_len], h.cancel_overflow[0..overflow_len]);
+    h.cancel_overflow_len = 0;
+    if (h.cancel_all_on_oom) {
+        h.cancel_all_on_oom = false;
+        var queued = h.queued;
+        h.queued = .empty;
+        var admitted = h.admitted;
+        h.admitted = .empty;
+        h.filling.clearRetainingCapacity();
+        h.unlock();
+        status.noteLive(h);
+        defer ids.deinit(h.gpa);
+        defer queued.deinit(h.gpa);
+        defer admitted.deinit(h.gpa);
+        for (admitted.items) |job| cancelOneJob(h, job);
+        for (queued.items) |job| h.finish(job, .cancelled, "");
+        return;
+    }
     h.unlock();
     defer ids.deinit(h.gpa);
-    for (ids.items) |id| {
-        var found: ?*Job = null;
-        // the status reader walks `admitted` under this lock: the removal joins the walk's critical section
-        h.lock();
-        for (h.queued.items, 0..) |job, i| if (job.id == id) {
-            found = h.queued.orderedRemove(i);
-            break;
-        };
-        if (found == null) for (h.admitted.items, 0..) |job, i| if (job.id == id) {
-            fill.unfill(h, job);
-            found = h.admitted.orderedRemove(i);
-            break;
-        };
-        h.unlock();
-        if (found) |job| {
-            if (job.fill_began and job.prefilled == null and !job.stream.finished) if (h.core.backend.vtable.cancel_prefill) |keep_prefix| {
-                @import("lane_host_load.zig").calling(h, job);
-                keep_prefix(h.core.backend.ptr, &job.stream) catch |err| {
-                    _ = dropFailed(h, job, err);
-                    continue;
-                };
+    for (ids.items) |id| cancelOneById(h, id);
+    for (overflow[0..overflow_len]) |id| cancelOneById(h, id);
+}
+
+fn cancelOneById(h: *LaneHost, id: api.Id) void {
+    var found: ?*Job = null;
+    // the status reader walks `admitted` under this lock: the removal joins the walk's critical section
+    h.lock();
+    for (h.queued.items, 0..) |job, i| if (job.id == id) {
+        found = h.queued.orderedRemove(i);
+        break;
+    };
+    if (found == null) for (h.admitted.items, 0..) |job, i| if (job.id == id) {
+        fill.unfill(h, job);
+        found = h.admitted.orderedRemove(i);
+        break;
+    };
+    h.unlock();
+    if (found) |job| cancelOneJob(h, job);
+}
+
+fn cancelOneJob(h: *LaneHost, job: *Job) void {
+    if (job.fill_began and job.prefilled == null and !job.stream.finished) {
+        h.core.settleOrKeep(); // a partial prompt is kept with no pipelined round in flight
+        @import("lane_host_load.zig").calling(h, job);
+        if (h.core.backend.vtable.cancel_prefill) |keep_prefix| {
+            keep_prefix(h.core.backend.ptr, &job.stream) catch |err| {
+                _ = dropFailed(h, job, err);
+                return;
             };
-            if (job.started and !job.stream.finished) h.core.discard(&job.stream);
-            // a cancel between two prompt calls ends the request with no call failing: this line marks the end
-            if (job.fill_began) if (h.trace) |t| {
-                const at = t.now();
-                t.line(.{ .t0_ns = at, .t1_ns = at, .kind = .cancel, .id = job.id, .stream = job.seq, .rows_to = job.stream.fill_at.load(.monotonic) });
-            };
-            h.finish(job, .cancelled, "");
-        }
+        } else job.stream.keepInterruptedPrefill(@import("lane_host_mem_governor.zig").progress(h, job));
     }
+    if (job.started and !job.stream.finished) h.core.discard(&job.stream);
+    // a cancel between two prompt calls ends the request with no call failing: this line marks the end
+    if (job.fill_began) if (h.trace) |t| {
+        const at = t.now();
+        t.line(.{ .t0_ns = at, .t1_ns = at, .kind = .cancel, .id = job.id, .stream = job.seq, .rows_to = job.stream.fill_at.load(.monotonic) });
+    };
+    h.finish(job, .cancelled, "");
 }
 
 /// The backend's failure hook hears a round's or request's error; the caller chooses the message.
@@ -61,15 +130,75 @@ pub fn dropFailed(h: *LaneHost, job: *Job, err: anyerror) bool {
     return h.drop(job, h.words(err));
 }
 
+/// Hands a stream the tokens its rounds committed since the last delivery (their logprob rows first).
+pub fn send(h: *LaneHost, job: *Job) void {
+    var total: usize = 0;
+    var firsts: usize = 0;
+    sendAccum(h, job, &total, &firsts);
+    status.noteDecodedBatch(h, total, firsts);
+}
+
+/// Emits pending tokens without publishing status; caller batches `status.noteDecodedBatch`.
+fn sendAccum(h: *LaneHost, job: *Job, total: *usize, firsts: *usize) void {
+    const emitted = job.stream.emitted();
+    if (emitted.len > job.delivered) {
+        if (job.stream.logprobs != null) LaneHost.emit(job, .{ .logprobs = job.stream.rows.items[job.delivered..emitted.len] });
+        LaneHost.emit(job, .{ .tokens = emitted[job.delivered..] });
+        status.traceDecoded(h, job, emitted.len);
+        total.* += emitted.len - job.delivered;
+        if (job.delivered == 0) firsts.* += 1;
+        job.delivered = emitted.len;
+    }
+}
+
+/// Sends a stream's new tokens; true once it has finished and left the lists a status read walks.
+pub fn deliver(h: *LaneHost, job: *Job) bool {
+    var total: usize = 0;
+    var firsts: usize = 0;
+    sendAccum(h, job, &total, &firsts);
+    if (!job.stream.finished) {
+        status.noteDecodedBatch(h, total, firsts);
+        return false;
+    }
+    return finishDone(h, job, &total, &firsts);
+}
+
+/// Batched deliver for a round: accumulates decoded counts for one status publish per round.
+fn deliverBatched(h: *LaneHost, job: *Job, total: *usize, firsts: *usize) bool {
+    sendAccum(h, job, total, firsts);
+    if (!job.stream.finished) return false;
+    return finishDone(h, job, total, firsts);
+}
+
+/// Removes a finished job, publishes its exit with any pending decoded counts, then emits `.finished`.
+fn finishDone(h: *LaneHost, job: *Job, total: *usize, firsts: *usize) bool {
+    h.remove(job);
+    if (total.* > 0) {
+        status.noteDecodedBatch(h, total.*, firsts.*);
+        total.* = 0;
+        firsts.* = 0;
+    } else status.publish(h); // the job left the list before the event
+    h.finish(job, switch (job.stream.reason) {
+        .length => .length,
+        .cancelled => .cancelled,
+        .@"error" => .failed,
+        else => .stop,
+    }, job.stream.problem);
+    return true;
+}
+
 /// Sends replies and finishes jobs only after the core has reaped terminal streams.
 pub fn deliverPending(h: *LaneHost) void {
+    var total: usize = 0;
+    var firsts: usize = 0;
     var i: usize = 0;
     while (i < h.admitted.items.len) {
         const job = h.admitted.items[i];
         if (h.srpt.on and job.stream.finished) h.srpt.seen(&job.stream);
-        if (h.deliver(job)) continue;
+        if (deliverBatched(h, job, &total, &firsts)) continue;
         i += 1;
     }
+    status.noteDecodedBatch(h, total, firsts);
 }
 
 /// A failed round takes the live streams (paused among them) and its unrun finals' prompts; the rest keep their places.
@@ -149,7 +278,7 @@ pub fn closeAll(h: *LaneHost) void {
     h.admitted = .empty;
     h.filling.clearRetainingCapacity();
     h.unlock();
-    @import("lane_host_status.zig").noteLive(h); // empty before any terminal job or stream is deinitialized
+    status.noteLive(h); // empty before any terminal job or stream is deinitialized
     defer queued.deinit(h.gpa);
     defer admitted.deinit(h.gpa);
     for (admitted.items) |job| {
@@ -201,7 +330,7 @@ fn again(h: *LaneHost, job: *Job, always: bool) bool {
         return true;
     }
     job.fill_on.store(false, .release); // off the lists before the teardown a status reader could have walked into
-    @import("lane_host_status.zig").publish(h); // the fill ends here
+    status.publish(h); // the fill ends here
     job.reported();
     if (job.stream.grammar) |g| g.deinit(h.gpa); // the next admission compiles its own
     job.stream.deinit(h.gpa);
@@ -210,6 +339,7 @@ fn again(h: *LaneHost, job: *Job, always: bool) bool {
     job.started = false;
     job.fill_began = false;
     job.reached = 0;
+    job.fork_mark = false;
     job.cache_promise = .{};
     job.entry = null; // looked up again at its next admission
     job.lent = null;

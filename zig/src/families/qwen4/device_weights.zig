@@ -42,6 +42,7 @@ pub fn shardRow(first: st.Tensor, part: st.Tensor, id: usize, len: usize) ![]con
 pub fn Placed(comptime B: type) type {
     return struct {
         const Self = @This();
+        const FitqName = if (@hasDecl(B, "supports_fitq") and B.supports_fitq) ?[]const u8 else void;
         pub const Matrix = struct {
             weight: B.Buffer,
             scales: B.Buffer,
@@ -49,6 +50,10 @@ pub fn Placed(comptime B: type) type {
             params: wo.Params,
             exl3_halves: u16 = 0,
             exl3_codebook: exl3.Codebook = .mul1,
+            fitq_name: FitqName = if (FitqName == void) {} else null,
+            pub fn isFitq(w: @This()) bool {
+                return if (FitqName == void) false else w.fitq_name != null;
+            }
         };
         a: std.mem.Allocator,
         storage: std.heap.ArenaAllocator,
@@ -63,15 +68,17 @@ pub fn Placed(comptime B: type) type {
         dummy: B.Buffer = undefined,
         bytes: u64 = 0,
         dry: bool = true,
+        mtp_fp8: bool = false,
         input: embed.Held(B) = .{},
         embedding_bytes: embed.Bytes = .{},
         /// The text model, or the MTP draft head (whose tensors plain decoding never places).
-        pub const Part = enum { model, mtp };
+        pub const Part = enum { model, mtp, mtp_fp8 };
         fn walk(self: *Self, part: Part, problem: *cfg.Problem) !void {
             const r = self.reader;
             return switch (part) {
-                .model => schema.walkLayout(self.c, r.namespace, r.stats.packed_ple, r.stats.shared_expert, self, problem),
-                .mtp => schema.walkMtp(self.c, self, problem),
+                .model => schema.walkLayoutK(self.c, r.namespace, r.stats.packed_ple, r.stats.shared_expert, self, problem, r.ngram_k),
+                .mtp => schema.walkMtpLayout(self.c, schema.mtpSplit(self.c, r.header), self, problem),
+                .mtp_fp8 => schema.walkMtpFp8(self.c, self, problem),
             };
         }
         pub fn measure(a: std.mem.Allocator, reader: *Reader, c: *const cfg.Config, problem: *cfg.Problem) !u64 {
@@ -100,8 +107,10 @@ pub fn Placed(comptime B: type) type {
             return openPartFor(a, backend, reader, c, part, budget, .auto, problem);
         }
         fn openPartFor(a: std.mem.Allocator, backend: *B, reader: *Reader, c: *const cfg.Config, part: Part, budget: u64, mode: embed.Residency, problem: *cfg.Problem) !Self {
+            if (part == .mtp and reader.checkpoint.fitq != null) return problem.reject("FITQ MTP weights");
             var out: Self = .{ .a = a, .storage = .init(a), .backend = backend, .reader = reader, .c = c };
             errdefer out.drop();
+            out.mtp_fp8 = part == .mtp_fp8;
             if (part == .model) {
                 out.embedding_bytes = try embed.measure(B, reader, c, mode, problem);
                 if (comptime !@hasDecl(B, "Mapped")) if (mode == .host) return problem.reject("--embedding-residency host: backend has no mapped-host storage");
@@ -223,6 +232,18 @@ pub fn Placed(comptime B: type) type {
             const recipe = want.recipe;
             const n = want.shape.dims[0];
             const k = want.shape.dims[1];
+            if (self.reader.checkpoint.fitq) |index| {
+                var key: [320]u8 = undefined;
+                const full = try std.fmt.bufPrint(&key, "{s}.weight", .{name});
+                const r = (try index.lookup(full, null)) orelse return error.MissingTensor;
+                if (@import("cuda_fitq_contract.zig").coded(r)) {
+                    if (self.dry) return;
+                    if (comptime FitqName == void) return error.UnsupportedFitqBackend;
+                    const p: wo.Params = .{ .rows = 1, .n = @intCast(n), .k = @intCast(k), .format = .bf16, .group = 64, .scale_kind = .bf16 };
+                    try self.matrices.put(mem, try mem.dupe(u8, name), .{ .weight = self.dummy, .scales = self.dummy, .biases = self.dummy, .params = p, .fitq_name = r.name });
+                    return;
+                }
+            }
             if (want.exl3_checkpoint and exl3.hasMatrix(self.reader.header, name)) {
                 const trellis = try self.raw(name, "trellis");
                 const suh = try self.raw(name, "suh");
@@ -305,11 +326,12 @@ pub fn Placed(comptime B: type) type {
                 const size: usize = @intCast(std.mem.readInt(i64, sizes.bytes[i * 8 ..][0..8], .little));
                 if (id >= offset and id - offset < size) break i;
             } else return p.reject(name);
-            const stride = exl3.row_dim + 2;
+            const ngram_k = self.reader.ngram_k;
+            const stride = 2 + @as(usize, exl3.row_dim) * @as(usize, ngram_k) / 8;
             const row = shard.bytes[(id % shard_rows) * stride ..][0..stride];
             const bias = biases.bytes[head * exl3.row_dim * 2 ..][0 .. exl3.row_dim * 2];
             var decoded: [exl3.row_dim]f16 = undefined;
-            try @import("core").exl3_ngram.decode8(row, bias, &decoded);
+            try @import("core").exl3_ngram.decodeK(row, bias, &decoded, ngram_k);
             for (out, decoded) |*v, h| v.* = quant.convert.bf16(@floatCast(h));
         }
         /// The stored bytes `lookup` reads for row `id` where they are one range (packed shards, BF16, FP8); else null.
@@ -331,6 +353,12 @@ pub fn Placed(comptime B: type) type {
             const start = try std.math.mul(usize, id, width);
             if (start > w.bytes.len or width > w.bytes.len - start) return null;
             return w.bytes[start..][0..width];
+        }
+        /// The mapped tensor holding the range `rowBytes` gives for row `id`: where a release of its pages stays.
+        pub fn rowRegion(self: *Self, name: []const u8, id: usize, len: usize, problem: *cfg.Problem) !?[]const u8 {
+            if ((try self.rowBytes(name, id, len, problem)) == null) return null;
+            if (self.packedTable(name)) return (try self.packedRow(name, id, len, &.{})).part.bytes;
+            return (try self.tensor(name, "weight")).bytes;
         }
         /// Batched parallel PLE table lookup for prefill (8 threads when rows >= 256, single CachedPle fetch).
         pub fn lookupPleBatch(self: *Self, name: []const u8, ids_all: []const usize, rows: usize, heads: usize, width: usize, out: []u16, problem: *cfg.Problem) !void {

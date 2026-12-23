@@ -36,6 +36,7 @@ pub const aligned = scratch_memory.aligned; // device allocations are 256-byte a
 /// qwen35.cuh's Geo.
 pub const Geo = extern struct { hid: c_int, nk: c_int, nv: c_int, qh: c_int, kvh: c_int, nl: c_int };
 const layers = @import("cuda_layers.zig");
+const looped = @import("cuda_looped.zig");
 pub const Proj = layers.Proj;
 pub const Delta = layers.Delta;
 pub const Attention = layers.Attention;
@@ -102,6 +103,8 @@ pub const Engine = struct {
     arena: DeviceBuffer, // persistent model weights; forward scratch is separate
     arena_at: usize = 0,
     scratch_buf: ?DeviceBuffer = null, // separate forward scratch allocation
+    inline_anchor: bool = false,
+    checkpoint: ?*@import("cuda_inline_anchor.zig").Capture = null,
     scratch_capacity: usize = 0,
     scratch_rows: usize = grid_rows, // prompt forward ceiling
     verify_rows: usize, // verify forward ceiling
@@ -117,9 +120,11 @@ pub const Engine = struct {
     exlr8: ?*@import("cuda_exlr8.zig").Kit = null,
     tfq3: ?*tfq3w.Kit = null, // TFQ3 checkpoint kernels and shards (g.tfq3)
     tfq5: ?*tfq5w.Kit = null, // TFQ5 checkpoint kernels and shards (g.tfq5)
+    fitq: ?*@import("cuda_fitq_weights.zig").Kit = null, // FITQ model kernels and repacked matrices (g.fitq)
     head: Proj,
     final_norm: u64,
     mhc: @import("cuda_mhc.zig").Runtime,
+    lp: ?@import("cuda_looped.zig").State,
     layers: []Layer,
     steps: []@import("loop_schedule.zig").Step,
     // scratch, scratch_capacity rows each
@@ -164,13 +169,16 @@ pub const Engine = struct {
     lever7: @import("cuda_lever7.zig").Options = .{},
     active_staged: ?cuda.copy_source.Buffer = null,
     land_graphs: @import("cuda_land.zig").Graphs = .empty,
-    taps: [8]u32 = undefined, // drafter's tapped layers (setTaps)
+    taps: [geometry.max_layers]u32 = undefined, // drafter and recorder tapped layers (setTaps)
     n_taps: usize = 0,
     mtp_prompt: MtpPromptModule.State = .{},
     features: u64 = 0, // image prompt feature rows (0: none)
     hop: ?stage_fwd.Hop = null, // pipeline stage ring and host boundary
     boundary: ?cuda.HostBuffer = null,
     held: ?*stage_fwd.Held = null, // rank 0 with rounds in flight: head reads later
+    stage_keep: ?Keep = null, // a served ring's rank 0: what its lanes keep of the round (cuda_ring.zig)
+    prompt_states: []const u64 = &.{}, // a prompt chunk's stream state table on the host (cuda_prompt.zig's delta)
+    forward_from: [Round.max_segs]?[3]u64 = @splat(null), // state addresses each segment's table holds (null: none yet)
     pub const ids_at = Round.ids_at;
     pub const segs_at = Round.segs_at;
     pub const rowseg_at = Round.rowseg_at;
@@ -187,21 +195,22 @@ pub const Engine = struct {
         return initStageBound(gpa, io, ctx, dir, kv8, fit, prompt_rows_limit, null, loops, null);
     }
     /// `init` with --variant: the manifest an EXLR8 folder serves (null: the release default).
-    pub fn initVariant(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kv8: bool, fit: ?hosted.Fit, prompt_rows_limit: usize, loops: ?u32, variant: ?[]const u8) !*Engine {
-        return initFull(gpa, io, ctx, dir, kv8, fit, prompt_rows_limit, null, loops, variant, null);
+    pub fn initVariant(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kv8: bool, fit: ?hosted.Fit, prompt_rows_limit: usize, loops: ?u32, variant: ?[]const u8, adapter: ?[]const u8) !*Engine {
+        return initFull(gpa, io, ctx, dir, kv8, fit, prompt_rows_limit, null, loops, variant, null, adapter);
     }
     /// One engine, or with `span` a pipeline stage holding only its layers' weights and state (RFC #2005).
     pub fn initStage(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kv8: bool, fit: ?hosted.Fit, prompt_rows_limit: usize, span: ?stage_fwd.Span, loops: ?u32) !*Engine {
-        return initFull(gpa, io, ctx, dir, kv8, fit, prompt_rows_limit, span, loops, null, null);
+        return initFull(gpa, io, ctx, dir, kv8, fit, prompt_rows_limit, span, loops, null, null, null);
     }
     pub fn initStageBound(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kv8: bool, fit: ?hosted.Fit, prompt_rows_limit: usize, span: ?stage_fwd.Span, loops: ?u32, bound: ?*const core.checkpoint_identity.Bound) !*Engine {
-        return initFull(gpa, io, ctx, dir, kv8, fit, prompt_rows_limit, span, loops, null, bound);
+        return initFull(gpa, io, ctx, dir, kv8, fit, prompt_rows_limit, span, loops, null, bound, null);
     }
-    pub fn initFull(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kv8: bool, fit: ?hosted.Fit, prompt_rows_limit: usize, span: ?stage_fwd.Span, loops: ?u32, variant: ?[]const u8, bound: ?*const core.checkpoint_identity.Bound) !*Engine {
+    pub fn initFull(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kv8: bool, fit: ?hosted.Fit, prompt_rows_limit: usize, span: ?stage_fwd.Span, loops: ?u32, variant: ?[]const u8, bound: ?*const core.checkpoint_identity.Bound, adapter: ?[]const u8) !*Engine {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
         const started = profile.now(io);
         var g = try stage_fwd.geometry(try @import("cuda_engine_tail.zig").readGeometry(gpa, io, dir, bound), span);
-        if (loops) |n| g = try g.withLoops(n);
+        var looped_state = try looped.prepare(gpa, io, dir, &g, loops, adapter);
+        errdefer if (looped_state) |s| gpa.free(s.steps);
         var ex_why: @import("qwen_exlr8").plan.Problem = .{};
         const ex = @import("cuda_exlr8.zig").Reader.open(gpa, io, dir, variant, &ex_why) catch |err| {
             std.log.err("{s}", .{ex_why.text()});
@@ -241,9 +250,13 @@ pub const Engine = struct {
         errdefer if (e.exlr8) |k| k.deinit(gpa);
         e.tfq3 = null;
         e.tfq5 = null;
+        e.fitq = null;
         e.d = d;
         e.g = g;
         e.mhc = .{};
+        e.lp = looped_state;
+        looped_state = null; // the engine owns the steps from here
+        errdefer looped.close(e);
         e.geo = .{ .hid = @intCast(g.hidden), .nk = @intCast(g.k_heads), .nv = @intCast(g.v_heads), .qh = @intCast(g.q_heads), .kvh = @intCast(g.kv_heads), .nl = @intCast(g.deltas()) };
         e.verify_rows = most_verify;
         e.kv8 = kv8;
@@ -254,6 +267,8 @@ pub const Engine = struct {
         e.window_rows = most_window;
         e.arena_at = 0;
         e.scratch_buf = null;
+        e.inline_anchor = @import("cuda_inline_anchor.zig").enabled();
+        e.checkpoint = null;
         e.scratch_capacity = 0;
         // Reserve the configured ceiling before running the 32-row warm-up forwards.
         e.scratch_rows = S.scratchRows(try S.rows(span != null), prompt_rows_limit); // refused before device memory
@@ -272,11 +287,14 @@ pub const Engine = struct {
         e.hop = null;
         e.boundary = null;
         e.held = null;
+        e.stage_keep = null;
+        e.prompt_states = &.{};
+        e.forward_from = @splat(null);
         e.stream = try cuda.Stream.init(d, true);
         errdefer e.stream.deinit();
         if (span != null) e.boundary = try cuda.HostBuffer.alloc(d, stage_fwd.bytes(g.hidden, grid_rows));
         errdefer if (e.boundary) |*b| b.free();
-        var ck = if (ex != null) core.Checkpoint{ .gpa = gpa, .io = io } else try core.Checkpoint.openModelMaybeBound(gpa, io, dir, bound);
+        var ck = if (ex != null) core.Checkpoint{ .gpa = gpa, .io = io } else if (g.fitq) try core.checkpoint.fitq_model.open(gpa, io, dir) else try core.Checkpoint.openModelMaybeBound(gpa, io, dir, bound);
         defer core.checkpoint.cache.close(&ck);
         e.arena = if (ex) |r| blk: {
             e.host_embed = null;
@@ -303,6 +321,7 @@ pub const Engine = struct {
             e.mhc = try @import("cuda_mhc.zig").Runtime.load(d, m);
         };
         errdefer e.mhc.deinit();
+        if (e.lp != null) try looped.open(e);
         try @import("cuda_pdl.zig").bind(ctx);
         e.mo = if (g.kinds.modelopt) try modelopt.Kernels.load(d, @intCast(10 * major + minor), sms, g.moe()) else null;
         errdefer if (e.mo) |*m| m.unload();
@@ -316,6 +335,8 @@ pub const Engine = struct {
             ex_owned = true;
             try @import("cuda_exlr8_weights.zig").load(e, r);
         } else try @import("cuda_engine_tail.zig").loadWeights(e, io, dir, &ck, @intCast(10 * major + minor));
+        errdefer @import("cuda_engine_tail.zig").releaseFitq(e); // a looped adapter load or late startup failure
+        if (e.lp != null) try looped.load(e, io, adapter.?);
         if (e.mo) |*m| try m.reserveParts(e);
         try @import("cuda_engine_tail.zig").finishBound(e, io, started, bound);
         return e;
@@ -352,6 +373,7 @@ pub const Engine = struct {
         if (e.kit) |k| k.deinit(e.gpa);
         if (e.g.tfq3) if (e.tfq3) |t| t.deinit(e.gpa);
         if (e.g.tfq5) if (e.tfq5) |t| t.deinit(e.gpa);
+        if (e.g.fitq) if (e.fitq) |t| t.deinit(e.gpa);
         e.pockets.deinit();
         var it = e.graphs.valueIterator();
         while (it.next()) |x| x.deinit();
@@ -369,6 +391,7 @@ pub const Engine = struct {
         if (e.boundary) |*b| b.free();
         e.gpa.free(e.layers);
         e.gpa.free(e.steps);
+        looped.close(e);
         e.gpa.free(e.dir);
         e.affine.deinit();
         if (!e.volta) e.wide.deinit();
@@ -380,13 +403,13 @@ pub const Engine = struct {
         e.stream.deinit();
         e.gpa.destroy(e);
     }
-    /// A stream's device bytes at a `cap`-token window: recurrences, convolution tails, keys and values, taps, log.
+    /// A stream's device bytes at a `cap`-token window: state, keys and values, taps, log and its state table.
     pub fn streamBytes(e: *const Engine, cap: usize) usize {
         return e.streamBytesWithTaps(cap, e.n_taps);
     }
     /// The same allocation plan for a tap count known before `setTaps` mutates the engine.
     pub fn streamBytesWithTaps(e: *const Engine, cap: usize, taps: usize) usize {
-        return e.g.stateBytes() + caches.scratchBytes(e) + e.g.kvBytes(cap, e.kv8) + e.tapRows() * taps * e.g.hidden * 2 + caches.pendBytes(e.g);
+        return e.g.stateBytes() + caches.scratchBytes(e) + e.g.kvBytes(cap, e.kv8) + e.tapRows() * taps * e.g.hidden * 2 + caches.pendBytes(e.g) + @import("cuda_cache.zig").States.bytes(e.g);
     }
     /// A stream's tap ring: tapRows() rows of the tapped layers' residuals.
     pub fn tapBytes(e: *const Engine) usize {
@@ -397,8 +420,9 @@ pub const Engine = struct {
     pub fn setTaps(e: *Engine, taps: []const u32) !void {
         if (e.g.whole != 0 and taps.len > 0) return error.StageTaps; // v1 stages serve no drafter
         if (taps.len > e.taps.len) return error.TooManyTaps;
-        for (taps) |t| {
+        for (taps, 0..) |t, i| {
             if (t >= e.g.layers) return error.BadTap;
+            for (taps[0..i]) |prev| if (prev == t) return error.DuplicateTap;
             if (e.g.loop != null) try @import("loop_schedule.zig").validateTap(e.steps, t);
         }
         @memcpy(e.taps[0..taps.len], taps);
@@ -425,31 +449,10 @@ pub const Engine = struct {
     const argmax = @import("cuda_engine_launch.zig").argmax;
     pub const norm = @import("cuda_engine_launch.zig").norm;
     /// Refuse the whole frame before settling any prior window or launching work.
-    pub fn admit(e: *const Engine, parts: []const Part, ids: []const u32, keep: Keep) !void {
-        const g = e.g;
-        if (!geometry.supported(g, ids.len, !keep.verifies(), most_verify)) return error.UnsupportedQwenGeometry;
-        var total: usize = 0;
-        if (parts.len == 0 or parts.len > max_segs) return error.InvalidQwenSegments;
-        for (parts, 0..) |p, index| {
-            for (parts[0..index]) |prior| if (prior.cache == p.cache) return error.InvalidQwenSegments;
-            if (p.rows == 0 or p.cache.len > p.cache.cap or p.rows > p.cache.cap - p.cache.len) return error.QwenContextFull;
-            if (p.rows > max_rows - total) return error.InvalidQwenSegments;
-            total += p.rows;
-        }
-        if (parts.len == 0 or parts.len > max_segs or total != ids.len or total > max_rows) return error.InvalidQwenSegments;
-        if (e.learning != null and total != 1) return error.BadLearningRows;
-        if (keep == .hidden and e.learning == null) return error.BadLearningRows;
-        const record = keep.verifies();
-        if (record and total > e.verify_rows) return error.InvalidQwenSegments;
-        if (!record and parts.len != 1) return error.InvalidQwenSegments;
-        if (keep == .draws and keep.draws.len != total) return error.InvalidQwenSegments;
-        for (ids) |id| if (id >= g.vocab) return error.InvalidQwenToken;
-        for (parts) |p| if (p.parents != null and !record) return error.InvalidQwenParents;
-        for (parts) |p| if (p.images != null and record) return error.InvalidQwenImages;
-    }
+    pub const admit = Round.admit;
     /// A window's staged segment: one-row windows that skip their rollback copy read no `before`.
-    pub fn stagedSeg(c: *Cache, e: *const Engine, len: usize, row0: usize, rows: usize, undo: bool) Seg {
-        var sg = c.fold(c.seg(e, len, row0, rows));
+    pub fn stagedSeg(c: *Cache, e: *const Engine, t: ?[4]u64, len: usize, row0: usize, rows: usize, undo: bool) !Seg {
+        var sg = c.fold(if (t) |x| c.segIn(e, x, len, row0, rows) else try c.seg(e, len, row0, rows));
         if (rows == 1 and !undo) sg.before = 0;
         return sg;
     }
@@ -476,11 +479,15 @@ pub const Engine = struct {
             if (!(record and keep != .hidden)) try p.cache.flush(e);
             try recurrent.prepare(e, p.cache, p.rows, record, recurrent.effectiveUndo(e, p));
         }
+        const table = Round.onTable(parts); // a pool lane among the parts: every scan reads state tables, else main's
         var row0: usize = 0;
         for (parts, 0..) |p, i| {
-            segs[i] = stagedSeg(p.cache, e, p.cache.len, row0, p.rows, recurrent.effectiveUndo(e, p));
+            segs[i] = try stagedSeg(p.cache, e, if (table) try Round.forwardStates(e, i, p.cache) else null, p.cache.len, row0, p.rows, recurrent.effectiveUndo(e, p));
             row0 += p.rows;
         }
+        // a pool lane's prompt chunk is one stream's: its delta rule takes the recurrences' addresses on the host
+        e.prompt_states = if (!record and table) parts[0].cache.states.?.host else &.{};
+        defer e.prompt_states = &.{};
         if (keep == .draws) {
             const rules = std.mem.bytesAsSlice(cuda.sample.Rule, st[rules_at..][0 .. total * @sizeOf(cuda.sample.Rule)]);
             const meta = std.mem.bytesAsSlice(c_int, st[meta_at..][0 .. total * 4]);
@@ -518,6 +525,7 @@ pub const Engine = struct {
         shape.unread = keep == .none;
         shape.paged = @import("cuda_attention.zig").hasPages(segs);
         shape.join = shape.paged and caches.anyShares(parts);
+        shape.table = table;
         @import("cuda_shapes.zig").useTiles(&shape, e.mt2, e.kv8, !record, total, parts.len, parts[0].cache.len);
         if (e.learning != null or e.pockets.any()) {
             shape.total = @intCast(total);
@@ -562,6 +570,8 @@ pub const Engine = struct {
     pub const Shape = @import("cuda_shapes.zig").Shape;
     /// One shape's launches: uncaptured for a prompt chunk or the exact path, else its captured graph replayed.
     pub const launchShape = @import("cuda_shapes.zig").launch;
+    /// A state table's entries (cuda_cache.zig States): `tables` holds one for each forward segment.
+    pub const stateEntries = Round.stateEntries;
     /// The same scan selected by body, exposed for host launch-contract fixtures.
     pub const deltaScan = @import("cuda_forward.zig").deltaScan;
     /// The launches of a forward of `shape`, from the embedding to the kept rows' logits (captured once a shape).

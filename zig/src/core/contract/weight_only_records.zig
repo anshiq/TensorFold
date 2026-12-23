@@ -1,11 +1,11 @@
-//! Weight-only projections reserve 128 threads on Metal; nvcc 13.0 CUDA resources are measured only on sm_121.
+//! Weight-only projections, scalar and wide, reserve 128 threads on Metal; CUDA nvcc 13.0 is measured only on sm_121.
 const std = @import("std");
 const registry = @import("registry.zig");
 const receipts = @import("measurements/qwen4_130_sm121.zig");
 const limits = @import("limits.zig");
 const suffixes = [_][]const u8{ "", "_bad_nan", "_bad_repeat", "_bad_tail", "_bad_sums" };
 pub const cuda = blk: {
-    var records: [suffixes.len + 5]registry.CudaRecord = undefined;
+    var records: [suffixes.len + 7]registry.CudaRecord = undefined;
     for (suffixes, 0..) |suffix, i| {
         const symbol = "tf_qwen4_projection" ++ suffix;
         records[i] = .{ .launch = .{ .name = "qwen4_projection " ++ symbol, .symbol = symbol, .image = "qwen4_projection", .threads = 128 }, .usage = receipts.usage("qwen4_projection " ++ symbol), .later_pending = true };
@@ -19,11 +19,18 @@ pub const cuda = blk: {
     records[suffixes.len + 3] = .{ .launch = .{ .name = "qwen4_hc " ++ downact, .symbol = downact, .image = "qwen4_hc", .threads = 256 }, .usage = receipts.usage("qwen4_hc " ++ downact), .later_pending = true };
     const downact_bad = "tf_qwen4_hcn_downact_k256_bad_sums";
     records[suffixes.len + 4] = .{ .launch = .{ .name = "qwen4_hc " ++ downact_bad, .symbol = downact_bad, .image = "qwen4_hc", .threads = 256 }, .usage = receipts.usage("qwen4_hc " ++ downact_bad), .later_pending = true };
+    const downinj = "tf_qwen4_hcn_down_inject_k256";
+    records[suffixes.len + 5] = .{ .launch = .{ .name = "qwen4_hc " ++ downinj, .symbol = downinj, .image = "qwen4_hc", .threads = 256 }, .usage = receipts.usage("qwen4_hc " ++ downinj), .later_pending = true };
+    const downinj_bad = "tf_qwen4_hcn_down_inject_k256_bad_sums";
+    records[suffixes.len + 6] = .{ .launch = .{ .name = "qwen4_hc " ++ downinj_bad, .symbol = downinj_bad, .image = "qwen4_hc", .threads = 256 }, .usage = receipts.usage("qwen4_hc " ++ downinj_bad), .later_pending = true };
     break :blk records;
 };
 pub const metal = blk: {
-    var records: [suffixes.len]limits.MetalLaunch = undefined;
-    for (suffixes, 0..) |suffix, i| records[i] = .{ .name = "weight-only tf_weight_only_projection" ++ suffix, .threads = 128, .tg_memory = 0, .reserved = 128 };
+    var records: [2 * suffixes.len]limits.MetalLaunch = undefined;
+    for (suffixes, 0..) |suffix, i| {
+        records[i] = .{ .name = "weight-only tf_weight_only_projection" ++ suffix, .threads = 128, .tg_memory = 0, .reserved = 128 };
+        records[suffixes.len + i] = .{ .name = "weight-only-wide tf_weight_only_wide" ++ suffix, .threads = 128, .tg_memory = 0, .reserved = 128 };
+    }
     break :blk records;
 };
 test "weight-only limits: unmeasured CUDA compiles never count as a pass" {

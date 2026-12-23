@@ -47,6 +47,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             dflash_slot.* = try Lane.init(e.driver, e.chunk);
         }
 
+        pub const AbsorbKey = state_mod.AbsorbKey;
+        pub const AbsorbGraphs = state_mod.AbsorbGraphs;
+
         pub const Drafter = struct {
             gpa: std.mem.Allocator,
             config: cfg.Config,
@@ -54,11 +57,21 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             kernels: ops.Kernels,
             scratch: Scratch,
             verify_ops: verify_mod.Verify,
+            absorb_graphs: AbsorbGraphs = .{},
             chunk_cap: usize = mtp.base_rows,
             // Load-time measured costs for core/lanes depth & shared-round pricing.
             step_ms: f64 = 0,
             window_costs: [max_timed_windows]lanes.config.Cost = undefined,
             timed_windows: usize = 0,
+            warm_state: ?WarmState = null,
+
+            pub const WarmState = struct {
+                engine: *prompt.Engine,
+                stream: cuda.Stream,
+                seq: prompt.Seq,
+                draft: mtp.Draft,
+                lane: Lane,
+            };
 
             pub fn init(gpa: std.mem.Allocator, io: std.Io, driver: *const cuda.Driver, e: *const prompt.Engine, dir: []const u8) !*Drafter {
                 if (wt.dims != cfg.hidden or wt.vocab != cfg.vocab or !e.table.dense or e.head_q.native == null) return error.UnsupportedDFlash2Target;
@@ -89,6 +102,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             }
 
             pub fn deinit(self: *Drafter) void {
+                if (self.warm_state) |w| {
+                    cuda.completion.drain(w.stream.d, w.stream, "DFlash2 warm-up cleanup did not complete");
+                    self.clearWarm();
+                }
+                self.absorb_graphs.clear(self.gpa);
                 self.verify_ops.deinit(self.gpa);
                 self.scratch.deinit();
                 self.kernels.unload();
@@ -109,6 +127,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .fixed_draft_block = true,
                     .draft_prior = &draft_prior,
                     .window_costs = self.window_costs[0..self.timed_windows],
+                    .shared_heads = self.timed_windows > 0, // short contexts skip warm
                     .mtp_step_ms = self.step_ms,
                     .drafts = cfg.draft_rows,
                     .draft_probabilities = false,
@@ -120,25 +139,27 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 };
             }
 
-            fn linear(self: *const Drafter, e: *const prompt.Engine, stream: cuda.Stream, w: cuda.qmmf.Weight, x: u64, out: u64, rows: usize) !void {
+            pub fn linear(self: *const Drafter, e: *const prompt.Engine, stream: cuda.Stream, w: cuda.qmmf.Weight, x: u64, out: u64, rows: usize) !void {
                 const need = e.batch_k.native_lane.partBytes(rows, w);
                 if (need > self.scratch.qmm_part.len) return error.DFlash2Shape;
                 try e.batch_k.nativeMatmul(stream, x, w.k, rows, w, out, self.scratch.qmm_part.ptr, .bf16);
             }
 
-            fn absorbRows(self: *const Drafter, e: *const prompt.Engine, stream: cuda.Stream, lane: *Lane, taps_ptr: u64, start: u64, rows: usize) !void {
-                const s = &self.scratch;
-                try self.linear(e, stream, self.loaded.fc.native.?, taps_ptr, s.fcx.ptr, rows);
-                try ops.norm16(&self.kernels, stream, s.fcx.ptr, self.loaded.hidden_norm, s.hctx.ptr, rows, &self.config);
-                for (self.loaded.layers, 0..) |layer, i| {
-                    try self.linear(e, stream, layer.k_proj.native.?, s.hctx.ptr, s.ck.ptr, rows);
-                    try self.linear(e, stream, layer.v_proj.native.?, s.hctx.ptr, s.cv.ptr, rows);
-                    try ops.ctxKv(&self.kernels, stream, s.ck.ptr, s.cv.ptr, layer.k_norm, lane.k[i].ptr, lane.v[i].ptr, rows, start, &self.config);
-                }
+            fn absorbRows(self: *Drafter, e: *const prompt.Engine, stream: cuda.Stream, lane: *Lane, taps_ptr: u64, start: u64, rows: usize) !void {
+                return state_mod.runAbsorb(self, e, stream, lane, taps_ptr, start, rows, window_graph.enabled());
+            }
+
+            /// CUDA-graphed batched multi-stream absorb over staged rows and ring pointers.
+            pub fn absorbBatch(self: *Drafter, e: *const prompt.Engine, stream: cuda.Stream, rows_meta: []const ops.AbsorbRow, rings_meta: []const ops.AbsorbRings) !void {
+                if (rows_meta.len == 0) return;
+                if (rows_meta.len > absorb_rows or rings_meta.len == 0 or rings_meta.len > ops.max_absorb_lanes) return error.DFlash2Shape;
+                try self.scratch.absorb_rows_dev.uploadAsync(0, std.mem.sliceAsBytes(rows_meta), stream.handle);
+                try self.scratch.absorb_rings_dev.uploadAsync(0, std.mem.sliceAsBytes(rings_meta), stream.handle);
+                return state_mod.runAbsorb(self, e, stream, null, 0, 0, rows_meta.len, window_graph.enabled());
             }
 
             /// Absorb `rows` rows of target taps from `start` (prompts skip before `prompt_len - keep_window`).
-            pub fn absorb(self: *const Drafter, e: *const prompt.Engine, stream: cuda.Stream, lane: *Lane, taps_ptr: u64, start: u64, rows: usize, prompt_len: u64, is_prompt: bool) !void {
+            pub fn absorb(self: *Drafter, e: *const prompt.Engine, stream: cuda.Stream, lane: *Lane, taps_ptr: u64, start: u64, rows: usize, prompt_len: u64, is_prompt: bool) !void {
                 if (rows == 0) return;
                 if (start < lane.end) return error.DraftContextGap;
                 if (start > lane.end) lane.from = start;
@@ -156,7 +177,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             }
 
             /// Prefill one prompt chunk `[at, stop)`: captures & absorbs taps when intersecting the trailing window.
-            pub fn prefillChunk(self: *const Drafter, comptime Tri: type, tri: Tri, e: *prompt.Engine, stream: cuda.Stream, seq: *prompt.Seq, lane: *Lane, ids: []const u32, at: usize, stop: usize, marks: [parts.max_marks]parts.Mark) !void {
+            pub fn prefillChunk(self: *Drafter, comptime Tri: type, tri: Tri, e: *prompt.Engine, stream: cuda.Stream, seq: *prompt.Seq, lane: *Lane, ids: []const u32, at: usize, stop: usize, marks: [parts.max_marks]parts.Mark) !void {
                 if (stop <= at or stop - at > lane.taps_cap) return error.PromptTooLong;
                 const last = stop == ids.len;
                 const keep_from = ids.len -| keep_window;
@@ -177,7 +198,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             }
 
             /// Prefill one chunk for a lane that may or may not have drafting enabled.
-            pub fn prefillLane(self: *const Drafter, comptime Tri: type, tri: Tri, e: *prompt.Engine, stream: cuda.Stream, seq: *prompt.Seq, lane_opt: *?Lane, ids: []const u32, at: usize, stop: usize, marks: [parts.max_marks]parts.Mark, last: bool) !void {
+            pub fn prefillLane(self: *Drafter, comptime Tri: type, tri: Tri, e: *prompt.Engine, stream: cuda.Stream, seq: *prompt.Seq, lane_opt: *?Lane, ids: []const u32, at: usize, stop: usize, marks: [parts.max_marks]parts.Mark, last: bool) !void {
                 if (lane_opt.*) |*dl| return self.prefillChunk(Tri, tri, e, stream, seq, dl, ids, at, stop, marks);
                 return e.forward(Tri, tri, seq, ids[at..stop], .{ .logits = if (last) .last else .none, .prompt = true, .marks = marks });
             }
@@ -192,13 +213,17 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             }
 
             pub fn verifyMany(self: *const Drafter, comptime Tri: type, tri: Tri, e: *prompt.Engine, stream: cuda.Stream, seqs: []const *prompt.Seq, ds: []const *mtp.Draft, lanes_in: []const *Lane, idss: []const []const u32, out: u64) !void {
+                return self.verifyManyBest(Tri, tri, e, stream, seqs, ds, lanes_in, idss, out, null);
+            }
+
+            pub fn verifyManyBest(self: *const Drafter, comptime Tri: type, tri: Tri, e: *prompt.Engine, stream: cuda.Stream, seqs: []const *prompt.Seq, ds: []const *mtp.Draft, lanes_in: []const *Lane, idss: []const []const u32, out: u64, greedy_best: ?@import("cuda_head_screen.zig").NS(S).GreedyBestOut) !void {
                 for (lanes_in, idss) |lane, ids| {
                     if (ids.len > lane.taps_cap or ids.len > e.chunk) return error.WindowTooWide;
                 }
                 const taps_ptrs = try e.gpa.alloc(u64, lanes_in.len);
                 defer e.gpa.free(taps_ptrs);
                 for (lanes_in, taps_ptrs) |lane, *dst| dst.* = lane.taps.ptr;
-                return verify_mod.verifyMany(Tri, tri, e, stream, seqs, ds, taps_ptrs, self.config.tapSpec(0), idss, out);
+                return verify_mod.verifyManyBest(Tri, tri, e, stream, seqs, ds, taps_ptrs, self.config.tapSpec(0), idss, out, greedy_best);
             }
 
             pub fn rollback(e: *prompt.Engine, st: cuda.Stream, seq: *prompt.Seq, d: *mtp.Draft, keep: usize) !void {
@@ -206,7 +231,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             }
 
             /// Idempotently absorb kept taps `[d.fed0, d.fed0 + keep)` into `lane` after verify/rollback.
-            pub fn absorbKept(self: *const Drafter, e: *const prompt.Engine, stream: cuda.Stream, d: *const mtp.Draft, lane: *Lane, keep: usize) !void {
+            pub fn absorbKept(self: *Drafter, e: *const prompt.Engine, stream: cuda.Stream, d: *const mtp.Draft, lane: *Lane, keep: usize) !void {
                 if (keep == 0 or keep > d.rows) return error.CannotRewind;
                 const want_end: u64 = @intCast(d.fed0 + keep);
                 if (lane.end == want_end) return;
@@ -219,7 +244,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             }
 
             /// Rollback target verify state to `keep` rows and absorb kept taps into DFlash2 if present.
-            pub fn keepLane(self: *const Drafter, e: *prompt.Engine, stream: cuda.Stream, seq: *prompt.Seq, d: *mtp.Draft, dl_opt: *?Lane, keep: usize) !void {
+            pub fn keepLane(self: *Drafter, e: *prompt.Engine, stream: cuda.Stream, seq: *prompt.Seq, d: *mtp.Draft, dl_opt: *?Lane, keep: usize) !void {
                 try Drafter.rollback(e, stream, seq, d, keep);
                 if (dl_opt.*) |*dl| try self.absorbKept(e, stream, d, dl, keep);
             }
@@ -230,6 +255,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
             pub fn drawsMany(self: *const Drafter, stream: cuda.Stream, scores: u64, ds: []const *mtp.Draft, sms: []const ?mtp.Sampling, masks: []const []const u32, outs: []const []u32) !void {
                 return self.verify_ops.drawsMany(self.gpa, stream, scores, ds, sms, masks, outs);
+            }
+
+            pub fn drawsManyReady(self: *const Drafter, stream: cuda.Stream, scores: u64, ds: []const *mtp.Draft, sms: []const ?mtp.Sampling, masks: []const []const u32, outs: []const []u32, ready: bool) !void {
+                return self.verify_ops.drawsManyReady(self.gpa, stream, scores, ds, sms, masks, outs, ready);
             }
 
             /// Graph-capturable body of the 5-layer block-8 draft pass, target lm_head, and top-16 selector walk.
@@ -268,11 +297,32 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 try self.linear(e, stream, e.head_q.native.?, x_draft, s.logits.ptr, cfg.draft_rows);
                 try self.linear(e, stream, self.loaded.hidden_proj.native.?, x_draft, s.hid.ptr, cfg.draft_rows);
                 try ops.topk(&self.kernels, stream, s.logits.ptr, s.tval.ptr, s.tid.ptr, cfg.draft_rows);
-                try ops.walk(&self.kernels, stream, s.tval.ptr, s.tid.ptr, s.hid.ptr, self.loaded.pred_cb, self.loaded.succ_cb, s.seq.ptr, &self.config);
+                try ops.walkSampled(&self.kernels, stream, s.tval.ptr, s.tid.ptr, s.hid.ptr, self.loaded.pred_cb, self.loaded.succ_cb, s.sample.ptr, s.seq.ptr, &self.config);
             }
 
-            /// Run the 5-layer block-8 DFlash2 draft pass, target lm_head, and selector walk (graphed per lane).
-            fn encodeBlock(self: *const Drafter, e: *const prompt.Engine, stream: cuda.Stream, lane: *Lane, pending: u32, anchor: u64) !void {
+            /// Drains `stream` before freeing a lane's held block graph; keeps it held if completion fails.
+            pub fn drainClearGraph(stream: cuda.Stream, lane: anytype) !void {
+                if (lane.graph_exec == null) return;
+                const d = cuda.keyed_graph.drain(stream);
+                if (d.drained) lane.clearGraph();
+                if (d.err) |err| return err;
+            }
+
+            /// The lane owns an upload before it starts; zero chunks prevent replay until cleanup succeeds.
+            pub fn uploadGraph(stream: cuda.Stream, lane: *Lane, graph: cuda.graph.Graph, chunks: u32) !void {
+                std.debug.assert(lane.graph_exec == null and chunks != 0);
+                lane.graph_chunks = 0;
+                lane.graph_exec = try graph.instantiate();
+                lane.graph_exec.?.upload(stream) catch |err| {
+                    try drainClearGraph(stream, lane);
+                    return err;
+                };
+                lane.graph_chunks = chunks;
+            }
+
+            /// Run the 5-layer block-8 DFlash2 draft pass, lm_head, and GPU selector walk (graphed per lane).
+            fn encodeBlock(self: *const Drafter, e: *const prompt.Engine, stream: cuda.Stream, lane: *Lane, pending: u32, anchor: u64, sampling: ?lanes.sampling.Sampling) !void {
+                if (lane.graph_exec != null and lane.graph_chunks == 0) try drainClearGraph(stream, lane);
                 if (anchor > std.math.maxInt(u32) - cfg.block_size or lane.from > anchor) return error.DraftContextGap;
                 const s = &self.scratch;
                 var ids: [cfg.block_size]u32 = @splat(self.config.mask);
@@ -288,12 +338,14 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .retained = retained,
                     .keys = keys,
                 };
+                const sp = ops.sampleParam(sampling, anchor + 1);
                 try s.ids.uploadAsync(0, std.mem.sliceAsBytes(&ids), stream.handle);
                 try s.seq.uploadAsync(0, std.mem.asBytes(&pending), stream.handle);
                 try s.meta.uploadAsync(0, std.mem.asBytes(&meta), stream.handle);
+                try s.sample.uploadAsync(0, std.mem.asBytes(&sp), stream.handle);
                 if (!window_graph.enabled()) return self.encodeBlockBody(e, stream, lane, chunk_count);
                 if (lane.graph_exec == null or lane.graph_chunks != chunk_count) {
-                    lane.clearGraph();
+                    try drainClearGraph(stream, lane);
                     try cuda.graph.beginCapture(stream, .thread_local);
                     self.encodeBlockBody(e, stream, lane, chunk_count) catch |err| {
                         if (cuda.graph.endCapture(stream)) |g| {
@@ -304,36 +356,87 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     };
                     var graph = try cuda.graph.endCapture(stream);
                     defer graph.deinit();
-                    lane.graph_exec = try graph.instantiate();
-                    errdefer lane.clearGraph();
-                    try lane.graph_exec.?.upload(stream);
-                    lane.graph_chunks = chunk_count;
+                    try uploadGraph(stream, lane, graph, chunk_count);
                 }
                 try lane.graph_exec.?.launchOn(stream);
             }
 
+            /// Drains `stream` (or its context) before clearing warm-up graphs and freeing temporary buffers.
+            pub fn drainWarmCleanup(stream: cuda.Stream, absorb_graphs: anytype, graphs: anytype, round_graph: anytype, graph_gpa: std.mem.Allocator, seq_gpa: std.mem.Allocator, lane: anytype, draft_buf: anytype, seq: anytype) cuda.keyed_graph.Drain {
+                const drained = cuda.keyed_graph.drain(stream);
+                if (drained.drained) {
+                    absorb_graphs.clear(seq_gpa);
+                    graphs.clear(graph_gpa);
+                    round_graph.clear();
+                    lane.deinit();
+                    draft_buf.deinit();
+                    seq.deinit(seq_gpa);
+                }
+                return drained;
+            }
+
+            fn clearWarm(self: *Drafter) void {
+                const w = &self.warm_state.?;
+                self.absorb_graphs.clear(self.gpa);
+                w.engine.graphs.clear(w.engine.gpa);
+                w.engine.round_graph.clear();
+                w.lane.deinit();
+                w.draft.deinit();
+                w.seq.deinit(self.gpa);
+                self.warm_state = null;
+            }
+
+            /// Failed completion keeps every temporary resource on the drafter for retry or terminal teardown.
+            pub fn drainWarm(self: *Drafter) cuda.keyed_graph.Drain {
+                const w = &self.warm_state.?;
+                const drained = cuda.keyed_graph.drain(w.stream);
+                if (drained.drained) self.clearWarm();
+                return drained;
+            }
+
+            /// Loader unwind requires completion; an unverified owner survives until process exit.
+            pub fn finishWarm(self: *Drafter, result: anyerror!void) !void {
+                const drained = self.drainWarm();
+                if (!drained.drained) {
+                    std.debug.print("DFlash2 warm-up cleanup failed ({s}); loader unwind requires completion\n", .{@errorName(drained.err.?)});
+                    const w = &self.warm_state.?;
+                    cuda.completion.drain(w.stream.d, w.stream, "DFlash2 warm-up did not drain before loader unwind");
+                    self.clearWarm();
+                }
+                if (drained.err) |err| return err;
+                try result;
+            }
+
             /// Load-time warmup and timing of block-8 draft + absorb + verify widths for core/lanes depth pricing.
             pub fn warm(self: *Drafter, comptime Tri: type, tri: Tri, e: *prompt.Engine, stream: cuda.Stream) !void {
-                const prompt_len: usize = 96;
-                const timed = @min(@min(mtp.window(), max_timed_windows), e.chunk);
+                if (self.warm_state != null) return error.DFlash2WarmPending;
                 const cap: usize = 256;
                 var seq = try e.newSeq(cap);
-                defer seq.deinit(self.gpa);
-                var d = try mtp.Draft.initVerifyOnly(self.gpa, e.driver, stream, cap, e.heads);
-                defer d.deinit();
-                var lane = try Lane.init(e.driver, e.chunk);
-                defer lane.deinit();
-                defer {
-                    stream.synchronize() catch {};
-                    e.graphs.clear(e.gpa);
-                    e.round_graph.clear();
-                }
+                var d = mtp.Draft.initVerifyOnly(self.gpa, e.driver, stream, cap, e.heads) catch |err| {
+                    seq.deinit(self.gpa);
+                    return err;
+                };
+                const lane = Lane.init(e.driver, e.chunk) catch |err| {
+                    d.deinit();
+                    seq.deinit(self.gpa);
+                    return err;
+                };
+                self.warm_state = .{ .engine = e, .stream = stream, .seq = seq, .draft = d, .lane = lane };
+                return self.finishWarm(self.measureWarm(Tri, tri, e, stream));
+            }
+
+            fn measureWarm(self: *Drafter, comptime Tri: type, tri: Tri, e: *prompt.Engine, stream: cuda.Stream) !void {
+                const prompt_len: usize = 96;
+                const timed = @min(@min(mtp.window(), max_timed_windows), e.chunk);
+                const seq = &self.warm_state.?.seq;
+                const d = &self.warm_state.?.draft;
+                const lane = &self.warm_state.?.lane;
                 var prompt_ids: [prompt_len]u32 = undefined;
                 for (&prompt_ids, 0..) |*t, i| t.* = @intCast(1000 + (i * 7919) % 200_000);
                 var at: usize = 0;
                 while (at < prompt_len) {
                     const stop = @min(prompt_len, at + e.chunk);
-                    try self.prefillChunk(Tri, tri, e, stream, &seq, &lane, &prompt_ids, at, stop, .{ .{}, .{} });
+                    try self.prefillChunk(Tri, tri, e, stream, seq, lane, &prompt_ids, at, stop, .{ .{}, .{} });
                     at = stop;
                 }
                 try stream.synchronize();
@@ -342,14 +445,14 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 var block_ms: f64 = std.math.inf(f64);
                 for (0..4) |run| {
                     const t0 = nowMs(e.io);
-                    try self.draft(e, stream, &lane, 1000, prompt_len + 1, cfg.draft_rows, &chain);
+                    try self.draft(e, stream, lane, 1000, prompt_len + 1, cfg.draft_rows, null, &chain);
                     const dt = nowMs(e.io) - t0;
                     if (run > 0) block_ms = @min(block_ms, dt);
                 }
                 var absorb_ms: f64 = std.math.inf(f64);
                 for (0..4) |run| {
                     const t0 = nowMs(e.io);
-                    try self.absorbRows(e, stream, &lane, lane.taps.ptr, prompt_len, 4);
+                    try self.absorbRows(e, stream, lane, lane.taps.ptr, prompt_len, 4);
                     try stream.synchronize();
                     const dt = nowMs(e.io) - t0;
                     if (run > 0) absorb_ms = @min(absorb_ms, dt);
@@ -364,10 +467,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     var best_ms: f64 = std.math.inf(f64);
                     for (0..4) |run| {
                         const t0 = nowMs(e.io);
-                        try self.verify(Tri, tri, e, stream, &seq, &d, &lane, probe_ids[0..w]);
-                        try self.draws(stream, &d, null, &.{}, sampled[0..w]);
+                        try self.verify(Tri, tri, e, stream, seq, d, lane, probe_ids[0..w]);
+                        try self.draws(stream, d, null, &.{}, sampled[0..w]);
                         const dt = nowMs(e.io) - t0;
-                        try Drafter.rollback(e, stream, &seq, &d, 1);
+                        try Drafter.rollback(e, stream, seq, d, 1);
                         if (run > 0) best_ms = @min(best_ms, dt);
                     }
                     self.window_costs[wi] = .{ .width = @intCast(w), .ms = best_ms };
@@ -382,14 +485,14 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             }
 
             /// Draft up to `count` tokens (at most 7) into `out` at `position` with anchor `pending`.
-            pub fn draft(self: *const Drafter, e: *const prompt.Engine, stream: cuda.Stream, lane: *Lane, pending: u32, position: u64, count: usize, out: *mtp.Chain) !void {
+            pub fn draft(self: *const Drafter, e: *const prompt.Engine, stream: cuda.Stream, lane: *Lane, pending: u32, position: u64, count: usize, sampling: ?lanes.sampling.Sampling, out: *mtp.Chain) !void {
                 out.n = 0;
                 const depth = @min(count, cfg.draft_rows);
                 if (depth == 0 or position == 0) return;
                 const anchor = position - 1;
                 if (lane.end != anchor) return error.DraftContextGap;
                 if (pending >= cfg.vocab) return error.DraftToken;
-                try self.encodeBlock(e, stream, lane, pending, anchor);
+                try self.encodeBlock(e, stream, lane, pending, anchor, sampling);
                 try stream.synchronize();
                 var seq: [cfg.block_size]u32 = undefined;
                 try self.scratch.seq.download(0, std.mem.sliceAsBytes(&seq));
@@ -402,8 +505,66 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 }
             }
 
-            /// Service a batch of lane draft requests: rollback kept prefix, absorb kept taps, and run block-8 draft.
-            pub fn draftRequests(self: *const Drafter, owner: anytype, requests: []const lanes.backend.DraftRequest) !void {
+            fn draftOne(self: *const Drafter, owner: anytype, l: anytype, dl: *Lane, pending: u32, r: lanes.backend.DraftRequest) !void {
+                if (r.position != l.seq.fed + 1) return error.PositionMismatch;
+                const count = @min(@min(r.depth, cfg.draft_rows), @import("cuda_lanes_draft.zig").NS(S).roomAfter(l.seq.cap, l.seq.fed));
+                try self.draft(owner.engine, owner.stream, dl, pending, r.position, count, r.stream.sampling, &l.chain);
+            }
+
+            /// Rows to absorb when `r.rows` is null and `d.open` is false (matches the single-lane guard).
+            pub fn closedKeepRows(rows: usize, fed0: u64, dl_end: u64, seq_fed: u64) usize {
+                return if (rows > 0 and dl_end < fed0 + rows and seq_fed == fed0 + rows) rows else 0;
+            }
+
+            /// Service draft requests: rollback kept prefixes, batch-absorb kept taps, and run block-8 drafts.
+            pub fn draftRequests(self: *Drafter, owner: anytype, requests: []const lanes.backend.DraftRequest) !void {
+                if (requests.len >= 2 and requests.len <= ops.max_absorb_lanes) {
+                    var pendings: [ops.max_absorb_lanes]u32 = undefined;
+                    var keep_ns: [ops.max_absorb_lanes]usize = @splat(0);
+                    var plan: state_mod.AbsorbBatch = .{};
+                    for (requests, 0..) |r, idx| {
+                        if (r.lanes != null) return error.TreesNotBuilt;
+                        const l = try owner.lane(r.stream);
+                        const d = if (l.draft) |*x| x else return error.NoDraftHead;
+                        const dl = if (l.dflash) |*x| x else return error.NoDraftHead;
+                        var keep_n: usize = 0;
+                        pendings[idx] = if (r.rows) |path| blk: {
+                            for (path, 0..) |row, i| if (row != i) return error.TreesNotBuilt;
+                            if (r.follow.len < path.len) return error.PositionMismatch;
+                            try Drafter.rollback(owner.engine, owner.stream, &l.seq, d, path.len);
+                            keep_n = path.len;
+                            break :blk r.follow[path.len - 1];
+                        } else blk: {
+                            if (d.open) {
+                                try Drafter.rollback(owner.engine, owner.stream, &l.seq, d, d.rows);
+                                keep_n = d.rows;
+                            } else {
+                                keep_n = Drafter.closedKeepRows(d.rows, d.fed0, dl.end, l.seq.fed);
+                            }
+                            break :blk owner.value(r.first orelse return error.NoFirstToken);
+                        };
+                        keep_ns[idx] = keep_n;
+                        if (keep_n > 0) try plan.add(dl, d.fed0, keep_n);
+                    }
+                    if (plan.ok and plan.n_rows > 0) {
+                        try self.absorbBatch(owner.engine, owner.stream, plan.arows[0..plan.n_rows], plan.arings[0..plan.n_lanes]);
+                        plan.commit();
+                    } else if (!plan.ok) {
+                        for (requests, 0..) |r, idx| {
+                            const keep_n = keep_ns[idx];
+                            if (keep_n == 0) continue;
+                            const l = try owner.lane(r.stream);
+                            const d = &l.draft.?;
+                            const dl = &l.dflash.?;
+                            if (dl.end < d.fed0 + keep_n) try self.absorbKept(owner.engine, owner.stream, d, dl, keep_n);
+                        }
+                    }
+                    for (requests, 0..) |r, idx| {
+                        const l = try owner.lane(r.stream);
+                        try self.draftOne(owner, l, &l.dflash.?, pendings[idx], r);
+                    }
+                    return;
+                }
                 for (requests) |r| {
                     if (r.lanes != null) return error.TreesNotBuilt;
                     const l = try owner.lane(r.stream);
@@ -417,14 +578,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     } else blk: {
                         if (d.open) {
                             try self.keepLane(owner.engine, owner.stream, &l.seq, d, &l.dflash, d.rows);
-                        } else if (d.rows > 0 and dl.end < d.fed0 + d.rows and l.seq.fed == d.fed0 + d.rows) {
+                        } else if (Drafter.closedKeepRows(d.rows, d.fed0, dl.end, l.seq.fed) > 0) {
                             try self.absorbKept(owner.engine, owner.stream, d, dl, d.rows);
                         }
                         break :blk owner.value(r.first orelse return error.NoFirstToken);
                     };
-                    if (r.position != l.seq.fed + 1) return error.PositionMismatch;
-                    const count = @min(@min(r.depth, cfg.draft_rows), l.seq.cap - l.seq.fed - 1);
-                    try self.draft(owner.engine, owner.stream, dl, pending, r.position, count, &l.chain);
+                    try self.draftOne(owner, l, dl, pending, r);
                 }
             }
         };

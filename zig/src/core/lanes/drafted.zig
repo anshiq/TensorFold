@@ -25,7 +25,8 @@ const Lane = struct {
     owed_from: u64 = 0, // the first kept row the drafter has not absorbed (owed_n of them, depth-0 rounds')
     owed_n: u32 = 0,
     owed_follow: [dr.owed_max]u32 = undefined, // the token after each owed row, as its round gave it
-    prompt_from: ?u64 = null, // a lazy drafter's prompt chunks from here wait in the target, absorbed at the last
+    prompt_from: ?u64 = null, // first prompt row still waiting in the target for absorb
+    prompt_split: u64 = 0, // original boundary when two prefix steps wait for token one
     warmed_last: bool = false, // true when prefill take() already absorbed prompt_len - 1
 };
 
@@ -46,6 +47,9 @@ pub const Drafted = struct {
     /// The target reads held drafts from the drafter itself (Window.held), so windows without fillers pass as they are.
     held_on_target: bool = false,
     first_rows: bool = false,
+    table: be.Backend.VTable = undefined,
+    /// Keep the last prefix step through token one. Within this many retained rows keep its predecessor too.
+    defer_prompt_rows: usize = 0,
 
     /// The wrapper, with the target told the drafter's taps before any forward.
     pub fn init(gpa: Allocator, target: be.Backend, drafter: dr.Drafter) !Drafted {
@@ -65,39 +69,13 @@ pub const Drafted = struct {
         x.firsts.deinit(x.gpa);
     }
 
-    const legacy_vtable: be.Backend.VTable = .{ .prefill = prefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .held = held, .probabilities = probabilities, .tree = tree, .release = release };
     pub fn backend(x: *Drafted) be.Backend {
         const planned = if (x.drafter.proposal_head) |service| service.mode != .legacy and x.drafter.vtable.hold_planned != null and x.drafter.vtable.clear_proposals != null else false;
-        return .{ .proposal_head = x.drafter.proposal_head, .ptr = x, .round_observer = x.target.round_observer, .first_before_draft = x.target.first_before_draft or x.drafter.lazy, .keep_full_lone = x.target.keep_full_lone, .penalties = x.target.penalties, .chunk_invariant = x.target.chunk_invariant, .warm_images = x.target.warm_images, .vtable = vtableFor(planned, x.target.vtable.prefill_step != null and x.target.vtable.reports_fill and x.target.vtable.features != null, x.target.vtable.cancel_prefill != null, x.first_rows, x.target.vtable.first_masked != null) };
-    }
-
-    /// One target shape's vtable; first_masked only where the target has one (null stays null: no false grammar offer).
-    fn table(comptime planned: bool, comptime steps: bool, comptime cancels: bool, comptime rows: bool, comptime masks: bool) be.Backend.VTable {
-        var v = legacy_vtable;
-        if (planned) {
-            v.proposal_draft = draft;
-            v.clear_proposals = clearProposals;
-        }
-        if (steps) {
-            v.prefill_step = prefillStep;
-            v.reports_fill = true;
-        }
-        if (cancels) v.cancel_prefill = cancelPrefill;
-        if (rows) v.first_row = firstRow;
-        if (!masks) v.first_masked = null;
-        return v;
-    }
-
-    const tables: [32]be.Backend.VTable = blk: {
-        var out: [32]be.Backend.VTable = undefined;
-        for (&out, 0..) |*v, i| v.* = table(i & 1 != 0, i & 2 != 0, i & 4 != 0, i & 8 != 0, i & 16 != 0);
-        break :blk out;
-    };
-
-    fn vtableFor(planned: bool, steps: bool, cancels: bool, rows: bool, masks: bool) *const be.Backend.VTable {
-        const i = @as(usize, @intFromBool(planned)) | @as(usize, @intFromBool(steps)) << 1 | @as(usize, @intFromBool(cancels)) << 2 |
-            @as(usize, @intFromBool(rows)) << 3 | @as(usize, @intFromBool(masks)) << 4;
-        return &tables[i];
+        const tv = x.target.vtable;
+        const steps = tv.prefill_step != null and tv.reports_fill and tv.features != null;
+        const many = tv.prefill_many != null and !x.drafter.facts().one_stream;
+        x.table = .{ .prefill = prefill, .prefill_step = if (steps) prefillStep else null, .cancel_prefill = if (tv.cancel_prefill != null) cancelPrefill else null, .prefill_many = if (many) prefillMany else null, .many_rows = if (many) tv.many_rows else 0, .many_streams = if (many) tv.many_streams else 0, .first = first, .first_masked = if (tv.first_masked != null) firstMasked else null, .first_row = if (x.first_rows) firstRow else null, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .proposal_draft = if (planned) draft else null, .clear_proposals = if (planned) clearProposals else null, .held = held, .probabilities = probabilities, .tree = tree, .prepare_features = if (tv.prepare_features != null) prepareFeatures else null, .features = if (tv.features != null) features else null, .reports_fill = steps, .release = release };
+        return .{ .proposal_head = x.drafter.proposal_head, .ptr = x, .round_observer = x.target.round_observer, .first_before_draft = x.target.first_before_draft or x.drafter.lazy or x.defer_prompt_rows != 0, .keep_full_lone = x.target.keep_full_lone, .penalties = x.target.penalties, .chunk_invariant = x.target.chunk_invariant, .warm_images = x.target.warm_images, .vtable = &x.table };
     }
 
     fn cancelPrefill(ptr: *anyopaque, s: *Stream) anyerror!void {
@@ -105,10 +83,20 @@ pub const Drafted = struct {
         try target.vtable.cancel_prefill.?(target.ptr, s);
     }
 
+    fn prepareFeatures(ptr: *anyopaque, taps: []const u32) anyerror!void {
+        const target = self(ptr).target;
+        return target.vtable.prepare_features.?(target.ptr, taps);
+    }
+
+    fn features(ptr: *anyopaque, s: *Stream, taps: []const u32, start: u64, count: u32) anyerror!be.Features {
+        return self(ptr).target.features(s, taps, start, count);
+    }
+
     /// The target's facts with the drafter's depth, step cost, prior, guard, batching and copy match; chains late.
     pub fn facts(x: *const Drafted, target: Model) Model {
         const d = x.drafter.facts();
         var m = target;
+        m.shared_price_policy = .require_table; // an external drafter cannot inherit an embedded head's exception
         m.mtp = true;
         m.draft_kv = d.draft_kv;
         m.speculate = true;
@@ -120,6 +108,7 @@ pub const Drafted = struct {
         m.draft_prior = d.prior;
         m.plain_guard = d.plain_guard;
         m.draft_streams = d.batched;
+        m.zero_streams = d.zero_streams;
         m.shared_heads = target.shared_heads and d.shared_heads;
         m.draft_probabilities = false;
         m.head_trees = d.trees;
@@ -189,6 +178,7 @@ pub const Drafted = struct {
     fn prefill(ptr: *anyopaque, s: *Stream) anyerror!void {
         const x = self(ptr);
         try refuseBusy(x, s); // admission, before any target launch: the second stream fails whole
+        errdefer if (!s.drafts) x.uncount(s);
         if (s.drafts) if (x.target.vtable.prefill_features) |streamed| { // chunk by chunk: no whole prompt's taps held
             try x.lanes.ensureUnusedCapacity(x.gpa, 1);
             try x.drafter.open(s);
@@ -205,10 +195,34 @@ pub const Drafted = struct {
         const ids = s.prompt();
         const from: usize = passFrom(s);
         if (ids.len < from + 2 or !drafting(s) or x.restored(s)) return;
+        if (x.defer_prompt_rows != 0) {
+            x.lanes.getPtr(s).?.prompt_from = from;
+            return;
+        }
         try x.absorbPrompt(s, from, ids.len - 1);
     }
 
-    /// Prompt rows [from, to) but the last, cut to those the drafter's reach reads: before the first token is out.
+    fn prefillMany(ptr: *anyopaque, streams: []const *Stream) anyerror!bool {
+        return @import("drafted_many.zig").prefillMany(self(ptr), streams);
+    }
+
+    pub fn passStart(_: *const Drafted, s: *const Stream) u32 {
+        return passFrom(s);
+    }
+
+    pub fn wantsPromptAbsorb(x: *const Drafted, s: *const Stream) bool {
+        return drafting(s) and !x.restored(s);
+    }
+
+    pub fn absorbPromptRange(x: *Drafted, s: *Stream, kept: u64, to: u64) !void {
+        return x.absorbPrompt(s, kept, to);
+    }
+
+    pub fn takeChunk(x: *Drafted, s: *Stream, f: be.Features, start: u64) !void {
+        return take(x, s, f, start);
+    }
+
+    /// Prompt rows [from, to) but the last, cut to those the drafter's reach reads.
     fn absorbPrompt(x: *Drafted, s: *Stream, kept: u64, to: u64) !void {
         const reach = x.drafter.facts().prompt_reach;
         const from = if (reach > 0) @max(kept, (s.prompt().len - 1) -| reach) else kept;
@@ -218,7 +232,12 @@ pub const Drafted = struct {
     /// A step of the target's prompt pass, then the drafter absorbs its rows (as `take`); it opens at the first step.
     fn prefillStep(ptr: *anyopaque, s: *Stream, max_rows: u32) anyerror!bool {
         const x = self(ptr);
+        if (s.drafts and s.images.len != 0 and x.target.vtable.prefill_whole_images and x.target.vtable.prefill_features != null) {
+            try prefill(ptr, s);
+            return true;
+        }
         try refuseBusy(x, s); // admission, before the target's first step runs
+        errdefer if (!s.drafts) x.uncount(s);
         const step = x.target.vtable.prefill_step.?;
         if (!s.drafts) return step(x.target.ptr, s, max_rows);
         errdefer x.dropStream(s);
@@ -233,8 +252,22 @@ pub const Drafted = struct {
         const to: u64 = if (done) s.prompt().len else if (s.fed > 0) s.fed else s.fill_at.load(.monotonic);
         lane.stepped = if (done) null else to;
         if (!drafting(s) or x.restored(s)) return done;
+        if (x.defer_prompt_rows != 0 and to > from) {
+            const last = s.prompt_len -| 1;
+            if (from >= last) return done; // token one supplies the follow for this row
+            if (to >= last) {
+                if (lane.prompt_from == null) lane.prompt_from = from else lane.prompt_split = from;
+                return done;
+            }
+            if (s.prompt_len - from <= x.defer_prompt_rows) {
+                // A further cut arrived. Consume the oldest span and retain just this new predecessor.
+                if (lane.prompt_from) |kept| try x.absorbPrompt(s, kept, from);
+                lane.prompt_from = from;
+                return done;
+            }
+        }
         if (to > from and !done and x.waits(s, from)) {
-            if (lane.prompt_from == null) lane.prompt_from = from; // absorbed with the last chunk's rows
+            if (lane.prompt_from == null) lane.prompt_from = from;
         } else if (to > from) {
             const kept = lane.prompt_from orelse from;
             lane.prompt_from = null;
@@ -425,6 +458,14 @@ pub const Drafted = struct {
                 lane.rows = true;
             } else {
                 if (lane.owed_n > 0) try x.payDebt(r.stream, lane, true);
+                if (x.defer_prompt_rows != 0) if (lane.prompt_from) |from| {
+                    // Commit may have moved the prompt. Read it again, preserving the original pass boundaries.
+                    const split = lane.prompt_split;
+                    if (split != 0) try x.absorbPrompt(r.stream, from, split);
+                    try x.absorbPrompt(r.stream, if (split != 0) split else from, r.stream.prompt_len - 1);
+                    lane.prompt_from = null;
+                    lane.prompt_split = 0;
+                };
                 tok.* = try x.firstToken(r);
                 pending = tok.*;
                 const last = r.stream.prompt_len - 1;
@@ -540,7 +581,12 @@ pub const Drafted = struct {
         got.value_ptr.* = {};
     }
 
-    fn dropStream(x: *Drafted, s: *Stream) void {
+    /// A failed undrafted pass ends (a LaneMemory requeue releases nothing): the one-stream gate must not keep it.
+    fn uncount(x: *Drafted, s: *Stream) void {
+        _ = x.others.remove(s);
+    }
+
+    pub fn dropStream(x: *Drafted, s: *Stream) void {
         _ = x.others.remove(s);
         if (x.lanes.remove(s)) x.drafter.release(s);
         x.target.release(s);

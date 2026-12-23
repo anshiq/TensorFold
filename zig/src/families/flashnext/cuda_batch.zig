@@ -15,6 +15,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         const late = @import("cuda_batch_late.zig").NS(S);
         const hc = @import("cuda_batch_hc.zig").NS(S);
         const gdn_lanes = @import("cuda_batch_gdn_lanes.zig").NS(S);
+        const ple_lanes = @import("cuda_batch_ple_lanes.zig").NS(S);
         const batch_lanes = @import("cuda_batch_lanes.zig").NS(S);
         const tiles = @import("cuda_tiles.zig").NS(S);
         const tk = @import("cuda_tile_kernels.zig");
@@ -124,6 +125,15 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 staged: bool = false,
                 /// This round's lanes take their attention in one launch a kernel (batch_lanes).
                 lanes_attn: bool = false,
+                /// A lone prompt pass's rows gathered a pass ahead; null: each pass gathers its own.
+                ahead: ?*@import("cuda_ple_next.zig").NS(S).Next = null,
+                gdn_lanes_staged: bool = false,
+                gdn_lanes_widest: usize = 0,
+                gdn_lanes_keeps: u64 = 0,
+                ple_lanes_staged: bool = false,
+                ple_lanes_widest: usize = 0,
+                tap_lanes_staged: bool = false,
+                tap_lanes_widest: usize = 0,
                 /// The engine's part profiler (TF_FLASHNEXT_ROUND_PROFILE): null unless the switch is on.
                 prof: ?*round_prof.Prof = null,
                 /// Looped overlay LoRAs for this step (cuda_loop_pass.zig); null uses stock blocks.
@@ -133,6 +143,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
 
                 /// qmm.cu's arithmetic over m rows into out (bf16) or part (fp32 K slices); the slices.
                 pub fn lane(self: *Self, x: u64, xs: u64, w: Q4, out: u64, part: u64, m: usize, sk: usize) !usize {
+                    if (w.tail != null) return @import("cuda_batch_tail.zig").lane(self, x, xs, w, out, part, m, sk);
                     return if (w.isSplitParts()) hc.laneParts(self, x, w, out, m, sk) else tiles.matmul(self.k, self.stream, x, xs, w, out, part, self.s.native_part, m, sk, tiles.reducedOk(self.tri));
                 }
                 pub fn sumSlices(self: *Self, part: u64, out: u64, bf16: bool, n: usize, sk: usize) !void {
@@ -239,6 +250,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         return;
                     }
                     // shared rounds: each lane's rows convolved over its own stream's tail
+                    if (try ple_lanes.once(self, lw)) return;
                     var row0: usize = 0;
                     for (self.lanes) |l| {
                         const g = row0 * wide * 2;
@@ -263,14 +275,18 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         try self.copy(keep.hist, self.seq.conv[li].ptr, (gdn.taps - 1) * cd * 2);
                     }
                     // every row's conv, norms and gates, the recurrence, then the gated norm
-                    const fused = self.lanes.len == 0 and (n >= 64 or marks.inPass(self)) and self.k.forms.gdn_fused;
-                    const cuts = try marks.cuts(self, li, fused);
+                    const vsplit = self.lanes.len == 0 and n >= 64 and keep.log == 0 and h.eql(.full) and self.k.gdn_vsplit != null;
+                    const fused = !vsplit and self.lanes.len == 0 and (n >= 64 or marks.inPass(self)) and self.k.forms.gdn_fused;
+                    const cuts = try marks.cuts(self, li, fused or vsplit);
                     if (fused and keep.log != 0) return error.UnexpectedTensor;
                     if (fused) {
                         // the three in one kernel a value head: the same per-row op sequences
                         const st = self.seq.state[li].ptr;
                         const in: gdn_fused.In = .{ .proj = s.proj, .conv = self.seq.conv[li].ptr, .cw = lw.cw.ptr, .a_log = lw.a_log.ptr, .dt = lw.dt.ptr, .state = st, .state_out = if (keep.state_out != 0) keep.state_out else st, .norm = lw.norm.ptr, .heads = h, .cuts = cuts };
                         try gdn_fused.launch(g.fused, self.k.pdl, self.stream, in, n, s.gout, s.gxs);
+                    } else if (vsplit) {
+                        try gdn_launch.front(self, g, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, s.gk, s.gv, s.ggb);
+                        try gdn_launch.vsplit(self, s.gq, s.gk, s.gv, s.ggb, self.seq.state[li].ptr, keep.state_out, n, s.ys, cuts);
                     } else if (self.lanes.len == 0 and keep.log != 0) {
                         // pending rows (one GPU, whole heads: --tp refuses them): the window into the log
                         try late.front(self.k, self.stream, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, keep);
@@ -451,6 +467,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     try self.upload(s.pos, std.mem.sliceAsBytes(pos));
                     self.lanes_attn = batch_lanes.useAttn(self, n);
                     if (self.lanes_attn) try batch_lanes.stageAttn(self);
+                    self.gdn_lanes_staged = try gdn_lanes.stage(self);
+                    self.ple_lanes_staged = try ple_lanes.stage(self);
+                    self.tap_lanes_staged = try ple_lanes.stageTaps(self);
                     if (!self.prepared) try s.uploaded();
                 }
 
@@ -482,7 +501,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     const emb = s.hostEmb(n);
                     const xs = s.hostXs(n);
                     var gather: Gather = .{ .ngram = self.m.ngram, .history = self.seq.history[0..], .ids = ids, .emb = emb, .xs = xs, .io = self.io, .lanes = self.lanes };
-                    var thread: ?std.Thread = if (self.prepared or self.staged) null else try std.Thread.spawn(.{}, Gather.main, .{&gather});
+                    const own = !self.prepared and !self.staged and self.lanes.len == 0 and self.m.loop == null;
+                    const ahead = if (self.ahead) |a| own and a.covers(self.seq.history[0..], ids) else false;
+                    var thread: ?std.Thread = if (self.prepared or self.staged or ahead) null else try std.Thread.spawn(.{}, Gather.main, .{&gather});
                     defer if (thread) |th| th.join();
                     if (!self.staged) try self.stage(ids);
                     try @import("cuda_batch_input.zig").NS(S).embed(self, n);
@@ -492,9 +513,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                         if (layer == ple_layer) {
                             if (thread) |th| th.join();
                             thread = null;
+                            if (ahead) try self.ahead.?.take(self.m.ngram, self.seq.history[0..], ids, emb, xs);
                             if (gather.failed) |err| return err;
                             if (Kernels.profile()) std.debug.print("batch: {d} rows' n-gram rows gathered on the host in {d:.1} ms\n", .{ n, @as(f64, @floatFromInt(gather.ns)) / 1e6 });
                             try @import("cuda_batch_input.zig").NS(S).uploadNgrams(self, emb, xs);
+                            if (self.ahead) |a| if (own) a.start(self.gpa, self.m.ngram, self.seq.history[0..], self.hooks.next);
                             if (self.pending != null) try self.writeback(0, n);
                             try self.pleBlock(lw, ids);
                             if (prof) |p| p.mark(.input);
@@ -512,10 +535,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                             for (0..tc) |ti| {
                                 if (self.hooks.taps.layers[ti] == layer) {
                                     if (self.lanes.len > 0) {
-                                        var row0: usize = 0;
-                                        for (self.lanes) |l| {
-                                            if (l.taps != 0) try self.copyCols(s.mixed + row0 * dims * 2, dims, l.taps + ti * dims * 2, pitch, dims, l.rows);
-                                            row0 += l.rows;
+                                        if (!try ple_lanes.copyTaps(self, ti, pitch)) {
+                                            var row0: usize = 0;
+                                            for (self.lanes) |l| {
+                                                if (l.taps != 0) try self.copyCols(s.mixed + row0 * dims * 2, dims, l.taps + ti * dims * 2, pitch, dims, l.rows);
+                                                row0 += l.rows;
+                                            }
                                         }
                                     } else if (self.hooks.taps.dst != 0) {
                                         try self.copyCols(s.mixed, dims, self.hooks.taps.dst + ti * dims * 2, pitch, dims, n);

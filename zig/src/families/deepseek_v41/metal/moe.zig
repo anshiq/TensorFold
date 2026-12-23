@@ -26,14 +26,21 @@ pub fn encode(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, j: 
 pub fn encodeWith(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, sh: Shape, j: Join, fin: ?f.Mix) !void {
     const c = x.c;
     if (sh.plan != null) try checkPlanTopk(sh.topk, c.topk);
+    if (w.non_bos_bias != null and sh.plan != null) {
+        var separate = sh;
+        separate.plan = null;
+        separate.plan_256 = null;
+        return encodeWith(x, e, w, separate, j, fin);
+    }
     if (w.x3) |*m| return @import("moe_exl3.zig").encode(x, e, w, m, sh, j, fin);
+    if (w.tfq6) |*m| return @import("moe_tfq6.zig").encode(x, e, w, m, sh, j, fin);
     const s = x.s;
     const gp = &x.p.glue;
     const R = x.rows;
     const call: ex.Call = .{ .rows = R, .k = c.hidden, .n = c.expert_width, .experts = sh.experts, .topk = sh.topk };
     try ex.check(call);
     const route: ex.Route = .{ .ids = cv(ex.Ref, s.picks), .weights = cv(ex.Ref, s.wts), .slots = cv(ex.Ref, s.plan[0]), .nslots = cv(ex.Ref, s.plan[1]), .pairs = cv(ex.Ref, s.plan[2]), .where = cv(ex.Ref, s.plan[3]) };
-    const rt: g.Route = .{ .logits = s.logits, .bias = w.gate_b, .bias_vl = w.gate_bvl orelse w.gate_b, .image = s.image, .picks = s.picks, .weights = s.wts };
+    const rt = @import("non_bos_guard.zig").decode(x, w);
     const table: ex.Ref = .{ .buf = w.table };
     if (sh.plan) |pp| {
         // the gate's logits, route and plan in one launch beside the shared FP8 w1 and w3 and act_quant(x)
@@ -43,17 +50,27 @@ pub fn encodeWith(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer,
             g.gatePlan(pp, e, rt, s.plan, s.hn2, w.gate_w, s.sync, R, c.hidden, sh.experts, sh.topk, c.routed_scale);
         }
         try sharedUp(x, e, w, s.hq2);
-        ex.quant(&x.p.experts, e, cv(ex.Ref, s.hn2), cv(ex.Ref, s.xq), cv(ex.Ref, s.xqs), call);
+        const use_xdec = x.p.xdec != null and pipelines.xdec.eligible(call);
+        if (!use_xdec) ex.quant(&x.p.experts, e, cv(ex.Ref, s.hn2), cv(ex.Ref, s.xq), cv(ex.Ref, s.xqs), call);
         e.barrier();
         // gate/up (the route weight inside) beside the shared SwiGLU and the hc mixes; then down beside the shared w2
         if (fin) |m| f.mixFinish(&x.p.fused, e, m, R);
         f.swiglu(&x.p.fused, e, cv(f.Ref, s.sg), cv(f.Ref, s.su), cv(f.Ref, s.sact), cv(f.Ref, s.sactq), R * c.expert_width, c.swiglu_limit);
         ex.use(e, w.backing());
-        ex.upCoded(&x.p.experts, e, cv(ex.Ref, s.xq), cv(ex.Ref, s.xqs), table, route, cv(ex.Ref, s.act), call);
-        e.barrier();
-        try x.proj(e, s.sactq, w.shared[1], s.sout, false);
-        ex.down(&x.p.experts, e, cv(ex.Ref, s.act), table, route, cv(ex.Ref, s.eout), call);
-        e.barrier();
+        if (use_xdec) {
+            const xd = &x.p.xdec.?;
+            pipelines.xdec.encodeUp(xd, e, cv(ex.Ref, s.hq2), table, route, cv(ex.Ref, s.act), call, c.swiglu_limit);
+            e.barrier();
+            try x.proj(e, s.sactq, w.shared[1], s.sout, false);
+            pipelines.xdec.encodeDown(xd, e, cv(ex.Ref, s.act), table, route, cv(ex.Ref, s.eout), call);
+            e.barrier();
+        } else {
+            ex.upCoded(&x.p.experts, e, cv(ex.Ref, s.xq), cv(ex.Ref, s.xqs), table, route, cv(ex.Ref, s.act), call);
+            e.barrier();
+            try x.proj(e, s.sactq, w.shared[1], s.sout, false);
+            ex.down(&x.p.experts, e, cv(ex.Ref, s.act), table, route, cv(ex.Ref, s.eout), call);
+            e.barrier();
+        }
         return join(x, e, sh, j, call);
     }
     // the gate's fp32 logits of the bf16 weight beside the shared expert's FP8 w1 and w3 on act_quant(x)
@@ -87,7 +104,7 @@ pub fn join(x: *const Ctx, e: mtl.ComputeEncoder, sh: Shape, j: Join, call: ex.C
 }
 
 /// The shared expert's w1 and w3 on one input: one dispatch of two launches when both live in the same buffers.
-fn sharedUp(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, in: ctx_.Ref) !void {
+pub fn sharedUp(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, in: ctx_.Ref) !void {
     const s = x.s;
     const w1 = w.shared[0];
     const w3 = w.shared[2];

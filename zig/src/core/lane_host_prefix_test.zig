@@ -111,6 +111,10 @@ const Exports = struct {
 };
 
 const Setup = struct {
+    discover: bool = false,
+    discover_raw_grid: bool = false,
+    private: bool = false,
+    slots: usize = 64,
     wait_ms: ?u32 = null, // null: the default bound
     stepped: bool = true, // prompts fill a chunk a step (prefill_step)
     requests: usize = 5,
@@ -176,6 +180,9 @@ fn fanout(su: Setup, out: *Run) !void {
     defer store.deinit();
     var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 8, .decode_share = su.decode_share });
     host.cache = &store;
+    host.prefix.discover = su.discover;
+    host.prefix.discover_raw_grid = su.discover_raw_grid;
+    store.most = su.slots;
     if (su.wait_ms) |ms| host.prefix.ns = @as(i96, ms) * std.time.ns_per_ms;
     var exports: Exports = .{ .target = &target };
     if (su.handoff != null) host.handoff.exporter = .{ .ptr = &exports, .snapshots = store.family, .exported = Exports.exported, .failed = Exports.failed };
@@ -191,6 +198,10 @@ fn fanout(su: Setup, out: *Run) !void {
     const shared = [_]u32{su.shared};
     for (0..su.requests) |i| {
         reqs[i] = .{ .prompt = promptOf(&bufs[i], i), .max_tokens = 6, .shared_prefixes = &shared };
+        if (su.private) {
+            reqs[i].salted = true;
+            reqs[i].cache_salt = @intCast(i + 1);
+        }
         if (su.handoff) |k| if (k == i) {
             reqs[i].prompt = reqs[i].prompt[0..su.handoff_len];
             reqs[i].handoff = .{ .id = @splat(0x2b) };
@@ -378,4 +389,63 @@ test "prefix wait: a kept remote leader whose copy is refused prefills from 0, s
     try std.testing.expectEqualSlices(?u32, &.{ 0, cut, cut, cut, 0 }, r.cached[0..5]); // the leader ran from token 0
     try std.testing.expectEqualSlices(?u32, &.{ 0, 0, 0, 0, 0 }, r.remote[0..5]); // so the cut it kept is the Mac's own
     try std.testing.expectEqual(@as(u64, 3), r.waits);
+}
+
+test "prefix fork: four distinct suffixes share once without a declared system mark" {
+    var on: Run = .{};
+    defer on.deinit();
+    try fanout(.{ .shared = 0, .discover = true }, &on);
+    var off: Run = .{};
+    defer off.deinit();
+    try fanout(.{ .shared = 0 }, &off);
+    try std.testing.expectEqualSlices(?u32, &.{ 0, cut, cut, cut, 0 }, on.cached[0..5]);
+    try std.testing.expectEqualSlices(?u32, &.{ 0, 0, 0, 0, 0 }, off.cached[0..5]);
+    try std.testing.expectEqual(3, on.waits);
+    try std.testing.expectEqual(0, on.queued_after);
+    for (0..5) |i| {
+        try std.testing.expectEqual(Reason.length, on.reasons[i]);
+        try std.testing.expectEqualSlices(u32, off.boxes[i].tokens.items, on.boxes[i].tokens.items);
+    }
+}
+
+test "prefix fork: respect separate owners, disabled waits and empty slot budgets" {
+    for ([_]Setup{
+        .{ .shared = 0, .discover = true, .private = true },
+        .{ .shared = 0, .discover = true, .wait_ms = 0 },
+        .{ .shared = 0, .discover = true, .slots = 0 },
+    }) |setup| {
+        var r: Run = .{};
+        defer r.deinit();
+        try fanout(setup, &r);
+        try std.testing.expectEqual(0, r.waits);
+        try std.testing.expectEqualSlices(?u32, &.{ 0, 0, 0, 0, 0 }, r.cached[0..5]);
+    }
+}
+
+test "prefix fork: the raw grid shares an existing cut and bypasses explicit chunk starts" {
+    var cold: Run = .{};
+    defer cold.deinit();
+    try fanout(.{ .requests = 2, .shared = 0 }, &cold);
+    var grid: Run = .{};
+    defer grid.deinit();
+    try fanout(.{ .requests = 2, .shared = 0, .discover_raw_grid = true }, &grid);
+    try std.testing.expectEqualSlices(?u32, &.{ 0, cut }, grid.cached[0..2]);
+    try std.testing.expectEqual(1, grid.waits);
+    for (0..2) |i| try std.testing.expectEqualSlices(u32, cold.boxes[i].tokens.items, grid.boxes[i].tokens.items);
+    var starts: Run = .{};
+    defer starts.deinit();
+    try fanout(.{ .requests = 2, .shared = 0, .discover_raw_grid = true, .twin = 1, .twin_chunks = &.{512} }, &starts);
+    try std.testing.expectEqualSlices(?u32, &.{ 0, 0 }, starts.cached[0..2]);
+    try std.testing.expectEqual(0, starts.waits);
+}
+
+test "prefix fork: cancelling a producer does not strand its waiter" {
+    var r: Run = .{};
+    defer r.deinit();
+    try fanout(.{ .shared = 0, .discover = true, .requests = 2, .hook = .{ .at = 3, .id = 1 } }, &r);
+    try std.testing.expectEqual(Reason.cancelled, r.reasons[0]);
+    try std.testing.expectEqual(Reason.length, r.reasons[1]);
+    try std.testing.expectEqual(@as(?u32, 0), r.cached[1]);
+    try std.testing.expectEqual(1, r.waits);
+    try std.testing.expectEqual(0, r.queued_after);
 }

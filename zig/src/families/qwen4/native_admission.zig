@@ -3,6 +3,8 @@ const std = @import("std");
 const cfg = @import("config.zig");
 const qsa = @import("cuda_attention.zig");
 pub const Backend = enum { metal, cuda, vulkan };
+/// The most serving lanes (--parallel) one engine opens.
+pub const max_streams = 128;
 pub fn check(c: *const cfg.Config, backend: Backend, p: *cfg.Problem) !qsa.Geometry {
     if (c.quant.mode == .exl3 and backend != .cuda and backend != .metal) return p.reject("EXL3 backend");
     if (c.streams < 2 or c.streams > 8) return p.reject("hc_count");
@@ -35,6 +37,7 @@ pub const Options = struct {
     capacity: usize,
     window: usize = serving_window,
     prefill_window: usize = 0,
+    decision_only: bool = false,
     streams: usize = 1,
     budget: u64,
     config_digest: ?[32]u8 = null,
@@ -44,6 +47,8 @@ pub const Options = struct {
     shared_pool: bool = false,
     mapped: ?@import("mapped_admission.zig").Request = null,
     loops: ?u32 = null,
+    hc_cascade: ?[]const u8 = null,
+    hc_cascade_phase_gated: ?bool = null,
     ane_columns: u32 = 0,
 };
 pub fn prefillWindow(o: Options) usize {
@@ -77,9 +82,10 @@ pub const Plan = struct {
         if (o.capacity == 0 or o.capacity > c.context or o.capacity > std.math.maxInt(i32)) return p.reject("--context");
         if (o.window == 0 or o.window > 16) return p.reject("--window");
         if (o.prefill_window > 8192) return p.reject("--window");
-        if (o.streams == 0 or o.streams > 128) return p.reject("--parallel");
+        if (o.streams == 0 or o.streams > max_streams) return p.reject("--parallel");
         const rows = try maxBatchRows(o);
         const call_rows = @min(@max(o.window, prefillWindow(o)), o.capacity);
+        // Wide passes keep last-only state and at most one logit row; all-row heads use the verify window.
         const logit_rows = try verifyRows(o);
         const scratch = try std.math.add(usize, extra_scratch, try scratchBytes(c, g, backend, .{ .rows = rows, .call_rows = call_rows, .logit_rows = logit_rows, .streams = o.streams, .capacity = o.capacity }));
         const layout = layout_opt orelse try @import("state_layout.zig").Layout.of(c, o.capacity);
@@ -101,11 +107,42 @@ pub const Plan = struct {
     }
 };
 
+/// Device bytes one stream's state and last logits take at `context` tokens; 0 past the model's own context.
+pub fn streamBytes(c: *const cfg.Config, window: usize, context: usize) !u64 {
+    if (context == 0 or context > c.context) return 0;
+    const state = try (try @import("state_layout.zig").Layout.of(c, context)).deviceBytes(window);
+    return std.math.add(u64, state, try std.math.mul(usize, c.vocab, 2));
+}
+
+/// The budget an opened plan leaves for streams: all of it but weights, scratch and the other shared buffers.
+pub fn streamRoom(plan: Plan, o: Options) u64 {
+    const own = std.math.mul(u64, o.streams, plan.state + plan.last_logits) catch return 0;
+    const shared = std.math.add(u64, plan.device -| own, if (o.shared_pool) o.embedding.pinned else 0) catch return 0;
+    return o.budget -| shared;
+}
+
 /// Rows of one forward's temporaries, the rows of each attention call, rows given logits, and the streams it serves.
 pub const ScratchShape = struct { rows: usize, call_rows: usize, logit_rows: usize, streams: usize, capacity: usize };
 
 /// Scratch for one layer's temporaries over `s.rows` rows (finishLayer reuses them only after its residual write).
 pub fn scratchBytes(c: *const cfg.Config, g: qsa.Geometry, backend: Backend, s: ScratchShape) !usize {
+    if (backend == .cuda) {
+        var bytes = try @import("cuda_scratch_budget.zig").bytes(c, g, s);
+        // A borrowed MTP window retains its input preparation prefix below the layer mark.
+        if (c.mtp_layers > 0) {
+            var draft = s;
+            draft.rows = @min(s.rows, serving_window);
+            draft.call_rows = @min(s.call_rows, draft.rows);
+            draft.logit_rows = 1;
+            draft.streams = 1;
+            bytes = @max(bytes, try conservativeScratchBytes(c, g, backend, draft));
+        }
+        return bytes;
+    }
+    return conservativeScratchBytes(c, g, backend, s);
+}
+
+pub fn conservativeScratchBytes(c: *const cfg.Config, g: qsa.Geometry, backend: Backend, s: ScratchShape) !usize {
     var columns = try std.math.mul(usize, c.wide(), 64);
     for ([_]usize{ c.intermediate, c.lowrank, c.ple_dim, c.valueWidth(), c.convWidth(), g.projectionWidth() }) |n| columns = try std.math.add(usize, columns, try std.math.mul(usize, n, 8));
     var scratch = try std.math.mul(usize, try std.math.mul(usize, s.rows, columns), 2);
@@ -172,16 +209,18 @@ test "Qwen4 native admission: named geometry refusals and the complete device pa
             pub const Buffer = void;
         };
         var mock: Mock = .{};
-        const charged = routed.scratch - dense.scratch;
-        var arena: @import("arena.zig").Arena(Mock) = .{ .backend = &mock, .buffer = {}, .capacity = charged };
-        _ = try arena.take(routed.rows, c.experts, .bf16); // logits
-        _ = try arena.take(routed.rows, 1, .bf16); // shared gate
-        _ = try arena.take(routed.rows, c.hidden, .bf16); // mixed output y
-        _ = try arena.take(routed.rows, c.top_k, .i32); // picks
-        _ = try arena.take(routed.rows, c.top_k, .bf16); // weights
-        _ = try arena.take(routed.rows, c.top_k * c.hidden, .bf16); // expert output
-        _ = try arena.take(routed.rows, c.top_k * c.intermediate, .bf16); // expert activations
-        try t.expect(charged - arena.used <= 7 * 15);
+        if (backend == .metal) {
+            const charged = routed.scratch - dense.scratch;
+            var arena: @import("arena.zig").Arena(Mock) = .{ .backend = &mock, .buffer = {}, .capacity = charged };
+            _ = try arena.take(routed.rows, c.experts, .bf16); // logits
+            _ = try arena.take(routed.rows, 1, .bf16); // shared gate
+            _ = try arena.take(routed.rows, c.hidden, .bf16); // mixed output y
+            _ = try arena.take(routed.rows, c.top_k, .i32); // picks
+            _ = try arena.take(routed.rows, c.top_k, .bf16); // weights
+            _ = try arena.take(routed.rows, c.top_k * c.hidden, .bf16); // expert output
+            _ = try arena.take(routed.rows, c.top_k * c.intermediate, .bf16); // expert activations
+            try t.expect(charged - arena.used <= 7 * 15);
+        }
         try t.expectEqual(dense.auxiliary, routed.auxiliary);
         c.top_k = 9;
         try t.expectError(error.Qwen4RouterGeometry, Plan.make(&c, backend, 0, options, &p));
@@ -216,4 +255,29 @@ test "Qwen4 input residency: pinned budget and exact device/host breakdown are c
     o.budget += 1;
     _ = try Plan.make(&c, .cuda, 100, o, &p);
     try t.expectEqual(@import("input_embedding.zig").Residency.auto, (Options{ .capacity = 32, .budget = 1 }).embedding_residency);
+}
+
+test "Qwen4 stream capacity: a budget of exactly the plan holds its own streams; past the model's context, none" {
+    const t = std.testing;
+    var p: cfg.Problem = .{};
+    var c = try cfg.parse(t.allocator, @embedFile("fixtures/tiny-dense.json"), &p);
+    defer c.deinit();
+    c.hidden = 256;
+    c.key_dim = 128;
+    c.value_dim = 128;
+    c.head_dim = 256;
+    c.index_dim = 128;
+    c.rotary = 64;
+    var options: Options = .{ .capacity = 32, .streams = 3, .budget = std.math.maxInt(u64) };
+    const plan = try Plan.make(&c, .cuda, 12345, options, &p);
+    const one = try streamBytes(&c, options.window, options.capacity);
+    try t.expectEqual(@as(u64, plan.state + plan.last_logits), one);
+    options.budget = plan.device;
+    try t.expectEqual(@as(u64, 3), streamRoom(plan, options) / one);
+    options.budget = plan.device - 1;
+    try t.expectEqual(@as(u64, 2), streamRoom(plan, options) / one);
+    try t.expect(try streamBytes(&c, options.window, c.context) >= one);
+    try t.expectEqual(@as(u64, 0), try streamBytes(&c, options.window, c.context + 1));
+    try t.expectEqual(@as(u64, 0), try streamBytes(&c, options.window, 0));
+    try t.expectEqual(@as(u64, 0), streamRoom(plan, .{ .capacity = 32, .streams = 3, .budget = 0 }));
 }

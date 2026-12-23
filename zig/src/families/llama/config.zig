@@ -1,7 +1,10 @@
 //! Llama and Mistral admission: dense GQA, 128-wide heads, default or Llama 3 RoPE; `qualified` checkpoints only.
 const std = @import("std");
+const fields = @import("config_fields");
+const cf = fields.Family(error.BadLlamaConfig);
 const quant = @import("quant.zig");
 const rope_llama3 = @import("../../core/rope_llama3.zig");
+const looped = @import("looped.zig");
 
 pub const head_dim = 128;
 pub const max_layers = 128;
@@ -59,6 +62,8 @@ pub const Qualified = struct {
     eps: f32 = 1e-5,
     llama3: ?Llama3 = null, // rope_scaling's llama3 stretch
     tied: bool = false, // the head reads the embedding table
+    loops: usize = 1, // the stack's passes over shared weights, each with its own caches
+    row_prompts: bool = false, // prompts in decode windows on the row kernels: any Apple GPU, no tensor units
 };
 
 /// The checkpoints the family serves; another `llama` checkpoint is refused until it has been checked the same way.
@@ -67,6 +72,8 @@ pub const qualified = [_]Qualified{
     .{ .name = "Nanbeige4.3-33B-INT4", .role = .served, .weights = .int4_g32, .drafted = false, .hidden = 7168, .intermediate = 22016, .layers = 52, .heads = 56, .kv_heads = 8, .vocab = 166912, .theta = 120000000, .context = 524288 },
     // its drafts are checked by the served model's windows, its own logits not against HF
     .{ .name = "Nanbeige4.1-3B", .role = .drafter, .weights = .bf16, .drafted = false, .hidden = 2560, .intermediate = 10496, .layers = 32, .heads = 20, .kv_heads = 4, .vocab = 166144, .theta = 70000000, .context = 262144 },
+    // looped.zig's admission: two passes, checked against the author's CPU reference on an M3 Pro up to 8K
+    .{ .name = "Nanbeige4.3-3B", .role = .served, .weights = .bf16, .drafted = false, .hidden = 3072, .intermediate = 10752, .layers = 22, .heads = 48, .kv_heads = 8, .vocab = 166144, .theta = 120000000, .context = 8192, .loops = 2, .row_prompts = true },
 };
 
 pub const int4_group = quant.int4_group;
@@ -93,6 +100,12 @@ pub const Config = struct {
     tied: bool = false,
     /// Qwen2 TFQ5 checkpoints carry additive Q/K/V attention biases.
     attention_bias: bool = false,
+    /// Passes over the `layers` physical layers (core loop_order); the caches hold `slots()` layers.
+    loops: usize = 1,
+    /// Prompts run in decode windows on the row kernels, so the loader needs no tensor units.
+    row_prompts: bool = false,
+    /// The publisher's frozen rotary frequencies, when they differ from the f64 formula's.
+    inv_table: ?*const [head_dim / 2]f32 = null,
     eos: [max_eos]u32 = @splat(0),
     eos_count: usize = 0,
 
@@ -106,8 +119,9 @@ pub const Config = struct {
     pub fn load(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Config {
         const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
         defer gpa.free(path);
-        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 22));
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20));
         defer gpa.free(bytes);
+        if (looped.named(gpa, bytes)) return looped.parse(gpa, bytes);
         return if (hasTfq5Dense(gpa, io, dir)) parseTfq5(gpa, bytes) else parse(gpa, bytes);
     }
 
@@ -141,6 +155,11 @@ pub const Config = struct {
         return c.queryWidth() + 2 * c.kvWidth();
     }
 
+    /// The caches' layers: every physical layer once a pass.
+    pub fn slots(c: Config) usize {
+        return c.layers * c.loops;
+    }
+
     /// Query heads a key head.
     pub fn group(c: Config) usize {
         return c.heads / c.kv_heads;
@@ -158,6 +177,7 @@ pub const Config = struct {
 
     /// RoPE inverse frequencies [head_dim / 2] as fp32: HF's 1 / theta^(2i / head_dim), or its Llama 3 table.
     pub fn inverseFrequencies(c: Config, out: []f32) void {
+        if (c.inv_table) |t| return @memcpy(out, t);
         if (c.llama3) |s| return rope_llama3.inverseFrequencies(c.theta, head_dim, s, out);
         for (out, 0..) |*f, i| {
             const e: f64 = @as(f64, @floatFromInt(2 * i)) / @as(f64, head_dim);
@@ -167,26 +187,18 @@ pub const Config = struct {
 };
 
 pub fn object(v: std.json.Value) Error!std.json.ObjectMap {
-    return if (v == .object) v.object else error.BadLlamaConfig;
+    return cf.object(v);
 }
 
-fn number(v: std.json.Value) Error!f64 {
-    return switch (v) {
-        .integer => |i| @floatFromInt(i),
-        .float => |f| f,
-        else => error.BadLlamaConfig,
-    };
-}
+const number = cf.float;
 
 pub fn integer(o: std.json.ObjectMap, key: []const u8) Error!i64 {
-    const v = o.get(key) orelse return error.BadLlamaConfig;
-    return if (v == .integer) v.integer else error.BadLlamaConfig;
+    return cf.int(i64, o, key, fields.any_int);
 }
 
 /// `key`'s integer, or `default` when absent.
 fn integerOr(o: std.json.ObjectMap, key: []const u8, default: i64) Error!i64 {
-    if (o.get(key) == null) return default;
-    return integer(o, key);
+    return cf.optInt(i64, o, key, .refused, fields.any_int, default);
 }
 
 pub fn isString(v: ?std.json.Value, expected: []const u8) bool {
@@ -237,7 +249,7 @@ fn llama3(r: std.json.ObjectMap) Error!Llama3 {
     return .{ .factor = factor, .low = low, .high = high, .original = @intCast(original) };
 }
 
-fn eosIds(v: std.json.Value, c: *Config) Error!void {
+pub fn eosIds(v: std.json.Value, c: *Config) Error!void {
     switch (v) {
         .integer => |i| {
             if (i < 0 or i >= c.vocab or c.eos_count == c.eos.len) return error.BadLlamaEos;

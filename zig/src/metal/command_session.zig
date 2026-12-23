@@ -5,6 +5,15 @@ const queue_epoch = @import("queue_epoch.zig");
 pub fn Session(comptime M: type) type {
     return struct {
         const Self = @This();
+        const has_res = @hasDecl(M.ComputeEncoder, "useResources") and @hasField(M.ComputeEncoder, "id") and @hasDecl(M.objc, "Id");
+        const res_table_len = 512;
+        /// Kernel encodes a command buffer admits before the session commits and reopens on a fresh one.
+        pub const encode_cap = 512;
+        const ResEntry = struct {
+            id: usize = 0,
+            gen: u32 = 0,
+            usage: u32 = 0,
+        };
 
         pub const Pending = struct {
             cb: M.CommandBuffer,
@@ -35,6 +44,9 @@ pub fn Session(comptime M: type) type {
         active_epoch: u64 = 0,
         next_seq: u64 = 0,
         label: []const u8 = "metal-queue",
+        encoder_gen: u32 = 0,
+        encodes: usize = 0,
+        res_table: if (has_res) [res_table_len]ResEntry else void = if (has_res) @splat(.{}) else {},
 
         pub fn init(a: std.mem.Allocator, queue: M.Queue) Self {
             return .{ .a = a, .queue = queue };
@@ -90,12 +102,80 @@ pub fn Session(comptime M: type) type {
             }
         }
 
+        fn nextEncoderGen(s: *Self) void {
+            if (comptime !has_res) return;
+            if (s.encoder_gen == std.math.maxInt(u32)) {
+                @memset(&s.res_table, .{});
+                s.encoder_gen = 1;
+            } else {
+                s.encoder_gen += 1;
+            }
+        }
+
         pub fn encoder(s: *Self) !M.ComputeEncoder {
             try s.ensureHealthy();
+            if (s.encodes >= encode_cap) {
+                try s.submit();
+                try s.begin();
+            }
             const cb = s.active orelse return error.MetalCommandMissing;
             try s.checkEpoch(s.active_epoch);
-            if (s.encoding == null) s.encoding = cb.compute(.serial);
+            if (s.encoding == null) {
+                s.encoding = cb.compute(.serial);
+                s.nextEncoderGen();
+            }
+            s.encodes += 1;
             return s.encoding.?;
+        }
+
+        /// Declare indirect buffers once per active compute encoder, falling back directly for external encoders.
+        pub fn declareResources(s: *Self, e: M.ComputeEncoder, ids: anytype, usage: usize) void {
+            if (comptime !has_res) return;
+            if (ids.len == 0) return;
+            const active_enc = s.encoding orelse {
+                e.useResources(ids, usage);
+                return;
+            };
+            if (active_enc.id != e.id or s.encoder_gen == 0 or usage > std.math.maxInt(u32)) {
+                e.useResources(ids, usage);
+                return;
+            }
+            const mask = res_table_len - 1;
+            const u: u32 = @intCast(usage);
+            var missing: [128]M.objc.Id = undefined;
+            var n_missing: usize = 0;
+            for (ids) |id| {
+                const key = @intFromPtr(id);
+                const k64: u64 = @intCast(key);
+                var slot_idx: usize = @intCast(((k64 >> 4) *% 0x9e3779b97f4a7c15) >> (64 - 9));
+                var need = true;
+                var probes: usize = 0;
+                while (probes < 16) : (probes += 1) {
+                    const ent = &s.res_table[slot_idx & mask];
+                    if (ent.gen != s.encoder_gen) {
+                        ent.* = .{ .id = key, .gen = s.encoder_gen, .usage = u };
+                        break;
+                    }
+                    if (ent.id == key) {
+                        if ((ent.usage & u) == u) {
+                            need = false;
+                        } else {
+                            ent.usage |= u;
+                        }
+                        break;
+                    }
+                    slot_idx += 1;
+                }
+                if (need) {
+                    if (n_missing == missing.len) {
+                        e.useResources(missing[0..n_missing], usage);
+                        n_missing = 0;
+                    }
+                    missing[n_missing] = id;
+                    n_missing += 1;
+                }
+            }
+            if (n_missing != 0) e.useResources(missing[0..n_missing], usage);
         }
 
         pub fn encoderFor(s: *Self, handle: Submission) !M.ComputeEncoder {
@@ -113,6 +193,8 @@ pub fn Session(comptime M: type) type {
             if (s.active) |old| old.release();
             s.active = cb.retain();
             s.encoding = enc;
+            s.nextEncoderGen();
+            s.encodes = 0;
         }
 
         /// Transfer the retained command buffer after list admission; failures remain owned.
@@ -127,6 +209,7 @@ pub fn Session(comptime M: type) type {
             s.active = null;
             s.pool.?.pop();
             s.pool = null;
+            s.encodes = 0;
         }
 
         pub fn submitFor(s: *Self, handle: Submission) !void {
@@ -146,12 +229,20 @@ pub fn Session(comptime M: type) type {
             return seconds;
         }
 
+        /// The buffer the last copy or zero went into: the open one, else the newest committed one.
+        pub fn lastBuffer(s: *const Self) ?M.CommandBuffer {
+            if (s.active) |cb| return cb;
+            if (s.pending.items.len == 0) return null;
+            return s.pending.items[s.pending.items.len - 1].cb;
+        }
+
         pub fn discard(s: *Self) void {
             s.endCompute();
             if (s.active) |cb| cb.release();
             s.active = null;
             if (s.pool) |pool| pool.pop();
             s.pool = null;
+            s.encodes = 0;
         }
 
         pub fn copy(s: *Self, to: M.Buffer, to_offset: usize, from: M.Buffer, from_offset: usize, n: usize) !void {

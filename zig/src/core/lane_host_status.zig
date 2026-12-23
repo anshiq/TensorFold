@@ -1,4 +1,4 @@
-//! A lane host's status counts: running and waiting requests, the 2 s decode and prompt rates, each stream's tokens.
+//! A lane host's status counts: running and waiting requests, 2 s decode and prompt rates, each stream's tokens.
 const std = @import("std");
 const api = @import("engine_api.zig");
 const snap = @import("prompt_cache_status.zig");
@@ -8,7 +8,7 @@ const LaneHost = @import("lane_host.zig").LaneHost;
 pub const Mark = struct { at: i96, tokens: u64 };
 const window_ns: i96 = 2 * std.time.ns_per_s;
 
-/// Engine.status: the counts, copied from the engine thread's published snapshot without the host's lock (issue 3200).
+/// Engine.status: the counts, copied from engine thread's published snapshot without the host's lock (issue 3200).
 pub fn read(ctx: *anyopaque, out: *api.Status, stream_tokens: []u32) void {
     const h: *LaneHost = @ptrCast(@alignCast(ctx));
     var s: Snapshot = undefined;
@@ -49,6 +49,8 @@ pub fn read(ctx: *anyopaque, out: *api.Status, stream_tokens: []u32) void {
         .failure = if (h.health) |source| (if (source.reason) |read_reason| read_reason(source.ctx) else null) else null,
         .stop = if (h.health) |source| (if (source.stop) |read_stop| read_stop(source.ctx) else null) else null,
         .running = @intCast(s.running),
+        .prefilling = @intCast(s.prefilling),
+        .decoding = @intCast(s.decoding),
         .waiting = @intCast(s.waiting),
         .decode_tokens_per_second = @as(f64, @floatFromInt(tokens)) / 2.0,
         .prefill_tokens_per_second = if (now - s.prefill_at <= window_ns) s.prefill_rate else 0,
@@ -104,6 +106,7 @@ pub fn freeSlots(h: *LaneHost) void {
     h.st.live_tokens.deinit(h.gpa);
     for (&h.st.live_slots) |*slot| slot.deinit(h.gpa);
     for (&h.st.decode_slots) |*slot| slot.deinit(h.gpa);
+    h.prefix.deinit();
     h.st.snap = .{};
     h.st.seq.store(h.st.seq.load(.monotonic) +% 1, .release); // a late reader sees the empty terminal snapshot
 }
@@ -113,6 +116,8 @@ pub const Snapshot = struct {
     slot: usize = 0,
     live_len: usize = 0,
     running: usize = 0,
+    prefilling: usize = 0,
+    decoding: usize = 0,
     waiting: usize = 0,
     prefill_rate: f64 = 0,
     prefill_at: i96 = 0,
@@ -142,10 +147,13 @@ pub fn publish(h: *LaneHost) void {
     }
     h.st.decode_slots[slot].clearRetainingCapacity();
     h.st.decode_slots[slot].appendSlice(h.gpa, h.decoded.items) catch {};
+    const phases = @import("lane_host_load.zig").phaseCounts(h);
     h.st.snap = .{
         .slot = slot,
         .live_len = len,
         .running = h.admitted.items.len,
+        .prefilling = phases.prefilling,
+        .decoding = phases.decoding,
         .waiting = h.queued.items.len,
         .prefill_rate = h.st.prefill_rate,
         .prefill_at = h.st.prefill_at,
@@ -177,7 +185,7 @@ fn fillTotals(h: *LaneHost, out: *api.Status) void {
         if (!reported) continue; // no counter for it: its prompt stays out of the totals rather than guessed
         const prompt = job.request.prompt.len;
         total += prompt;
-        left += prompt -| job.stream.fill_at.load(.monotonic);
+        left += prompt -| @import("lane_host_mem_governor.zig").progress(h, job);
     }
     if (!filling) return;
     if (reported) {
@@ -188,11 +196,26 @@ fn fillTotals(h: *LaneHost, out: *api.Status) void {
     out.fill_run = if (run == 0) 1 else run;
 }
 
+/// Writes one decode trace line when `TF_LANE_TRACE` is open (no-op otherwise).
+pub fn traceDecoded(h: *LaneHost, job: *const LaneHost.Job, emitted: usize) void {
+    if (h.trace) |t| {
+        const now = t.now();
+        t.line(.{ .t0_ns = now, .t1_ns = now, .kind = .decode, .id = job.id, .stream = job.seq, .rows_from = job.delivered, .rows_to = emitted });
+    }
+}
+
 /// `job` has delivered through `emitted` rows now; marks older than the window drop.
 pub fn noteDecoded(h: *LaneHost, job: *LaneHost.Job, emitted: usize) void {
+    const n = emitted - job.delivered;
+    traceDecoded(h, job, emitted);
+    noteDecodedBatch(h, n, @intFromBool(job.delivered == 0 and n > 0));
+}
+
+/// `total` tokens delivered across a round (`firsts` of them a stream's first token); publishes once.
+pub fn noteDecodedBatch(h: *LaneHost, total: usize, firsts: usize) void {
+    if (total == 0) return;
     {
         const now = std.Io.Clock.awake.now(h.io).toNanoseconds();
-        if (h.trace) |t| t.line(.{ .t0_ns = now, .t1_ns = now, .kind = .decode, .id = job.id, .stream = job.seq, .rows_from = job.delivered, .rows_to = emitted });
         h.mutex.lockUncancelable(h.io);
         defer h.mutex.unlock(h.io);
         var keep: usize = 0;
@@ -202,9 +225,8 @@ pub fn noteDecoded(h: *LaneHost, job: *LaneHost.Job, emitted: usize) void {
             keep += 1;
         }
         h.decoded.shrinkRetainingCapacity(keep);
-        const n = emitted - job.delivered;
-        h.decoded.append(h.gpa, .{ .at = now, .tokens = n }) catch {};
-        @import("lane_host_load.zig").decoded(h, n, job.delivered == 0);
+        h.decoded.append(h.gpa, .{ .at = now, .tokens = total }) catch {};
+        h.load.decode += total -| firsts;
     }
     publish(h);
 }

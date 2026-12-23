@@ -5,6 +5,7 @@
 #include <cuda_pipeline.h>
 #include "exl3_decode.cuh"
 #include "common/row_stream.cuh"
+#include "inkling2/parts.cuh"
 
 namespace ink2o {
 
@@ -13,13 +14,7 @@ constexpr int kMaxQueries = 3;
 constexpr int kConvTaps = 4;
 constexpr int kMixCache = 10;  // tf_ink2_mix holds a row of up to kMixCache x blockDim columns in registers
 
-__device__ __forceinline__ float bf(uint16_t u) { return __uint_as_float(static_cast<uint32_t>(u) << 16); }
-__device__ __forceinline__ uint16_t tobf(float f) { return __bfloat16_as_ushort(__float2bfloat16_rn(f)); }
-__device__ __forceinline__ float bfr(float f) { return bf(tobf(f)); }
-__device__ __forceinline__ float warpSum(float v) {
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-    return v;
-}
+using ink2s::bf, ink2s::tobf, ink2s::bfr, ink2s::warpSum, ink2s::better;
 
 // Sums of N values over the block in a fixed order: warp shuffles, then warp 0 over the warps' partials.
 template <int N>
@@ -392,6 +387,7 @@ struct ConvArgs {
     uint16_t* out;          // bf16 [rows, C] (modes 0 and 2)
     const int4* segs;       // per stream (blockIdx.y): row0, rows, state slot; null: one stream, all rows
     float* hist;            // fp32 [rows, C]: each row's input as the state keeps it (null: none)
+    const unsigned long long* hists;  // per stream: its history's address, `hist` then a byte offset into each
     long long part_stride;
     long long state_stride;  // elements between the streams' states
     int parts, x_bf16, round_in, heads, C, rows, mode;  // mode 0: out = y; 1: resid = base + bf16(y); 2: resid + bf16(y)
@@ -404,6 +400,8 @@ extern "C" __global__ void __launch_bounds__(128) tf_ink2_conv(const ConvArgs a)
     const int4 sg = a.segs ? a.segs[blockIdx.y] : make_int4(0, a.rows, 0, 0);
     if (c >= C || r0 >= sg.y) return;
     float* state = a.state + sg.z * a.state_stride;
+    float* const hist = a.hists ? reinterpret_cast<float*>(a.hists[blockIdx.y] + reinterpret_cast<size_t>(a.hist)) : a.hist;
+    const int hist_t0 = a.hists ? sg.x : 0;  // a stream's own history counts its rows from its first
     const auto input = [&](int t) {
         const size_t at = static_cast<size_t>(t) * C + c;
         float x = a.x_bf16 ? bf(static_cast<const uint16_t*>(a.x)[at]) : static_cast<const float*>(a.x)[at];
@@ -417,7 +415,7 @@ extern "C" __global__ void __launch_bounds__(128) tf_ink2_conv(const ConvArgs a)
         const size_t at = static_cast<size_t>(t) * C + c;
         const float x = input(t);
         float y;
-        if (a.hist) a.hist[at] = x;
+        if (hist) hist[static_cast<size_t>(t - hist_t0) * C + c] = x;
         if (a.dyn) {
             const float* d = a.dyn + (static_cast<size_t>(t) * a.heads + hd) * kConvTaps;
             y = (bf(a.w[c]) + d[0]) * x + (bf(a.w[C + c]) + d[1]) * h2;
@@ -442,7 +440,7 @@ extern "C" __global__ void __launch_bounds__(128) tf_ink2_conv(const ConvArgs a)
     state[C + c] = last ? h1 : input(end - 2);
     state[2 * C + c] = last ? h2 : input(end - 1);
 }
-
+#include "conv_v2.cuh"
 // A conv site of every slot: slot 0's state, its C, and byte offsets of its rows in a hist and in a slot's backup.
 struct RewindSite {
     float* state;
@@ -472,12 +470,6 @@ extern "C" __global__ void tf_ink2_softcap(float* __restrict__ x, long long n, f
     const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) x[i] = tanhf(x[i] / cap) * cap;
 }
-
-namespace ink2o {
-
-__device__ __forceinline__ bool better(float v, int i, float bv, int bi) { return v > bv || (v == bv && i < bi); }
-
-}  // namespace ink2o
 
 // Each row's greedy pick over its first n fp32 columns: the largest value, the lowest id among equals, plus base.
 extern "C" __global__ void __launch_bounds__(1024) tf_ink2_top1(const float* __restrict__ x, long long stride, int n,
@@ -526,27 +518,6 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ink2_top1(const float* __r
     }
 }
 
-namespace ink2r {
-
-// sample.cu's keys, unchanged: a draft raced with them lands on the token a keyed draw at that position would take
-__device__ __forceinline__ unsigned long long mix(unsigned long long x) {
-    x ^= x >> 30;
-    x *= 0xBF58476D1CE4E5B9ull;
-    x ^= x >> 27;
-    x *= 0x94D049BB133111EBull;
-    return x ^ (x >> 31);
-}
-
-__device__ __forceinline__ float race_uniform(unsigned long long seed, unsigned pos, unsigned id) {
-    unsigned long long x = mix(seed + 0x9E3779B97F4A7C15ull);
-    x = mix(x ^ (static_cast<unsigned long long>(pos) * 0xD1B54A32D192ED03ull));
-    x = mix(x ^ static_cast<unsigned long long>(id));
-    const float u = (static_cast<float>(static_cast<unsigned>(x >> 40)) + 0.5f) * (1.0f / 16777216.0f);
-    return fminf(u, __uint_as_float(0x3F7FFFFFu));
-}
-
-}  // namespace ink2r
-
 // One fp32 row's Gumbel race at `pos` under sample.cu's keys (ids base + i): the best score and its id.
 extern "C" __global__ void __launch_bounds__(1024) tf_ink2_race1(const float* __restrict__ x, int n, int base,
                                                                  unsigned long long seed, float inv_t, unsigned pos,
@@ -557,7 +528,7 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ink2_race1(const float* __
     float bv = -INFINITY;
     int bi = 0x7fffffff;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        const float v = bfr(x[i]) * inv_t - logf(-logf(ink2r::race_uniform(seed, pos, static_cast<unsigned>(base + i))));
+        const float v = bfr(x[i]) * inv_t - logf(-logf(ink2s::race_uniform(seed, pos, static_cast<unsigned>(base + i))));
         if (better(v, i, bv, bi)) {
             bv = v;
             bi = i;

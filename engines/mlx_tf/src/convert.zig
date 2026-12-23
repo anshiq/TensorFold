@@ -9,6 +9,7 @@
 const std = @import("std");
 const st = @import("safetensors.zig");
 const model_mod = @import("model.zig");
+const convert_out = @import("convert_out.zig");
 
 const nowMs = model_mod.nowMs;
 
@@ -43,14 +44,7 @@ pub const ConvertStats = struct {
     elapsed_ms: f64 = 0,
 };
 
-const OutTensor = struct {
-    name: []const u8,
-    dtype_str: []const u8,
-    shape: [6]usize = @splat(0),
-    rank: usize = 0,
-    data: []u8,
-    owned: bool = true,
-};
+const OutTensor = convert_out.OutTensor;
 
 inline fn bf16ToF32(bits: u16) f32 {
     return @bitCast(@as(u32, bits) << 16);
@@ -252,13 +246,7 @@ pub fn convertModel(a: std.mem.Allocator, src_dir: []const u8, dst_dir: []const 
     }.lt);
 
     var out_tensors: std.ArrayList(OutTensor) = .empty;
-    defer {
-        for (out_tensors.items) |ot| {
-            a.free(ot.name);
-            if (ot.owned) a.free(ot.data);
-        }
-        out_tensors.deinit(a);
-    }
+    defer convert_out.deinitAll(a, &out_tensors);
 
     var stats = ConvertStats{};
     const q = dispatch_get_global_queue(0, 0);
@@ -289,12 +277,13 @@ pub fn convertModel(a: std.mem.Allocator, src_dir: []const u8, dst_dir: []const 
             const groups = cols / opts.group_size;
             const words_per_row = (cols / 32) * opts.bits;
 
+            var own_bufs = true;
             const codes_buf = try a.alloc(u8, rows * words_per_row * 4);
-            errdefer a.free(codes_buf);
+            errdefer if (own_bufs) a.free(codes_buf);
             const scales_buf = try a.alloc(u8, rows * groups * 2);
-            errdefer a.free(scales_buf);
+            errdefer if (own_bufs) a.free(scales_buf);
             const biases_buf = try a.alloc(u8, rows * groups * 2);
-            errdefer a.free(biases_buf);
+            errdefer if (own_bufs) a.free(biases_buf);
 
             var job = RowQuantJob{
                 .t = t,
@@ -314,33 +303,14 @@ pub fn convertModel(a: std.mem.Allocator, src_dir: []const u8, dst_dir: []const 
             var sb_shape = t.shape;
             sb_shape[t.rank - 1] = groups;
 
-            try out_tensors.append(a, .{
-                .name = try std.fmt.allocPrint(a, "{s}.weight", .{base}),
-                .dtype_str = "U32",
-                .shape = w_shape,
-                .rank = t.rank,
-                .data = codes_buf,
-                .owned = true,
-            });
-            try out_tensors.append(a, .{
-                .name = try std.fmt.allocPrint(a, "{s}.scales", .{base}),
-                .dtype_str = "BF16",
-                .shape = sb_shape,
-                .rank = t.rank,
-                .data = scales_buf,
-                .owned = true,
-            });
-            try out_tensors.append(a, .{
-                .name = try std.fmt.allocPrint(a, "{s}.biases", .{base}),
-                .dtype_str = "BF16",
-                .shape = sb_shape,
-                .rank = t.rank,
-                .data = biases_buf,
-                .owned = true,
-            });
+            const out_bytes = codes_buf.len + scales_buf.len + biases_buf.len;
+            own_bufs = false;
+            try convert_out.commitQuantized(a, &out_tensors, base, t.rank, w_shape, sb_shape, codes_buf, scales_buf, biases_buf);
             stats.tensors_quantized += 1;
-            stats.bytes_out += codes_buf.len + scales_buf.len + biases_buf.len;
+            stats.bytes_out += out_bytes;
         } else {
+            var key_owned = true;
+            errdefer if (key_owned) a.free(norm_key);
             // Preserve unquantized tensor (applying Qwen3.5/3.8 sanitization if raw HF)
             var shape = t.shape;
             if (std.mem.indexOf(u8, norm_key, "conv1d.weight") != null and t.rank == 3 and t.shape[2] != 1) {
@@ -352,26 +322,16 @@ pub fn convertModel(a: std.mem.Allocator, src_dir: []const u8, dst_dir: []const 
                 const buf = try a.alloc(u8, n * 2);
                 const dst = @as([*]u16, @ptrCast(@alignCast(buf.ptr)))[0..n];
                 for (0..n) |i| dst[i] = f32ToBf16(readElemF32(t, i) + 1.0);
-                try out_tensors.append(a, .{
-                    .name = norm_key,
-                    .dtype_str = "BF16",
-                    .shape = shape,
-                    .rank = t.rank,
-                    .data = buf,
-                    .owned = true,
-                });
-                stats.bytes_out += buf.len;
+                const out_len = buf.len;
+                key_owned = false;
+                try convert_out.commitOwned(a, &out_tensors, norm_key, "BF16", shape, t.rank, buf);
+                stats.bytes_out += out_len;
             } else {
                 const buf = try a.dupe(u8, t.bytes);
-                try out_tensors.append(a, .{
-                    .name = norm_key,
-                    .dtype_str = dtypeName(t.dtype),
-                    .shape = shape,
-                    .rank = t.rank,
-                    .data = buf,
-                    .owned = true,
-                });
-                stats.bytes_out += buf.len;
+                const out_len = buf.len;
+                key_owned = false;
+                try convert_out.commitOwned(a, &out_tensors, norm_key, dtypeName(t.dtype), shape, t.rank, buf);
+                stats.bytes_out += out_len;
             }
         }
     }
@@ -414,9 +374,7 @@ pub fn convertModel(a: std.mem.Allocator, src_dir: []const u8, dst_dir: []const 
             for (out_tensors.items[rng.s..rng.e]) |ot| {
                 if (!first_entry) try idx_json.append(a, ',');
                 first_entry = false;
-                const entry = try std.fmt.allocPrint(a, "\"{s}\":\"{s}\"", .{ ot.name, fname });
-                defer a.free(entry);
-                try idx_json.appendSlice(a, entry);
+                try appendWeightMapEntry(a, &idx_json, ot.name, fname);
             }
         }
         try idx_json.appendSlice(a, "}}\n");
@@ -468,15 +426,31 @@ pub fn convertModel(a: std.mem.Allocator, src_dir: []const u8, dst_dir: []const 
     return stats;
 }
 
-fn writeSafetensorsShard(a: std.mem.Allocator, path: []const u8, tensors: []const OutTensor) !void {
+/// Appends `s` as a quoted JSON string with quotes, backslashes, and control bytes escaped.
+fn appendJsonString(a: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+    var w: std.Io.Writer.Allocating = .init(a);
+    defer w.deinit();
+    std.json.Stringify.encodeJsonString(s, .{}, &w.writer) catch return error.OutOfMemory;
+    try out.appendSlice(a, w.written());
+}
+
+fn appendWeightMapEntry(a: std.mem.Allocator, out: *std.ArrayList(u8), name: []const u8, fname: []const u8) !void {
+    try appendJsonString(a, out, name);
+    try out.append(a, ':');
+    try appendJsonString(a, out, fname);
+}
+
+fn buildSafetensorsHeader(a: std.mem.Allocator, tensors: []const OutTensor) !std.ArrayList(u8) {
     var hdr: std.ArrayList(u8) = .empty;
-    defer hdr.deinit(a);
+    errdefer hdr.deinit(a);
     try hdr.appendSlice(a, "{\"__metadata__\":{\"format\":\"mlx_tf\"}");
 
     var offset: usize = 0;
     for (tensors) |ot| {
         const end_off = offset + ot.data.len;
-        const pre = try std.fmt.allocPrint(a, ",\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ ot.name, ot.dtype_str });
+        try hdr.append(a, ',');
+        try appendJsonString(a, &hdr, ot.name);
+        const pre = try std.fmt.allocPrint(a, ":{{\"dtype\":\"{s}\",\"shape\":[", .{ot.dtype_str});
         defer a.free(pre);
         try hdr.appendSlice(a, pre);
         for (0..ot.rank) |di| {
@@ -493,6 +467,12 @@ fn writeSafetensorsShard(a: std.mem.Allocator, path: []const u8, tensors: []cons
     try hdr.append(a, '}');
     // Pad header with spaces to 8-byte alignment for fast mmap alignment
     while (hdr.items.len % 8 != 0) try hdr.append(a, ' ');
+    return hdr;
+}
+
+fn writeSafetensorsShard(a: std.mem.Allocator, path: []const u8, tensors: []const OutTensor) !void {
+    var hdr = try buildSafetensorsHeader(a, tensors);
+    defer hdr.deinit(a);
 
     const zpath = try a.dupeSentinel(u8, path, 0);
     defer a.free(zpath);
@@ -506,5 +486,71 @@ fn writeSafetensorsShard(a: std.mem.Allocator, path: []const u8, tensors: []cons
     try writeAllFd(fd, hdr.items);
     for (tensors) |ot| {
         if (ot.data.len > 0) try writeAllFd(fd, ot.data);
+    }
+}
+
+test "safetensors shard writer preserves JSON tensor keys" {
+    if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(dir);
+    const path = try std.fs.path.join(a, &.{ dir, "out.safetensors" });
+    defer a.free(path);
+    var payload = [_]u8{7};
+    for ([_][]const u8{ "plain", "quote\"key", "back\\slash", "line\nbreak" }) |name| {
+        const tensor = OutTensor{
+            .name = name,
+            .dtype_str = "U8",
+            .shape = .{ 1, 0, 0, 0, 0, 0 },
+            .rank = 1,
+            .data = &payload,
+            .owned = false,
+        };
+        try writeSafetensorsShard(a, path, &.{tensor});
+        const bytes = try tmp.dir.readFileAlloc(std.testing.io, "out.safetensors", a, .unlimited);
+        defer a.free(bytes);
+        const header_len: usize = @intCast(std.mem.readInt(u64, bytes[0..8], .little));
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, bytes[8..][0..header_len], .{});
+        defer parsed.deinit();
+        const entry = parsed.value.object.get(name) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(i64, 1), entry.object.get("shape").?.array.items[0].integer);
+        try std.testing.expectEqual(@as(u8, 7), bytes[8 + header_len]);
+    }
+}
+
+test "safetensors header and weight map escape JSON tensor keys" {
+    const a = std.testing.allocator;
+    var payload = [_]u8{7};
+    const names = [_][]const u8{ "plain", "quote\"key", "back\\slash", "line\nbreak" };
+    var idx_json: std.ArrayList(u8) = .empty;
+    defer idx_json.deinit(a);
+    try idx_json.append(a, '{');
+    for (names, 0..) |name, i| {
+        const tensor = OutTensor{
+            .name = name,
+            .dtype_str = "U8",
+            .shape = .{ 1, 0, 0, 0, 0, 0 },
+            .rank = 1,
+            .data = &payload,
+            .owned = false,
+        };
+        var hdr = try buildSafetensorsHeader(a, &.{tensor});
+        defer hdr.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), hdr.items.len % 8);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, hdr.items, .{});
+        defer parsed.deinit();
+        const entry = parsed.value.object.get(name) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(i64, 1), entry.object.get("shape").?.array.items[0].integer);
+        if (i > 0) try idx_json.append(a, ',');
+        try appendWeightMapEntry(a, &idx_json, name, "model-00001-of-00001.safetensors");
+    }
+    try idx_json.append(a, '}');
+    var parsed_idx = try std.json.parseFromSlice(std.json.Value, a, idx_json.items, .{});
+    defer parsed_idx.deinit();
+    for (names) |name| {
+        const got = parsed_idx.value.object.get(name) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("model-00001-of-00001.safetensors", got.string);
     }
 }

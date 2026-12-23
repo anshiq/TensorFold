@@ -15,17 +15,21 @@ test "Draft frames: a grown tree's node budget past the block (TF_DRAFT_NODES) s
     var ctx: q.draft.Ctx = .{ .ring = .{ .d = undefined, .ptr = 0x1000, .len = 1 }, .begin = 0, .end = 100 };
     var refs = [_]*q.draft.Ctx{&ctx};
     var items = [_]lanes.drafter.Hold{.{ .stream = @ptrFromInt(0x1000), .pending = 1, .position = 101, .depth = 15 }};
-    try F.stage(c, &items, &refs, &storage);
+    const plain = try q.draft.tree.nodes();
+    try F.stage(c, plain, &items, &refs, &storage);
     items[0].depth = 16;
-    try std.testing.expectError(error.BadDraftFrame, F.stage(c, &items, &refs, &storage));
+    try std.testing.expectError(error.BadDraftFrame, F.stage(c, plain, &items, &refs, &storage));
     _ = setenv("TF_DRAFT_NODES", "24", 1);
     defer _ = unsetenv("TF_DRAFT_NODES");
+    // the budget is the drafter's, read as Draft.init reads it; staging no longer rereads the environment
+    const grown = try q.draft.tree.nodes();
     items[0].depth = 24;
-    try F.stage(c, &items, &refs, &storage);
+    try std.testing.expectError(error.BadDraftFrame, F.stage(c, plain, &items, &refs, &storage));
+    try F.stage(c, grown, &items, &refs, &storage);
     items[0].depth = 25;
-    try std.testing.expectError(error.BadDraftFrame, F.stage(c, &items, &refs, &storage));
+    try std.testing.expectError(error.BadDraftFrame, F.stage(c, grown, &items, &refs, &storage));
     items[0].depth = 24;
-    try std.testing.expectError(error.BadDraftFrame, F.stage(config(), &items, &refs, &storage));
+    try std.testing.expectError(error.BadDraftFrame, F.stage(config(), grown, &items, &refs, &storage));
 }
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
@@ -52,6 +56,7 @@ test "Draft frames: a common frame stages each stream's own ring positions and p
     try std.testing.expect(@hasDecl(q.draft, "frame"));
     if (comptime @hasDecl(q.draft, "frame")) {
         const F = q.draft.frame;
+        const nodes = try q.draft.tree.nodes();
         var storage: [F.stagedLen(2)]u8 align(8) = undefined;
         var contexts: [128]q.draft.Ctx = undefined;
         var refs: [128]*q.draft.Ctx = undefined;
@@ -61,7 +66,7 @@ test "Draft frames: a common frame stages each stream's own ring positions and p
             ref.* = ctx;
             it.* = .{ .stream = @ptrFromInt(0x1000 + i * @alignOf(lanes.Stream)), .pending = @intCast(i), .position = 2049 + i, .depth = 7 };
         }
-        try F.stage(config(), &items, &refs, &storage);
+        try F.stage(config(), nodes, &items, &refs, &storage);
         const ids = std.mem.bytesAsSlice(u32, storage[0 .. 128 * 8 * 4]);
         const segments = F.segments(&storage);
         for (items, contexts, segments[0..128], 0..) |it, ctx, sg, i| {
@@ -72,12 +77,12 @@ test "Draft frames: a common frame stages each stream's own ring positions and p
             try std.testing.expectEqual(@as(i64, @intCast(ctx.end)), sg.position);
         }
         items[127].position -= 1;
-        try std.testing.expectError(error.DraftContextBehind, F.stage(config(), &items, &refs, &storage));
+        try std.testing.expectError(error.DraftContextBehind, F.stage(config(), nodes, &items, &refs, &storage));
         items[127].position += 1;
         refs[127] = refs[0];
         items[127].position = items[0].position;
-        try std.testing.expectError(error.OverlappingDraftContexts, F.stage(config(), &items, &refs, &storage));
-        try std.testing.expectError(error.BadDraftFrame, F.stage(config(), &.{}, &.{}, &storage));
+        try std.testing.expectError(error.OverlappingDraftContexts, F.stage(config(), nodes, &items, &refs, &storage));
+        try std.testing.expectError(error.BadDraftFrame, F.stage(config(), nodes, &.{}, &.{}, &storage));
     }
 }
 
@@ -413,7 +418,7 @@ test "Draft frames: combined target rows above capacity refuse before even settl
     e.kv8 = false;
     e.g = .{ .hidden = 256, .intermediate = 256, .layers = 1, .vocab = 256, .k_heads = 1, .v_heads = 1, .q_heads = 2, .kv_heads = 1, .eps = 1e-6, .tied = true, .context = 256, .linear = @splat(true) };
     e.geo = .{ .hid = 256, .nk = 1, .nv = 1, .qh = 1, .kvh = 1, .nl = 1 };
-    e.keeps = .{ .apply = function(&driver, 10), .apply_pend = function(&driver, 10), .conv = function(&driver, 10), .compact = function(&driver, 10) };
+    e.keeps = .{ .apply = function(&driver, 10), .apply_pend = function(&driver, 10), .conv = function(&driver, 10), .compact = function(&driver, 10), .apply_table = function(&driver, 10), .apply_pend_table = function(&driver, 10), .conv_table = function(&driver, 10) };
     const b: cuda.DeviceBuffer = .{ .d = &driver, .ptr = 1, .len = 1 << 20 };
     var caches: [2]q.engine.Cache = @splat(.{ .state = b, .kv = b, .log = b, .cap = 256, .len = 2, .logits = &.{} });
     caches[0].last = .{ .start = 0, .rows = 2 };
@@ -440,7 +445,7 @@ test "Draft frames: an unsupported prompt geometry is refused at admission" {
     e.kv8 = false;
     e.g = .{ .hidden = 256, .intermediate = 256, .layers = 1, .vocab = 256, .k_heads = 1, .v_heads = 1, .q_heads = 1, .kv_heads = 1, .eps = 1e-6, .tied = true, .context = 256, .linear = @splat(true) };
     e.geo = .{ .hid = 256, .nk = 1, .nv = 1, .qh = 1, .kvh = 1, .nl = 1 };
-    e.keeps = .{ .apply = function(&driver, 10), .apply_pend = function(&driver, 10), .conv = function(&driver, 10), .compact = function(&driver, 10) };
+    e.keeps = .{ .apply = function(&driver, 10), .apply_pend = function(&driver, 10), .conv = function(&driver, 10), .compact = function(&driver, 10), .apply_table = function(&driver, 10), .apply_pend_table = function(&driver, 10), .conv_table = function(&driver, 10) };
     const b: cuda.DeviceBuffer = .{ .d = &driver, .ptr = 1, .len = 1 << 20 };
     var caches: [1]q.engine.Cache = @splat(.{ .state = b, .kv = b, .log = b, .cap = 256, .len = 2, .logits = &.{} });
     const ids: [129]u32 = @splat(1);
@@ -477,7 +482,7 @@ test "Draft frames: the geometry refusal precedes the request's own state" {
     e.kv8 = false;
     e.g = .{ .hidden = 256, .intermediate = 256, .layers = 1, .vocab = 256, .k_heads = 1, .v_heads = 1, .q_heads = 1, .kv_heads = 1, .eps = 1e-6, .tied = true, .context = 256, .linear = @splat(true) };
     e.geo = .{ .hid = 256, .nk = 1, .nv = 1, .qh = 1, .kvh = 1, .nl = 1 };
-    e.keeps = .{ .apply = function(&driver, 10), .apply_pend = function(&driver, 10), .conv = function(&driver, 10), .compact = function(&driver, 10) };
+    e.keeps = .{ .apply = function(&driver, 10), .apply_pend = function(&driver, 10), .conv = function(&driver, 10), .compact = function(&driver, 10), .apply_table = function(&driver, 10), .apply_pend_table = function(&driver, 10), .conv_table = function(&driver, 10) };
     const b: cuda.DeviceBuffer = .{ .d = &driver, .ptr = 1, .len = 1 << 20 };
     var caches: [1]q.engine.Cache = @splat(.{ .state = b, .kv = b, .log = b, .cap = 256, .len = 2, .logits = &.{} });
     caches[0].last = .{ .start = 0, .rows = 2 };

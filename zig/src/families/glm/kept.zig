@@ -35,7 +35,7 @@ pub fn save(sl: *Slots, i: u32, at: u32, id: u32, home: bool) !*snapshot.Snap {
     errdefer buf.deinit();
     const snap = try sl.gpa.create(snapshot.Snap);
     errdefer sl.gpa.destroy(snap);
-    snap.* = .{ .id = if (id != 0) id else sl.next_snap, .at = at, .buf = buf, .bytes = n, .home = if (home) i else null, .used = stamp(sl) };
+    snap.* = .{ .id = if (id != 0) id else sl.next_snap, .at = at, .buf = buf, .bytes = n, .home = if (home) i else null, .used = stamp(sl), .activation = sl.e.c.activation };
     try copySnap(sl, slot, snap, true);
     try sl.snaps.put(sl.gpa, snap.id, snap);
     sl.next_snap = @max(sl.next_snap, snap.id + 1);
@@ -47,6 +47,7 @@ pub fn save(sl: *Slots, i: u32, at: u32, id: u32, home: bool) !*snapshot.Snap {
 pub fn restore(sl: *Slots, i: u32, id: u32) !void {
     const slot = try sl.slotAt(i);
     const snap = sl.snaps.get(id) orelse return error.SnapshotOutOfStep;
+    if (snap.activation != sl.e.c.activation) return error.SnapshotDtypeMismatch;
     if (slot.s.pos != 0 or snap.at >= slot.prompt_len or snap.stale) return error.SnapshotOutOfStep;
     if (snap.home != i) overwrite(sl, i, 0); // another slot's prefixes, the pool's held blocks or a whole state's, copied over every one of this slot's
     try copySnap(sl, slot, snap, false);
@@ -87,7 +88,7 @@ pub fn copyOut(sl: *Slots, i: u32, at: u32, ids: *std.ArrayList(u32), gpa: std.m
     try ids.ensureUnusedCapacity(gpa, n); // an id is recorded once its copy is made, so a pair's ranks never disagree
     it = sl.snaps.valueIterator();
     while (it.next()) |snap| if (snap.*.home == i and snap.*.at > at and !snap.*.stale) {
-        if (!g.f(g.ctx, snap.*, snapshot.bytes(&sl.e.c, snap.*.at, false) - snap.*.bytes)) continue;
+        if (!g.f(g.ctx, snap.*, snapshot.bytes(&sl.e.c, snap.*.at, false) - (snap.*.bytes - snap.*.dflashBytes()))) continue;
         try whole(sl, snap.*);
         ids.appendAssumeCapacity(snap.*.id);
     };
@@ -119,7 +120,7 @@ fn whole(sl: *Slots, snap: *snapshot.Snap) !void {
     snap.buf.deinit();
     snap.buf = buf;
     if (snap.follow) |f| f.join(f.ctx, buf);
-    snap.bytes = n;
+    snap.bytes = n + snap.dflashBytes();
     snap.home = null;
     std.log.info("glm: a kept state of {d} tokens copied its prefixes out of slot {d} before the slot wrote below it ({d} MiB more)", .{ snap.at, home, (n - snapshot.bytes(&sl.e.c, snap.at, true)) >> 20 });
 }
@@ -157,7 +158,7 @@ pub fn readSnap(sl: *Slots, id: u32, at: u32, file: [:0]const u8) !*snapshot.Sna
     errdefer buf.deinit();
     const snap = try sl.gpa.create(snapshot.Snap);
     errdefer sl.gpa.destroy(snap);
-    snap.* = .{ .id = id, .at = at, .buf = buf, .bytes = n };
+    snap.* = .{ .id = id, .at = at, .buf = buf, .bytes = n, .activation = sl.e.c.activation };
     try snapshot.readFile(snap, file);
     try sl.snaps.put(sl.gpa, id, snap);
     sl.next_snap = @max(sl.next_snap, id + 1);
@@ -172,7 +173,7 @@ pub fn blank(sl: *Slots, at: u32) !*snapshot.Snap {
     errdefer buf.deinit();
     const snap = try sl.gpa.create(snapshot.Snap);
     errdefer sl.gpa.destroy(snap);
-    snap.* = .{ .id = sl.next_snap, .at = at, .buf = buf, .bytes = n };
+    snap.* = .{ .id = sl.next_snap, .at = at, .buf = buf, .bytes = n, .activation = sl.e.c.activation };
     try sl.snaps.put(sl.gpa, snap.id, snap);
     sl.next_snap += 1;
     enroll(sl, snap);
@@ -186,6 +187,10 @@ pub fn drop(sl: *Slots, id: u32) void {
 }
 
 pub fn freeSnap(gpa: std.mem.Allocator, snap: *snapshot.Snap) void {
+    if (snap.dflash) |d| {
+        if (snap.follow) |f| f.leave(f.ctx, d.buf);
+        d.buf.deinit();
+    }
     if (snap.follow) |f| f.leave(f.ctx, snap.buf);
     snap.buf.deinit();
     gpa.destroy(snap);
@@ -199,6 +204,7 @@ fn enroll(sl: *Slots, snap: *snapshot.Snap) void {
 }
 
 fn copySnap(sl: *Slots, slot: *Slot, snap: *snapshot.Snap, into: bool) !void {
+    if (snap.activation != sl.e.c.activation) return error.SnapshotDtypeMismatch;
     try sl.flush();
     const pool = mtl.objc.Pool.push();
     defer pool.pop();

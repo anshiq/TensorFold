@@ -1,6 +1,3 @@
-//! TensorFold `mlx_tf` C ABI exported by `libmlxtf.dylib`.
-//! Allows Python, Swift, Rust, and C applications to drive bare-Metal LLM inference directly
-//! with zero IPC and zero Apple MLX dependency.
 const std = @import("std");
 const mtl = @import("metal4.zig");
 const model_mod = @import("model.zig");
@@ -15,6 +12,8 @@ const srv_mod = @import("server.zig");
 const conv_mod = @import("convert.zig");
 const tfq3_conv = @import("tfq3_convert.zig");
 const vision_mod = @import("vision.zig");
+const pcache_mod = @import("prefix_cache.zig");
+const safety = @import("c_api_safety.zig");
 comptime {
     _ = @import("c_api_generate.zig"); // its exports are part of the C API
 }
@@ -77,6 +76,7 @@ pub const MlxTfEngine = struct {
     cross_dec: ?cross_mod.CrossModelDecoder = null,
     copy_dec: spec_mod.AdaptiveSpecDecoder,
     fork_engine: ?batch_mod.ForkBatchEngine = null,
+    prefix_cache: ?pcache_mod.HybridPrefixCache = null,
     vision: ?vision_mod.VisionEncoder = null,
     max_streams: usize,
     device_cstr: [128]u8 = @splat(0),
@@ -90,7 +90,7 @@ fn cSliceOpt(ptr: ?[*:0]const u8) ?[]const u8 {
 }
 
 pub export fn mlxtf_load(
-    model_dir_c: [*:0]const u8,
+    model_dir_c: ?[*:0]const u8,
     dflash_dir_c: ?[*:0]const u8,
     cross_draft_dir_c: ?[*:0]const u8,
     max_context: u32,
@@ -99,8 +99,62 @@ pub export fn mlxtf_load(
     return mlxtf_load_ex(model_dir_c, dflash_dir_c, cross_draft_dir_c, max_context, max_streams, 0, 0);
 }
 
+const LiveLoadHooks = struct {
+    pub fn initContext(_: @This(), n: usize) !mtl.Context {
+        return mtl.Context.init(n);
+    }
+    pub fn loadTokenizer(_: @This(), a: std.mem.Allocator, dir: []const u8) !Tokenizer {
+        return Tokenizer.load(a, dir);
+    }
+    pub fn initModel(_: @This(), a: std.mem.Allocator, ctx: *mtl.Context, dir: []const u8, ctx_len: u32, capture: bool) !Model {
+        return Model.init(a, ctx, dir, .{ .max_context = ctx_len, .capture_taps = capture });
+    }
+    pub fn archName(_: @This(), m: *const Model) []const u8 {
+        return @tagName(m.c.arch);
+    }
+    pub fn isErgo(_: @This(), m: *const Model) bool {
+        return m.c.arch == .ergo;
+    }
+    pub fn initCopyDec(_: @This(), a: std.mem.Allocator, cap: usize) !spec_mod.AdaptiveSpecDecoder {
+        return spec_mod.AdaptiveSpecDecoder.init(a, cap);
+    }
+    pub fn initErgoDspark(_: @This(), a: std.mem.Allocator, ctx: *mtl.Context, m: *Model, dir: []const u8) !ergo_dspark_mod.ErgoDspark {
+        return ergo_dspark_mod.ErgoDspark.init(a, ctx, m, dir, .{});
+    }
+    pub fn initErgoDsparkDec(_: @This(), a: std.mem.Allocator, ed: *ergo_dspark_mod.ErgoDspark) ergo_dspark_mod.ErgoDsparkDecoder {
+        return ergo_dspark_mod.ErgoDsparkDecoder.init(a, ed);
+    }
+    pub fn initDflash(_: @This(), a: std.mem.Allocator, ctx: *mtl.Context, m: *Model, dir: []const u8) !draft_mod.Drafter {
+        return draft_mod.Drafter.init(a, ctx, m, dir);
+    }
+    pub fn initDflashDec(_: @This(), a: std.mem.Allocator, d: *draft_mod.Drafter, k: u32) !draft_mod.HybridDFlashDecoder {
+        return draft_mod.HybridDFlashDecoder.init(a, d, k);
+    }
+    pub fn initCrossModel(_: @This(), a: std.mem.Allocator, ctx: *mtl.Context, dir: []const u8, ctx_len: u32) !Model {
+        return Model.init(a, ctx, dir, .{ .max_context = ctx_len });
+    }
+    pub fn initCrossDec(_: @This(), a: std.mem.Allocator, m: *Model, cm: *Model, k: u32) !cross_mod.CrossModelDecoder {
+        return cross_mod.CrossModelDecoder.init(a, m, cm, k);
+    }
+    pub fn tryInitVision(_: @This(), a: std.mem.Allocator, ctx: *mtl.Context, dir: []const u8) ?vision_mod.VisionEncoder {
+        return vision_mod.VisionEncoder.tryInit(a, ctx, dir) catch null;
+    }
+    pub fn tryInitPrefixCache(_: @This(), a: std.mem.Allocator, m: *Model, tok: *Tokenizer) ?pcache_mod.HybridPrefixCache {
+        const raw: ?[]const u8 = if (getenv("MLX_TF_PREFIX_CACHE")) |p| std.mem.span(p) else null;
+        if (!safety.prefixCacheEnvEnabled(raw)) return null;
+        if (m.c.arch == .nemotron_h or m.c.arch == .ergo or m.c.is_lfm) return null;
+        var im_end_id: u32 = 0;
+        if (tok.encode(a, tok.turnEndToken())) |ids| {
+            defer a.free(ids);
+            if (ids.len == 1) im_end_id = ids[0];
+        } else |_| {}
+        const cache_slots: usize = if (m.w.total_bytes > 8 * 1024 * 1024 * 1024) 4 else 8;
+        return pcache_mod.HybridPrefixCache.init(a, m, cache_slots, im_end_id) catch null;
+    }
+};
+
 pub export fn mlxtf_load_ex(
-    model_dir_c: [*:0]const u8,
+    model_dir_c: ?[*:0]const u8,
     dflash_dir_c: ?[*:0]const u8,
     cross_draft_dir_c: ?[*:0]const u8,
     max_context: u32,
@@ -109,7 +163,7 @@ pub export fn mlxtf_load_ex(
     keep_bf16: u8,
 ) callconv(.c) ?*MlxTfEngine {
     const a = std.heap.smp_allocator;
-    const model_dir = std.mem.span(model_dir_c);
+    const model_dir = std.mem.span(model_dir_c orelse return null);
     const dflash_dir = cSliceOpt(dflash_dir_c);
     const cross_dir = cSliceOpt(cross_draft_dir_c);
 
@@ -132,74 +186,22 @@ pub export fn mlxtf_load_ex(
         }
     };
 
-    const eng = a.create(MlxTfEngine) catch return null;
-    errdefer a.destroy(eng);
-
-    var ctx = mtl.Context.init(1024) catch return null;
-    if (force_simd != 0) ctx.force_simd = true;
-    eng.* = .{
-        .a = a,
-        .ctx = ctx,
-        .tok = undefined,
-        .model = undefined,
-        .copy_dec = undefined,
-        .max_streams = @max(1, @min(@as(usize, if (max_streams == 0) 16 else max_streams), batch_mod.max_streams)),
-    };
-    errdefer eng.ctx.deinit();
-
-    const dname = eng.ctx.deviceName();
-    const dn = @min(dname.len, eng.device_cstr.len - 1);
-    @memcpy(eng.device_cstr[0..dn], dname[0..dn]);
-
-    eng.tok = Tokenizer.load(a, model_dir) catch return null;
-    errdefer eng.tok.deinit();
-
-    const ctx_len = if (max_context == 0) 8192 else max_context;
-    eng.model = Model.init(a, &eng.ctx, model_dir, .{
-        .max_context = ctx_len,
-        .capture_taps = (dflash_dir != null),
-    }) catch return null;
-    errdefer eng.model.deinit();
-
-    const aname = @tagName(eng.model.c.arch);
-    const an = @min(aname.len, eng.arch_cstr.len - 1);
-    @memcpy(eng.arch_cstr[0..an], aname[0..an]);
-
-    eng.copy_dec = spec_mod.AdaptiveSpecDecoder.init(a, 127) catch return null;
-    errdefer eng.copy_dec.deinit();
-
-    if (dflash_dir) |dd| {
-        if (eng.model.c.arch == .ergo) {
-            eng.ergo_dspark = ergo_dspark_mod.ErgoDspark.init(a, &eng.ctx, &eng.model, dd, .{}) catch return null;
-            eng.ergo_dspark_dec = ergo_dspark_mod.ErgoDsparkDecoder.init(a, &eng.ergo_dspark.?);
-        } else {
-            eng.dflash = draft_mod.Drafter.init(a, &eng.ctx, &eng.model, dd) catch return null;
-            eng.dflash_dec = draft_mod.HybridDFlashDecoder.init(a, &eng.dflash.?, 15) catch return null;
-        }
-    } else if (cross_dir) |cd| {
-        eng.cross_model = Model.init(a, &eng.ctx, cd, .{ .max_context = ctx_len }) catch return null;
-        eng.cross_dec = cross_mod.CrossModelDecoder.init(a, &eng.model, &eng.cross_model.?, 5) catch return null;
-    }
-
-    eng.vision = vision_mod.VisionEncoder.tryInit(a, &eng.ctx, model_dir) catch null;
-
-    return eng;
+    return safety.loadEngineWith(
+        MlxTfEngine,
+        LiveLoadHooks{},
+        a,
+        model_dir,
+        dflash_dir,
+        cross_dir,
+        max_context,
+        max_streams,
+        force_simd != 0,
+    ) catch null;
 }
 
 pub export fn mlxtf_free(eng: ?*MlxTfEngine) callconv(.c) void {
     const e = eng orelse return;
-    if (e.vision) |*v| v.deinit();
-    if (e.fork_engine) |*fe| fe.deinit();
-    if (e.dflash_dec) |*dd| dd.deinit();
-    if (e.dflash) |*d| d.deinit();
-    if (e.ergo_dspark) |*ed| ed.deinit();
-    if (e.cross_dec) |*cd| cd.deinit();
-    if (e.cross_model) |*cm| cm.deinit();
-    e.copy_dec.deinit();
-    e.model.deinit();
-    e.tok.deinit();
-    e.ctx.deinit();
-    e.a.destroy(e);
+    _ = @import("owner_lifecycle.zig").deinitEngine(e, 30_000);
 }
 
 pub export fn mlxtf_device_name(eng: ?*MlxTfEngine) callconv(.c) [*:0]const u8 {
@@ -224,7 +226,7 @@ pub export fn mlxtf_has_vision(eng: ?*MlxTfEngine) callconv(.c) u8 {
 
 pub export fn mlxtf_encode_image(
     eng: ?*MlxTfEngine,
-    path_c: [*:0]const u8,
+    path_c: ?[*:0]const u8,
     out_f32: ?[*]f32,
     max_elems: usize,
     out_num_tokens: ?*u32,
@@ -232,7 +234,7 @@ pub export fn mlxtf_encode_image(
 ) callconv(.c) i32 {
     const e = eng orelse return -1;
     const ve = if (e.vision) |*v| v else return -2;
-    const enc = ve.encodeImage(e.a, std.mem.span(path_c)) catch return -3;
+    const enc = ve.encodeImage(e.a, std.mem.span(path_c orelse return -3)) catch return -3;
     defer enc.deinit(e.a);
     if (out_num_tokens) |p| p.* = enc.num_tokens;
     if (out_hidden) |p| p.* = enc.hidden_size;
@@ -245,7 +247,7 @@ pub export fn mlxtf_encode_image(
 
 pub export fn mlxtf_encode_patches(
     eng: ?*MlxTfEngine,
-    patches_bf16: [*]const u16,
+    patches_bf16: ?[*]const u16,
     num_elems: usize,
     grid_h: u32,
     grid_w: u32,
@@ -256,7 +258,11 @@ pub export fn mlxtf_encode_patches(
 ) callconv(.c) i32 {
     const e = eng orelse return -1;
     const ve = if (e.vision) |*v| v else return -2;
-    const enc = ve.encodePatches(e.a, patches_bf16[0..num_elems], grid_h, grid_w) catch return -3;
+    if (num_elems == 0) return -5;
+    const patches: []const u16 = (patches_bf16 orelse return -3)[0..num_elems];
+    const enc = ve.encodePatches(e.a, patches, grid_h, grid_w) catch |err| {
+        return if (err == error.InvalidVisionGeometry) -5 else -3;
+    };
     defer enc.deinit(e.a);
     if (out_num_tokens) |p| p.* = enc.num_tokens;
     if (out_hidden) |p| p.* = enc.hidden_size;
@@ -281,17 +287,22 @@ pub export fn mlxtf_stream_parallel(
     out_stats: ?*MlxTfStats,
 ) callconv(.c) i32 {
     const e = eng orelse return -1;
-    if (n_streams == 0 or n_streams > e.max_streams) return -2;
+    batch_mod.host.admit(e.max_streams, n_streams) catch return -2;
     const t_all0 = nowMs();
 
-    if (e.fork_engine == null) {
-        e.fork_engine = batch_mod.ForkBatchEngine.init(e.a, &e.model, e.max_streams, 2048) catch return -3;
-    }
-
+    const n: usize = n_streams;
     const shared_ids = e.tok.encode(e.a, shared_ptr[0..shared_len]) catch return -4;
     defer e.a.free(shared_ids);
+    if (out_stats != null) {
+        batch_mod.host.checkCStatsBudget(shared_ids.len, n, max_tokens_arr[0..n]) catch return -7;
+    }
 
-    const n: usize = n_streams;
+    if (e.fork_engine == null) {
+        e.fork_engine = batch_mod.ForkBatchEngine.init(e.a, &e.model, n_streams, 2048) catch return -3;
+    }
+
+    e.fork_engine.?.ensureCapacity(n_streams) catch return -3;
+
     const specs = e.a.alloc(batch_mod.StreamSpec, n) catch return -5;
     defer e.a.free(specs);
     const delta_bufs = e.a.alloc([]u32, n) catch return -5;
@@ -326,16 +337,19 @@ pub export fn mlxtf_stream_parallel(
     var wb = WaveBridge{ .tok = &e.tok, .cb = cb, .ud = user_data };
     const zig_cb: ?batch_mod.StreamTokenCallback = if (cb != null) WaveBridge.onTok else null;
 
-    const ws = e.fork_engine.?.runWave(shared_ids, specs, null, e.a, zig_cb, &wb) catch return -6;
+    if (e.prefix_cache) |*pc| pc.invalidate();
+    var ws = e.fork_engine.?.runWave(shared_ids, specs, null, e.a, zig_cb, &wb) catch return -6;
+    defer ws.deinit(e.a);
 
     if (out_stats) |os| {
+        const counts = batch_mod.host.checkedCStatsCounts(ws) catch return -7;
         os.* = .{
-            .prompt_tokens = @intCast(ws.prefix_tokens),
-            .completion_tokens = @intCast(ws.total_generated),
-            .rounds = @intCast(ws.decode_steps),
+            .prompt_tokens = counts.prompt_tokens,
+            .completion_tokens = counts.completion_tokens,
+            .rounds = counts.rounds,
             .drafts_accepted = 0,
             .drafts_proposed = 0,
-            .cached_tokens = @intCast(ws.cached_tokens),
+            .cached_tokens = counts.cached_tokens,
             .decode_ms = ws.decode_ms,
             .total_ms = nowMs() - t_all0,
             .tok_per_sec = ws.decodeTokPerSec(),
@@ -356,21 +370,34 @@ pub export fn mlxtf_serve_host(eng: ?*MlxTfEngine, host_c: ?[*:0]const u8, port:
     const cd_ptr: ?*cross_mod.CrossModelDecoder = if (e.cross_dec) |*cd| cd else null;
     const ve_ptr: ?*vision_mod.VisionEncoder = if (e.vision) |*v| v else null;
 
-    var srv = srv_mod.ServerEngine.init(e.a, &e.ctx, &e.model, &e.tok, mname, dd_ptr, cd_ptr, ve_ptr, e.max_streams) catch return -2;
+    if (e.prefix_cache) |*pc| pc.invalidate();
+    const raw_pc: ?[]const u8 = if (getenv("MLX_TF_PREFIX_CACHE")) |p| std.mem.span(p) else null;
+    var srv = srv_mod.ServerEngine.initWithPrefixCache(
+        e.a,
+        &e.ctx,
+        &e.model,
+        &e.tok,
+        mname,
+        dd_ptr,
+        cd_ptr,
+        ve_ptr,
+        e.max_streams,
+        safety.prefixCacheEnvEnabled(raw_pc),
+    ) catch return -2;
     defer srv.deinit();
     srv.serveHost(host, port) catch return -3;
     return 0;
 }
 
 pub export fn mlxtf_convert(
-    src_dir_c: [*:0]const u8,
-    dst_dir_c: [*:0]const u8,
+    src_dir_c: ?[*:0]const u8,
+    dst_dir_c: ?[*:0]const u8,
     bits: u32,
     group_size: u32,
 ) callconv(.c) i32 {
     const a = std.heap.smp_allocator;
-    const src_dir = std.mem.span(src_dir_c);
-    const dst_dir = std.mem.span(dst_dir_c);
+    const src_dir = std.mem.span(src_dir_c orelse return -1);
+    const dst_dir = std.mem.span(dst_dir_c orelse return -1);
     const stats = conv_mod.convertModel(a, src_dir, dst_dir, .{
         .bits = if (bits == 0) 4 else bits,
         .group_size = if (group_size == 0) 64 else group_size,
@@ -387,16 +414,16 @@ pub export fn mlxtf_convert(
 }
 
 pub export fn mlxtf_convert_tfq3(
-    src_dir_c: [*:0]const u8,
-    dst_dir_c: [*:0]const u8,
+    src_dir_c: ?[*:0]const u8,
+    dst_dir_c: ?[*:0]const u8,
     bits: u32,
     profile_c: ?[*:0]const u8,
     head_bits: u32,
     quantize_head: u8,
 ) callconv(.c) i32 {
     const a = std.heap.smp_allocator;
-    const src_dir = std.mem.span(src_dir_c);
-    const dst_dir = std.mem.span(dst_dir_c);
+    const src_dir = std.mem.span(src_dir_c orelse return -1);
+    const dst_dir = std.mem.span(dst_dir_c orelse return -1);
     const profile = cSliceOpt(profile_c) orelse "";
     const stats = tfq3_conv.convertModelTfq3(a, src_dir, dst_dir, .{
         .bits = if (bits == 0) 4 else bits,

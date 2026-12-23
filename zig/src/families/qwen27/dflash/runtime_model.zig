@@ -41,10 +41,10 @@ pub const Model = struct {
     pub fn loadSpan(a: std.mem.Allocator, io: std.Io, target: *Target, dir: []const u8, mode: op.Mode, history: u32) !*Model {
         return optIn(try loadBoundSpan(a, io, backend_mod.Target.qwen(target), dir, mode, history));
     }
-    /// The 27B's own switch: a family that shares this drafter through a bound target keeps the per-stream absorb.
+    /// The 27B's own switch (default on; 0 disables): bound targets for other families keep per-stream absorb.
     fn optIn(m: *Model) !*Model {
         errdefer m.deinit();
-        m.absorb_batch = try @import("sys").environment.read(bool, "TF_Q27_DFLASH_ABSORB_BATCH", false);
+        m.absorb_batch = try @import("sys").environment.read(bool, "TF_Q27_DFLASH_ABSORB_BATCH", true);
         return m;
     }
     pub fn loadBound(a: std.mem.Allocator, io: std.Io, target: backend_mod.Target, dir: []const u8, mode: op.Mode) !*Model {
@@ -54,12 +54,13 @@ pub const Model = struct {
         if (mode == .python_q4g64) return error.DraftPreparationUnqualified;
         const path = try std.fs.path.join(a, &.{ dir, "config.json" });
         defer a.free(path);
-        const text = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20));
+        const text = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20));
         defer a.free(text);
         // the bound target's layer count stands for a num_target_layers the draft's config leaves out
         var c = try cfg.parseWith(a, text, .{ .layers = std.math.cast(u32, target.config.layers) orelse return error.DraftForAnotherTarget });
         if (c.variant == .v1) c.history = history;
-        try c.bind(target.config.hidden, target.config.vocab, target.config.layers);
+        // A pair's rank holds a shard: its `config` is rank-local (a split vocab), so bind the global geometry.
+        if (target.shard) |sh| try c.bind(sh.global.hidden, sh.global.vocab, sh.global.layers) else try c.bind(target.config.hidden, target.config.vocab, target.config.layers);
         const shards = try core.checkpoint_host.shardFiles(a, io, dir);
         defer core.checkpoint_host.freeShardFiles(a, shards);
         return openBound(a, target, c, shards, mode);
@@ -468,14 +469,13 @@ pub const Context = struct {
 
 pub fn loadGraph(a: std.mem.Allocator, b: *Backend) !weights.Graph {
     const target = b.target;
-    const prefix: []const u8 = if (target.checkpoint.has("language_model.model.embed_tokens.weight")) "language_model." else "";
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const local = arena.allocator();
     const embed: ck.Linear = if (target.weights.embed_bf16) |t|
         .{ .dense = Backend.cpu(t) }
     else
-        try binding(local, target, prefix, "model.embed_tokens", .{ .bits = target.weights.embed.bits, .group_size = target.weights.embed.group });
+        try binding(local, target);
     var names: std.ArrayList([]const u8) = .empty;
     var iterator = b.checkpoint.tensors.keyIterator();
     while (iterator.next()) |name| try names.append(local, name.*);
@@ -483,10 +483,19 @@ pub fn loadGraph(a: std.mem.Allocator, b: *Backend) !weights.Graph {
     while (later.next()) |name| try names.append(local, name.*);
     return weights.load(a, .{ .source = b.source(), .names = names.items }, b.config, embed);
 }
-fn binding(a: std.mem.Allocator, target: backend_mod.Target, prefix: []const u8, module: []const u8, format: @import("../affine.zig").Spec) !ck.Linear {
-    const stem = try std.mem.concat(a, u8, &.{ prefix, module });
-    const w = try @import("runtime_target.zig").wordView(Backend.cpu(try target.checkpoint.get(try std.mem.concat(a, u8, &.{ stem, ".weight" }))));
-    const s = Backend.cpu(try target.checkpoint.get(try std.mem.concat(a, u8, &.{ stem, ".scales" })));
-    const b = Backend.cpu(try target.checkpoint.get(try std.mem.concat(a, u8, &.{ stem, ".biases" })));
-    return ck.validate(w, s, b, format, target.config.vocab, target.config.hidden);
+fn binding(a: std.mem.Allocator, target: backend_mod.Target) !ck.Linear {
+    const embed = target.weights.embed;
+    var tensors = [3]core.checkpoint_metal.Tensor{ embed.weight, embed.scales, embed.biases };
+    if (target.checkpoint) |checkpoint| {
+        const prefix: []const u8 = if (checkpoint.has("language_model.model.embed_tokens.weight")) "language_model." else "";
+        for ([_][]const u8{ "weight", "scales", "biases" }, &tensors) |part, *tensor| {
+            tensor.* = try checkpoint.get(try std.fmt.allocPrint(a, "{s}model.embed_tokens.{s}", .{ prefix, part }));
+        }
+    }
+    const format: @import("../affine.zig").Spec = .{ .bits = embed.bits, .group_size = embed.group };
+    const w = try @import("runtime_target.zig").wordView(Backend.cpu(tensors[0]));
+    const scales = Backend.cpu(tensors[1]);
+    const biases = Backend.cpu(tensors[2]);
+    if (target.shard) |sh| return ck.validate(w, scales, biases, format, sh.global.vocab, sh.global.hidden);
+    return ck.validate(w, scales, biases, format, target.config.vocab, target.config.hidden);
 }

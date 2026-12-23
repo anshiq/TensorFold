@@ -26,6 +26,7 @@ pub const Given = struct { tp: bool = false, rank: bool = false };
 pub const Open = struct {
     pub const slideRefusal = @import("engine_slide.zig").refusal;
     pub const fsrRefusal = @import("engine_fsr.zig").refusal;
+    pub const hcCascadeRefusal = @import("engine_hc_cascade.zig").refusal;
     dir: []const u8,
     model_type: []const u8,
     context: ?i64 = null,
@@ -48,6 +49,8 @@ pub const Open = struct {
     rope_yarn: ?f64 = null, // --rope-yarn: YaRN over the checkpoint's trained window; families without it refuse
     /// --record: each stream's committed rows and tapped features written under this folder, for drafter training.
     record: ?[]const u8 = null,
+    /// --record-lens: Jacobian lens safetensors file selecting the tapped layers for --record.
+    record_lens: ?[]const u8 = null,
     /// --glp: the control vector the engine applies to the residual stream (null: none).
     glp: ?glp.Glp = null,
     speed_up: ?[]const u8 = null,
@@ -55,6 +58,8 @@ pub const Open = struct {
     prompt_cache_over_cap: bool = false,
     confidential_keep_seconds: u32 = 0, // --confidential-keep-seconds: the most a request's keep_seconds may ask
     ssd_experts_gib: ?f64 = null,
+    /// --moe-top-k: served routed experts a token (Eq.4; null: the checkpoint's num_experts_per_tok).
+    moe_top_k: ?i64 = null,
     ple_on_ssd: bool = false,
     fsr_trace: ?[]const u8 = null,
     remote_prefill: @import("lane_remote.zig").Flags = .{}, // --prefill-from and --mcdma-link (#1594 step 2b)
@@ -93,6 +98,8 @@ pub const Open = struct {
     mtp_confidence: ?f64 = null,
     /// --decode-share: the reply's share of a fill step's wall time beside live decoders; null: the engine's default.
     decode_share: ?f64 = null,
+    /// --decode-gap in milliseconds: a long prompt's chunks yield to decoders within it (0: off).
+    decode_gap_ms: u32 = 0,
     /// Kept prompt entries (--checkpoint-slots); null: the engine's plan.
     keep: ?i64 = null,
     /// Tensor parallelism: `rank` of `tp` (named on the command line when `given` says so); rank 0 listens on `master`.
@@ -118,10 +125,13 @@ pub const Open = struct {
     myelin: bool = false,
     myelin_cache_dir: ?[]const u8 = null,
     myelin_no_cache: bool = false,
-    /// --myelin-day0: Day-0 serves a model type no Metal engine claims, if its config and tensors pass day0_admit.zig.
+    /// --myelin-day0: force Day-0 Universal Block Graph engine even when a handwritten family claims model_type.
     myelin_day0: bool = false,
     /// --loop-cd-omega: the overlay's LoopCD-Hidden weight after its last pass (null: the sidecar's loop_cd_omega).
     loop_cd_omega: ?f32 = null,
     /// --loop-cd-ref: true "first" (m_0), false "prev" (m_{T-2}); null: the sidecar's loop_cd_ref.
     loop_cd_ref_first: ?bool = null,
+    /// --hc-cascade: standalone HC-Cascade v4.0 adapter file/dir, "off"/"none", or null for auto-detection.
+    hc_cascade: ?[]const u8 = null,
+    hc_cascade_phase_gated: ?bool = null,
 };

@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import platform
+import re
 import secrets
 import threading
 import unicodedata
@@ -50,18 +51,11 @@ class Settings:
     api_key: str | None = None           # the engine's API key, generated when sharing is turned on
     # Cortheon's reasoning and web research in the engine (1.0.9 on; 1.0.11 for its fixes)
     cortheon: bool = False
-    # Myelin (macOS): the engine's --myelin kernel search; installs only kernels whose output bytes match
-    myelin: bool = False
-    # The Myelin Hive: signed kernel genomes from pinned publishers (off: no key file, no network)
-    myelin_hive: bool = False
-    myelin_hive_publishers: list[str] = field(default_factory=list)   # Ed25519 public keys, 64 hex digits each
-    # External Myelin synthesizer endpoint: off by default; when on, sends kernel source, chip and timings there
-    myelin_synth_external: bool = False
-    myelin_synth_endpoint: str = ""
     theme: str = "system"
     energy_price: float | None = None    # electricity, per kWh, for the Bench's energy cost
     currency: str = "EUR"
     setup_hidden: bool = False           # the first-run checklist put away; Settings keeps the same checks
+    release_notice: bool = False         # with `--release-notice`: show when GitHub lists a newer engine release
 
     def to_dict(self, *, mask: bool = False) -> dict:
         d = asdict(self)
@@ -92,25 +86,10 @@ def validate(patch: dict) -> dict:
                                       len(value) > API_KEY_CHARS or any(not 32 <= ord(c) <= 126 for c in value)):
                 raise ValueError(f"api_key must be 1 to {API_KEY_CHARS} printable ASCII characters, or null to forget it")
             out[key] = value.strip() if value else None
-        elif key in ("remote", "share", "setup_hidden", "cortheon", "myelin", "myelin_hive", "myelin_synth_external"):
+        elif key in ("remote", "share", "setup_hidden", "cortheon", "release_notice"):
             if not isinstance(value, bool):
                 raise ValueError(f"{key} must be true or false")
             out[key] = value
-        elif key == "myelin_hive_publishers":
-            listed = isinstance(value, list) and all(isinstance(k, str) for k in value)
-            keys = [k.strip().lower() for k in value] if listed else None
-            if keys is None or not all(len(k) == 64 and all(c in "0123456789abcdef" for c in k) for k in keys):
-                raise ValueError("myelin_hive_publishers must be a list of Ed25519 public keys, 64 hex digits each")
-            out[key] = sorted(set(keys))
-        elif key == "myelin_synth_endpoint":
-            from .myelin_hive import registry_url_allowed
-
-            if not isinstance(value, str):
-                raise ValueError("myelin_synth_endpoint must be a URL string")
-            cleaned = value.strip().rstrip("/")
-            if not registry_url_allowed(cleaned):
-                raise ValueError("myelin_synth_endpoint must be https://, http:// to loopback, or empty")
-            out[key] = cleaned
         elif key == "model":
             if value is not None and (not isinstance(value, str) or not 0 < len(value) <= MODEL_CHARS or
                                       any(unicodedata.category(c) in {"Cc", "Cf", "Cs"} or c in "\u2028\u2029" for c in value)):
@@ -118,7 +97,7 @@ def validate(patch: dict) -> dict:
             out[key] = value
         elif key == "budget_fraction":
             if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))
-                                      or not 0.3 <= float(value) <= 0.95):
+                                      or not 0.3 <= value <= 0.95):
                 raise ValueError("budget_fraction must be between 0.3 and 0.95, or null")
             out[key] = None if value is None else float(value)
         elif key == "context":
@@ -131,11 +110,12 @@ def validate(patch: dict) -> dict:
             out[key] = value
         elif key == "energy_price":
             if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))
-                                      or not 0 < float(value) <= 10):
+                                      or not 0 < value <= 10):
                 raise ValueError("energy_price must be a price per kWh above 0 and at most 10, or null")
             out[key] = None if value is None else float(value)
         elif key == "currency":
-            if not isinstance(value, str) or len(value.strip()) != 3 or not value.strip().isalpha():
+            # ASCII letters only: isalpha() takes "ÄÖÜ" too, a code the page cannot format a price in
+            if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z]{3}", value.strip()):
                 raise ValueError("currency must be a three-letter code, such as EUR or USD")
             out[key] = value.strip().upper()
         elif key == "theme":
@@ -185,9 +165,33 @@ def path() -> Path:
     return config_dir() / "settings.json"
 
 
+def _bounded_json(text: str, limit: int = 64) -> bool:
+    depth, quoted, escaped = 0, False, False
+    for char in text:
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quoted = False
+        elif char == '"':
+            quoted = True
+        elif char in "[{":
+            depth += 1
+            if depth > limit:
+                return False
+        elif char in "]}":
+            depth -= 1
+    return True
+
+
 def load() -> Settings:
     try:
-        data = json.loads(path().read_text())
+        text = path().read_text()
+        if not _bounded_json(text):
+            return Settings()
+        data = json.loads(text)
     except (OSError, ValueError):
         return Settings()
     if not isinstance(data, dict):

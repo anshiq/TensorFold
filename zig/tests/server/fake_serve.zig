@@ -12,7 +12,10 @@ fn announce(port: u16) void {
 }
 
 pub fn main(init: std.process.Init) !u8 {
-    const gpa = init.gpa;
+    var server_gpa: server.ServerGpa = .{};
+    server_gpa.init(init.gpa);
+    defer server_gpa.deinit();
+    const gpa = server_gpa.allocator();
     const io = init.io;
     const a = init.arena.allocator();
     const argv = try init.minimal.args.toSlice(a);
@@ -56,6 +59,7 @@ pub fn main(init: std.process.Init) !u8 {
         .environ = init.environ_map,
         .on_listen = announce,
         .listener = inherited,
+        .allow_open_network_fixture = !args.require_api_key,
     });
 }
 
