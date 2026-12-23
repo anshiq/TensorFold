@@ -23,6 +23,9 @@ const c = struct {
     pub extern "c" fn tf_vk_l0_close(ctx: *anyopaque) void;
     pub extern "c" fn tf_vk_l0_alloc(ctx: *anyopaque, bytes: usize, out_mapped: *?*anyopaque) i32;
     pub extern "c" fn tf_vk_l0_make_set(ctx: *anyopaque, pipe_id: u32, buf_ids: [*]const i32, count: u32) i32;
+    pub extern "c" fn tf_vk_l0_make_set_ranged(ctx: *anyopaque, pipe_id: u32, buf_ids: [*]const i32, offsets: ?[*]const u64, ranges: ?[*]const u64, count: u32) i32;
+    pub extern "c" fn tf_vk_l0_max_storage_range(ctx: *anyopaque) u64;
+    pub extern "c" fn tf_vk_l0_storage_offset_align(ctx: *anyopaque) u64;
     pub extern "c" fn tf_vk_l0_begin(ctx: *anyopaque) c_int;
     pub extern "c" fn tf_vk_l0_dispatch(ctx: *anyopaque, pipe_id: u32, set_id: i32, pc: *const anyopaque, pc_bytes: u32, gx: u32, gy: u32, gz: u32) void;
     pub extern "c" fn tf_vk_l0_submit_wait(ctx: *anyopaque) c_int;
@@ -47,6 +50,10 @@ const P_PREP: u32 = 4;
 const P_ATTN: u32 = 5;
 const P_SWIGLU: u32 = 6;
 const P_CONV: u32 = 7;
+
+/// Layers a submit holds while a prompt chunk is read. All of them in one submit kept an Adreno 750 busy for about two
+/// seconds, and the driver then often ended it (VkSubmitFailed). One-token steps are short and stay in one submit.
+const PROMPT_SUBMIT_LAYERS: usize = 6;
 
 const PcQ4 = extern struct { n: u32, k: u32, out_offset: u32 = 0, act_mode: u32 = 0, streams: u32 = 1 };
 const PcQ4Mb = extern struct { n: u32, k: u32, out_offset: u32 = 0, act_mode: u32 = 0, streams: u32 = 1, y_stride: u32, n_tok: u32, tok_off: u32 = 0 };
@@ -415,6 +422,48 @@ fn weightBits() u32 {
 /// A [n][k] matrix in the format of q4_gemv_sn.comp or dn_q8.comp: k/2 or k bytes a row, k/64 bf16 scales and biases.
 const QMat = struct { n: u32, k: u32, bits: u32, w: VkBuf, s: VkBuf, b: VkBuf };
 
+/// Output head as row chunks whose weight, scale and bias bindings each fit maxStorageBufferRange (128 MB on
+/// Adreno 750, where the 8-bit heads of these models take 250 MB and more). One chunk where the whole head fits.
+const LmChunks = struct {
+    const MAX = 16;
+    count: u32 = 0,
+    set: [MAX]i32 = @splat(-1),
+    row0: [MAX]u32 = @splat(0),
+    rows: [MAX]u32 = @splat(0),
+
+    fn make(vk: *anyopaque, x_id: i32, m: QMat, y_id: i32) !LmChunks {
+        var out: LmChunks = .{};
+        const ids = [_]i32{ x_id, m.w.id, m.s.id, m.b.id, y_id };
+        const limit: usize = @intCast(c.tf_vk_l0_max_storage_range(vk));
+        const w_row: usize = m.w.len / m.n;
+        const s_row: usize = m.s.len / m.n;
+        var per: usize = m.n;
+        if (m.w.len > limit or m.s.len > limit) {
+            // Offsets on the device's alignment: rows in multiples of 256.
+            const align_bytes: usize = @max(@as(usize, 1), @as(usize, @intCast(c.tf_vk_l0_storage_offset_align(vk))));
+            per = (limit / @max(w_row, s_row)) / 256 * 256;
+            while (per > 0 and ((per * w_row) % align_bytes != 0 or (per * s_row) % align_bytes != 0)) per -= 256;
+            if (per == 0) return error.VkBindingLimit;
+        }
+        var row0: usize = 0;
+        while (row0 < m.n) {
+            if (out.count == MAX) return error.VkBindingLimit;
+            const rows = @min(per, m.n - row0);
+            const offs = [_]u64{ 0, row0 * w_row, row0 * s_row, row0 * s_row, 0 };
+            const rngs = [_]u64{ 0, rows * w_row, rows * s_row, rows * s_row, 0 };
+            const sid = c.tf_vk_l0_make_set_ranged(vk, P_Q4, &ids, &offs, &rngs, ids.len);
+            if (sid < 0) return error.VkSetFailed;
+            out.set[out.count] = sid;
+            out.row0[out.count] = @intCast(row0);
+            out.rows[out.count] = @intCast(rows);
+            out.count += 1;
+            row0 += rows;
+        }
+        if (out.count > 1) std.debug.print("VK_LM_HEAD chunks={d} rows_per_chunk={d} (binding limit {d} MB)\n", .{ out.count, per, limit >> 20 });
+        return out;
+    }
+};
+
 fn allocQ(vk: *anyopaque, bits: u32, n: u32, k: u32) !QMat {
     const elems: usize = @as(usize, n) * k;
     return .{ .n = n, .k = k, .bits = bits, .w = try VkBuf.alloc(vk, elems * bits / 8), .s = try VkBuf.alloc(vk, elems / 64 * 2), .b = try VkBuf.alloc(vk, elems / 64 * 2) };
@@ -631,7 +680,7 @@ pub const DenseEngine = struct {
     rope_sliding: VkBuf,
     dummy: VkBuf,
     s_final: i32 = -1,
-    s_lm: i32 = -1,
+    lm_sets: LmChunks = .{},
     pos: u32 = 0,
     /// Token ids already run through the model, in order (the KV cache and conv state hold them).
     stepped: []u32,
@@ -854,7 +903,7 @@ pub const DenseEngine = struct {
             L.s_res2 = try e.set(P_RESID, &.{ e.y.id, (L.post_ffn orelse e.dummy).id, e.r.id });
         }
         e.s_final = try e.set(P_NORM, &.{ e.r.id, e.final_norm.id, e.xn.id });
-        e.s_lm = (try e.gemvSets(e.xn, e.lm, e.logits))[0];
+        e.lm_sets = try LmChunks.make(e.vk, e.xn.id, e.lm, e.logits.id);
     }
 
     fn dispatch(e: *DenseEngine, pipe: u32, s: i32, pc: anytype, gx: u32, gy: u32) void {
@@ -894,7 +943,11 @@ pub const DenseEngine = struct {
         const nkv = cfg.kv_heads;
         const qkv_stride = cfg.qkvRows();
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
-        for (e.layers[0..e.run_layers]) |*L| {
+        for (e.layers[0..e.run_layers], 0..) |*L, li| {
+            if (n > 1 and li > 0 and li % PROMPT_SUBMIT_LAYERS == 0) {
+                if (c.tf_vk_l0_submit_wait(e.vk) != 0) return error.VkSubmitFailed;
+                if (c.tf_vk_l0_begin(e.vk) != 0) return error.VkBeginFailed;
+            }
             e.dispatch(P_NORM, L.s_norm1, PcNorm{ .n = H, .eps = cfg.eps, .in_tok = 0 }, n, 1);
             e.gemv(.{ L.s_in, L.s_in_mb }, L.mix_in, n);
             if (L.kind == .conv) {
@@ -921,7 +974,10 @@ pub const DenseEngine = struct {
         }
         if (want_logits) {
             e.dispatch(P_NORM, e.s_final, PcNorm{ .n = H, .eps = cfg.eps, .in_tok = n - 1 }, 1, 1);
-            e.dispatch(P_Q4, e.s_lm, PcQ4{ .n = cfg.vocab, .k = H }, (cfg.vocab + 3) / 4, 1);
+            const lm = &e.lm_sets;
+            for (lm.set[0..lm.count], lm.row0[0..lm.count], lm.rows[0..lm.count]) |s, row0, rows| {
+                e.dispatch(P_Q4, s, PcQ4{ .n = rows, .k = H, .out_offset = row0 }, (rows + 3) / 4, 1);
+            }
         }
         if (c.tf_vk_l0_submit_wait(e.vk) != 0) return error.VkSubmitFailed;
         if (std.c.getenv("TF_VK_DENSE_DUMP")) |dir| e.dumpScratch(std.mem.span(dir), n);
